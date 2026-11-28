@@ -27,7 +27,7 @@
 // attempt, level-up marks, the rollups' age bands and student counts), a bounded step at a
 // time (see `scrub` below); nothing reads those columns any more.
 import { CODES, ERRORS, SOURCES, WIRES } from './schema.mjs';
-import { dayBounds, localDay, localParts, offsetMin, offsetsBetween, weekStartOf } from './clock.mjs';
+import { dayBounds, isAutoZone, localDay, localParts, offsetMin, offsetsBetween, weekStartOf } from './clock.mjs';
 import { A_KEYS, ARGS, DROPPED_ROLLUPS, F, IL, PLAYS, REPLAY, ROLLUPS, ROLLUP_TABLES, RT, TABLES, WIRE_KIND, clearStatements, jsonArray,
   rollStatements, rollupSelect, spanScope, statK2, unionAll } from './rollups.mjs';
 import { JsonText, SENT, adminViews } from './admin.mjs';
@@ -292,6 +292,8 @@ const unchanged = set => `(${set.map(([c]) => c).join(', ')}) IS NOT (${set.map(
 const assign = set => set.map(([c, e]) => `${c} = ${e}`).join(', ');
 const first = c => [c, `COALESCE(${c}, excluded.${c})`];
 const most = c => [c, `MAX(${c}, excluded.${c})`];
+// Monotonic NULL-safe max: preserves known values if either side is NULL, takes larger when both known.
+const maxOrKnown = c => [c, `CASE WHEN ${c} IS NULL THEN excluded.${c} WHEN excluded.${c} IS NULL THEN ${c} ELSE MAX(${c}, excluded.${c}) END`];
 
 // W2: the session, first. se fields keep their first known value; a v2 batch also writes
 // the server's numbering state. ?20 is 0 for a v3 batch without se, so that a later batch
@@ -308,9 +310,12 @@ function factUpsert(table, key, columns, set) {
   return `INSERT INTO ${table} (sid, ${columns.join(', ')}) SELECT ${SID}, ${columns.map((_, i) => `value ->> ${i}`).join(', ')} ` +
     `FROM json_each(?2) WHERE true ON CONFLICT (${key}) DO UPDATE SET ${assign(set)} WHERE ${unchanged(set)}`;
 }
-// W5: game visits; first known values, and the running engaged time and closed flag.
-const VISITS = factUpsert('st_visits', 'sid, n', VISIT,
-  [...VISIT.filter(c => !['n', 'slug', 'engaged_ms', 'closed'].includes(c)).map(first), most('engaged_ms'), most('closed')]);
+// W5: game visits; first known values, running engaged time and closed flag, and monotonic
+// MAX() for cumulative frame/input-latency histograms (so gp heartbeats & gx merge idempotently).
+const VISITS = factUpsert('st_visits', 'sid, n', VISIT, [
+  ...VISIT.filter(c => !['n', 'slug', 'engaged_ms', 'closed', ...IL, ...F].includes(c)).map(first),
+  most('engaged_ms'), most('closed'), ...IL.map(maxOrKnown), ...F.map(maxOrKnown)
+]);
 // W6: rounds; rs and re of one (n, k) are one row.
 const ROUNDS = factUpsert('st_rounds', 'sid, n, k', ROUND, ROUND.filter(c => !['n', 'k', 'slug', 'id', 'duo'].includes(c)).map(first));
 // W8: marks (fv tu ct), on their natural key.
@@ -324,15 +329,20 @@ const PC = `INSERT INTO st_pcs (p, first_s, last_s, z, cores, mem, screen, k) SE
   `FROM st_sessions WHERE s = ?1 ON CONFLICT (p) DO UPDATE SET ${assign(PC_SET)} WHERE ${unchanged(PC_SET)}`;
 // W11: a rolled day that late data reaches is rolled again.
 const LATE = 'UPDATE roll_days SET dirty = 1 WHERE day IN (SELECT value FROM json_each(?1)) AND dirty = 0';
+// Who may set the zone: a PC (W12) or the dashboard's guess while nothing better is known;
+// the nightly vote also while it is the PCs' provisional choice; the owner always.
+const BY_PC = ',none,dashboard,', BY_VOTE = ',none,dashboard,pc,', BY_OWNER = ',none,dashboard,pc,pcs,owner,';
 // W12 and every other change of the school's zone: the zone ?1 from source ?2 (week start
 // ?3, used while the week start is automatic), allowed while the current source is one of
-// ?4 (such as ',none,dashboard,'). A new zone marks every rolled day since facts_since
-// (and not trimmed) for a full rebuild, and bumps tz_epoch and rv; the same zone from
-// another source only changes the source. ?5, when not '', is v3_since (the first v3
-// batch). SQLite reads each scalar subquery once, at its first use: the WHERE clause of the
-// first row it changes, so before any row changes.
+// ?4 (such as ',none,dashboard,'). A real non-UTC PC zone also supersedes a provisional 'UTC'
+// set by an earlier PC so privacy/headless browsers cannot trap the school in UTC. A new zone
+// marks every rolled day since facts_since (and not trimmed) for a full rebuild, and bumps
+// tz_epoch and rv; the same zone from another source only changes the source. ?5, when not '',
+// is v3_since (the first v3 batch). SQLite reads each scalar subquery once, at its first use:
+// the WHERE clause of the first row it changes, so before any row changes.
 const SETTING = key => `(SELECT value FROM settings WHERE key = '${key}')`;
-const ALLOWED = `?1 <> '' AND instr(?4, ',' || ${SETTING('tz_source')} || ',') > 0`;
+const ALLOWED = `?1 <> '' AND (instr(?4, ',' || ${SETTING('tz_source')} || ',') > 0 OR ` +
+  `(?4 = '${BY_PC}' AND ${SETTING('tz_source')} = 'pc' AND ${SETTING('tz')} = 'UTC' AND ?1 <> 'UTC'))`;
 const MOVED = `${ALLOWED} AND ${SETTING('tz')} <> ?1`;
 const ZONE_DIRTY = "UPDATE roll_days SET dirty = 2 WHERE day >= (SELECT MAX(value) FROM settings WHERE key IN ('facts_since', 'trimmed_before')) " +
   `AND ${MOVED}`;
@@ -341,9 +351,6 @@ const ZONE = "UPDATE settings SET value = CASE key WHEN 'tz' THEN ?1 WHEN 'tz_so
   `WHEN 'tz_source' THEN ${ALLOWED} AND value <> ?2 WHEN 'week_start' THEN ${MOVED} AND ${SETTING('week_source')} = 'auto' AND value <> ?3 ` +
   `WHEN 'v3_since' THEN value = '' AND ?5 <> '' WHEN 'tz' THEN ${MOVED} WHEN 'tz_epoch' THEN ${MOVED} WHEN 'rv' THEN ${MOVED} ` +
   `WHEN 'rebuild' THEN ${MOVED} ELSE 0 END`;
-// Who may set the zone: a PC (W12) or the dashboard's guess while nothing better is known;
-// the nightly vote also while it is the PCs' provisional choice; the owner always.
-const BY_PC = ',none,dashboard,', BY_VOTE = ',none,dashboard,pc,', BY_OWNER = ',none,dashboard,pc,pcs,owner,';
 const ADD_BATCH = 'INSERT INTO batches (b, day) VALUES (?1, ?2)';
 const ADD_EMPTY_BATCH = 'INSERT OR IGNORE INTO batches (b, day) VALUES (?1, ?2) RETURNING b';
 const DUPLICATE = /UNIQUE constraint failed: batches\.b\b/;
@@ -395,11 +402,13 @@ function fold(wire, events, state) {
     if (r.code !== null) return;
     Object.assign(r, { t, code, ms, score: score === -1 ? null : score, tier: tierAt, hits, misses, rt, x, order });
   };
+  const mergeHist = (cur, next) => cur ? cur.map((x, i) => Math.max(x, next[i])) : next.slice();
   const close = (v, t, ms, il, f) => {
     set(v, 't_close', t);
     v.engaged_ms = Math.max(v.engaged_ms, ms);
     v.closed = 1;
-    if (v.il === null) { v.il = il; v.f = f; }
+    v.il = mergeHist(v.il, il);
+    v.f = mergeHist(v.f, f);
   };
   events.forEach((ev, order) => {
     maxT = Math.max(maxT, ev[1]);
@@ -416,7 +425,12 @@ function fold(wire, events, state) {
         case 'rs': visitRow(ev[2], ev[4]); start(roundRow(ev[2], ev[3], ev[4], ev[5]), ev[1], ev[6], ev[7]); break;
         case 're': visitRow(ev[2], ev[4]);
           end(roundRow(ev[2], ev[3], ev[4], ev[6]), ev[1], ev[5], ev[7], ev[8], ev[9], ev[10], ev[11], ev[12], ev[13], order); break;
-        case 'gp': { const v = visitRow(ev[2], ev[3]); v.engaged_ms = Math.max(v.engaged_ms, ev[4]); break; }
+        case 'gp': {
+          const v = visitRow(ev[2], ev[3]);
+          v.engaged_ms = Math.max(v.engaged_ms, ev[4]);
+          if (ev.length >= 7) { v.il = mergeHist(v.il, ev[5]); v.f = mergeHist(v.f, ev[6]); }
+          break;
+        }
         case 'gx': close(visitRow(ev[2], ev[3]), ev[1], ev[4], ev[5], ev[6]); break;
         case 'tu': visitRow(ev[2], ev[3]); mark('tu', ev[1], ev[2], ev[4]); break;
         case 'fv': visitRow(ev[2], ev[3]); mark('fv', ev[1], ev[2], String(ev[4])); break;
@@ -512,7 +526,8 @@ const PLAN = "SELECT (SELECT value FROM meta WHERE key = 'schema') AS schema, " 
   `CASE WHEN IFNULL(${SETTING('rebuild')}, '1') <> '' THEN (SELECT json_array(day, rows, dirty) FROM roll_days WHERE day >= ` +
   "(SELECT MAX(value) FROM settings WHERE key IN ('facts_since', 'trimmed_before')) AND day < ?5 AND dirty >= 2 ORDER BY dirty, day DESC LIMIT 1) END AS full, " +
   '(SELECT json_array(day, rows) FROM roll_days ORDER BY day LIMIT 1) AS oldest, (SELECT MIN(start_s) FROM st_sessions) AS first, ' +
-  "(SELECT json_array(z, n) FROM (SELECT z, COUNT(*) AS n FROM st_pcs WHERE last_s >= ?4 AND z <> '' GROUP BY z ORDER BY 2 DESC, z LIMIT 1)) AS vote";
+  `CASE WHEN ${SETTING('tz_source')} IN ('none', 'dashboard', 'pc') THEN ` +
+  "(SELECT json_array(z, n) FROM (SELECT z, COUNT(*) AS n FROM st_pcs WHERE last_s >= ?4 AND z <> '' AND z <> 'UTC' GROUP BY z ORDER BY 2 DESC, z LIMIT 1)) END AS vote";
 // The days the upgrade's clearing takes next: from the day after scrub_day, the rolled days
 // (and, frozen, the days of milestone 2's totals) in order, as many as SCRUB_ROWS rows
 // allow by their estimate, at least one: [first, last, rows], or [null, null, 0] when none
@@ -669,28 +684,57 @@ function mergedPcRepeats(scope) {
     ') GROUP BY 1 HAVING repeat_opens > 0)';
 }
 // The rest, as JSON: the engaged ms per day by the wire version of the session's PC ('3',
-// '2': the old portal), the PCs (their codes) that played, and per-game recent-7d vs prior-21d
-// organic play windows (for the automated regression detector).
-const extras = (kinds, pcs, windows) => `SELECT (SELECT json_group_array(json_array(day, k2, ms)) FROM (${kinds})) AS kinds, ` +
+// '2': the old portal), the PCs (their codes) that played, per-game recent-7d vs prior-21d
+// organic + perf windows (for engagement & performance regression alerts), daily fleet perf
+// aggregates, and dominant deploy build hash per day (for vertical deploy-version markers).
+const extras = (kinds, pcs, windows, perfDays, builds) => `SELECT (SELECT json_group_array(json_array(day, k2, ms)) FROM (${kinds})) AS kinds, ` +
   `(SELECT json_group_array(p) FROM (${pcs})) AS pcs, ` +
-  `(SELECT json_group_array(json_array(slug, rec, opens, ms, b25)) FROM (${windows})) AS windows`;
-const EXTRAS = ['kinds', 'pcs', 'windows'];
-// Over the rolled days ?3..?4 (and ?7..?9 split at ?8 for the 7d-vs-21d organic trend windows).
+  `(SELECT json_group_array(json_array(slug, rec, opens, ms, b25, all_opens, f0, f_all, loads, load_ms, errs)) FROM (${windows})) AS windows, ` +
+  `(SELECT json_group_array(json_array(day, opens, f0, f_all, f3, loads, load_ms, il_slow, il_all, et, ex, el)) FROM (${perfDays})) AS perfDays, ` +
+  `(SELECT json_group_array(json_array(day, k, n)) FROM (${builds})) AS builds`;
+const EXTRAS = ['kinds', 'pcs', 'windows', 'perfDays', 'builds'];
+// Over the rolled days ?3..?4 (and ?7..?9 split at ?8 for the 7d-vs-21d trend windows).
 const CLOSED_EXTRAS = extras(
   `SELECT x.day AS day, ${statK2('x')} AS k2, TOTAL(x.ms) AS ms FROM r_stat x WHERE x.day IN (SELECT day FROM roll_days WHERE day BETWEEN ?3 AND ?4) ` +
     `AND x.a IN ${A_LIST} AND x.metric = 'sesslen' AND x.slug = '' GROUP BY 1, 2`,
   "SELECT DISTINCT p FROM r_pc_day WHERE day BETWEEN ?3 AND ?4 AND p <> ''",
   'SELECT slug, CASE WHEN day >= ?8 THEN 1 ELSE 0 END AS rec, CAST(TOTAL(org_opens) AS INTEGER) AS opens, ' +
-    'CAST(TOTAL(org_engaged_ms) AS INTEGER) AS ms, CAST(TOTAL(org_b25) AS INTEGER) AS b25 ' +
-    'FROM r_game_day WHERE day BETWEEN ?7 AND ?9 AND org_opens > 0 GROUP BY 1, 2');
+    'CAST(TOTAL(org_engaged_ms) AS INTEGER) AS ms, CAST(TOTAL(org_b25) AS INTEGER) AS b25, ' +
+    'CAST(TOTAL(opens) AS INTEGER) AS all_opens, CAST(TOTAL(f0) AS INTEGER) AS f0, ' +
+    'CAST(TOTAL(f0 + f1 + f2 + f3) AS INTEGER) AS f_all, CAST(TOTAL(loads) AS INTEGER) AS loads, ' +
+    'CAST(TOTAL(load_ms) AS INTEGER) AS load_ms, CAST(TOTAL(error_t + error_x + error_l) AS INTEGER) AS errs ' +
+    'FROM r_game_day WHERE day BETWEEN ?7 AND ?9 GROUP BY 1, 2',
+  'SELECT day, CAST(TOTAL(opens) AS INTEGER) AS opens, CAST(TOTAL(f0) AS INTEGER) AS f0, ' +
+    'CAST(TOTAL(f0 + f1 + f2 + f3) AS INTEGER) AS f_all, CAST(TOTAL(f3) AS INTEGER) AS f3, ' +
+    'CAST(TOTAL(loads) AS INTEGER) AS loads, CAST(TOTAL(load_ms) AS INTEGER) AS load_ms, ' +
+    'CAST(TOTAL(il4 + il5) AS INTEGER) AS il_slow, CAST(TOTAL(il0 + il1 + il2 + il3 + il4 + il5) AS INTEGER) AS il_all, ' +
+    'CAST(TOTAL(error_t) AS INTEGER) AS et, CAST(TOTAL(error_x) AS INTEGER) AS ex, CAST(TOTAL(error_l) AS INTEGER) AS el ' +
+    'FROM r_game_day WHERE day BETWEEN ?3 AND ?4 GROUP BY 1',
+  "SELECT day, k, CAST(TOTAL(sessions) AS INTEGER) AS n FROM r_pc_day WHERE day BETWEEN ?3 AND ?4 AND k <> '' GROUP BY 1, 2");
 const openExtras = scope => extras(
   `SELECT ${scope.day} AS day, ${WIRE_KIND} AS k2, TOTAL(v.engaged_ms) AS ms FROM st_sessions s LEFT JOIN st_visits v ON v.sid = s.id ` +
   'WHERE s.start_s >= ?1 AND s.start_s < ?2 GROUP BY 1, 2',
   "SELECT DISTINCT s.p AS p FROM st_sessions s WHERE s.start_s >= ?1 AND s.start_s < ?2 AND s.p <> ''",
-  `SELECT v.slug AS slug, CASE WHEN ${scope.day} >= ?5 THEN 1 ELSE 0 END AS rec, COUNT(*) AS opens, ` +
-  'CAST(TOTAL(v.engaged_ms) AS INTEGER) AS ms, CAST(TOTAL(v.engaged_ms < 25000) AS INTEGER) AS b25 ' +
+  `SELECT v.slug AS slug, CASE WHEN ${scope.day} >= ?5 THEN 1 ELSE 0 END AS rec, ` +
+  "CAST(TOTAL(v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise') AS INTEGER) AS opens, " +
+  "CAST(TOTAL(CASE WHEN v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise' THEN v.engaged_ms END) AS INTEGER) AS ms, " +
+  "CAST(TOTAL(v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise' AND v.engaged_ms < 25000) AS INTEGER) AS b25, " +
+  'CAST(TOTAL(v.t_open IS NOT NULL) AS INTEGER) AS all_opens, CAST(TOTAL(v.f0) AS INTEGER) AS f0, ' +
+  'CAST(TOTAL(IFNULL(v.f0, 0) + IFNULL(v.f1, 0) + IFNULL(v.f2, 0) + IFNULL(v.f3, 0)) AS INTEGER) AS f_all, ' +
+  'CAST(TOTAL(v.load_ms IS NOT NULL) AS INTEGER) AS loads, CAST(TOTAL(v.load_ms) AS INTEGER) AS load_ms, ' +
+  'CAST(TOTAL(v.err IS NOT NULL) AS INTEGER) AS errs ' +
   `FROM st_sessions s JOIN st_visits v ON v.sid = s.id WHERE s.start_s >= ?1 AND s.start_s < ?2 ` +
-  `AND v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise' AND ${scope.day} >= ?4 AND ${scope.day} <= ?6 GROUP BY 1, 2`);
+  `AND ${scope.day} >= ?4 AND ${scope.day} <= ?6 GROUP BY 1, 2`,
+  `SELECT ${scope.day} AS day, CAST(TOTAL(v.t_open IS NOT NULL) AS INTEGER) AS opens, CAST(TOTAL(v.f0) AS INTEGER) AS f0, ` +
+  'CAST(TOTAL(IFNULL(v.f0, 0) + IFNULL(v.f1, 0) + IFNULL(v.f2, 0) + IFNULL(v.f3, 0)) AS INTEGER) AS f_all, CAST(TOTAL(v.f3) AS INTEGER) AS f3, ' +
+  'CAST(TOTAL(v.load_ms IS NOT NULL) AS INTEGER) AS loads, CAST(TOTAL(v.load_ms) AS INTEGER) AS load_ms, ' +
+  'CAST(TOTAL(IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_slow, ' +
+  'CAST(TOTAL(IFNULL(v.il0, 0) + IFNULL(v.il1, 0) + IFNULL(v.il2, 0) + IFNULL(v.il3, 0) + IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_all, ' +
+  "CAST(TOTAL(v.err = 't') AS INTEGER) AS et, CAST(TOTAL(v.err = 'x') AS INTEGER) AS ex, CAST(TOTAL(v.err = 'l') AS INTEGER) AS el " +
+  'FROM st_sessions s JOIN st_visits v ON v.sid = s.id WHERE s.start_s >= ?1 AND s.start_s < ?2 GROUP BY 1',
+  `SELECT day, k, CAST(TOTAL(sessions) AS INTEGER) AS n FROM (SELECT ${scope.day} AS day, s.p AS p, ` +
+  "substr(MAX(printf('%011d %011d %s', s.start_s, s.id, s.k)), 25) AS k, COUNT(*) AS sessions " +
+  "FROM st_sessions s WHERE s.start_s >= ?1 AND s.start_s < ?2 GROUP BY 1, 2) WHERE k <> '' GROUP BY 1, 2");
 // The closed part of a KPI answer, made and kept in kpi_cache by SQL (key ?5, rv ?6) unless
 // it is kept already, so that it never passes through the Worker: the groups, PC repeat map
 // and extras as one JSON object. Over the frozen days ?1..?2 (legacy) and the rolled days
@@ -967,40 +1011,55 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     const v2 = wire === 2, sessionRow = [s, p, wire, envelope.k, envelope.m, d[0], d[1], d[2], start, clock, z,
       ...FIRST_KNOWN.map(c => se[c] ?? null),
       v2 ? st.vn : 0, v2 ? st.open_n : null, v2 ? st.open_slug : null, v2 ? st.open_k : null, v2 ? st.last_k : 0];
-    const statements = [];
+    const statements = [], factIdx = [];
     if (v2) statements.push(sql(ADD_BATCH).bind(b, utcDay(now)));
+    factIdx.push(statements.length);
     statements.push(sql(v2 ? SESSION_V2 : SESSION_V3).bind(...sessionRow, v2 || f.se ? 1 : 0));
     if (f.ss && p) statements.push(sql(PC).bind(s, p, z, d[0], d[1], d[2], envelope.k));
     if (f.visits.length) {
+      factIdx.push(statements.length);
       statements.push(sql(VISITS).bind(s, JSON.stringify(f.visits.map(v => [v.n, v.slug, v.t_open, v.t_close, v.src, v.plays, v.plays_b,
         v.fav, v.load_ms, v.err, v.engaged_ms, v.closed, ...(v.il || IL.map(() => null)), ...(v.f || F.map(() => null))]))));
     }
     if (f.rounds.length) {
+      factIdx.push(statements.length);
       statements.push(sql(ROUNDS).bind(s, JSON.stringify(f.rounds.map(r => [r.n, r.k, r.slug, r.id, r.t0, r.tier0, r.replay, r.t, r.code,
         r.ms, r.score, r.tier, r.hits, r.misses, ...(r.rt || RT.map(() => null)), ...(r.x || EXTRA.map(() => null)),
         DUO.test(r.id) ? 1 : 0]))));
     }
-    if (f.marks.length) statements.push(sql(MARKS).bind(s, JSON.stringify(f.marks)));
+    if (f.marks.length) {
+      factIdx.push(statements.length);
+      statements.push(sql(MARKS).bind(s, JSON.stringify(f.marks)));
+    }
     const v3Since = wire === 3 && !conf.v3Since ? utcDay(now) : '';
-    const zone = wire === 3 && z && (conf.tzSource === 'none' || conf.tzSource === 'dashboard') ? z : '';
+    const zone = wire === 3 && z && (conf.tzSource === 'none' || conf.tzSource === 'dashboard' ||
+      (conf.tzSource === 'pc' && conf.tz === 'UTC' && isAutoZone(z))) ? z : '';
     const zoneChange = [zone, 'pc', zone ? weekStartOf(zone) : 'mon', BY_PC, v3Since];
     if (zone && zone !== conf.tz) statements.push(bound(ZONE_DIRTY, zoneChange));
     if (zone || v3Since) statements.push(bound(ZONE, zoneChange));
     // Late data for a day that may be rolled already: any day before today, whatever this
     // instance last read of rolled_through (another one may have rolled it since); the
     // statement only changes a rolled day. A v3 start estimate can be a second off, so both
-    // days around it count.
+    // days around it count. For v3, LATE only runs when at least one fact statement wrote
+    // rows (meta.changes > 0), so duplicate pagehide retries never trigger spurious re-rolls.
     const local = localDay(conf.tz, now);
     const days = [...new Set([start - 5, start + 5].map(x => localDay(conf.tz, x * 1000)))].filter(day => day < local);
-    if (days.length) statements.push(sql(LATE).bind(JSON.stringify(days)));
+    if (v2 && days.length) statements.push(sql(LATE).bind(JSON.stringify(days)));
     const open = openGame(events, wire), sweep = minute !== sweptMinute;
-    statements.push(sql(LIVE).bind(s, open.known ? open.slug : '', minute, open.known ? 1 : 0, open.closed, minute - LIVE_WINDOW_MIN, p, wire));
+    const staleLive = !v2 && R - (start + f.maxT) > LIVE_WINDOW_MIN * 60;
+    if (!staleLive) {
+      statements.push(sql(LIVE).bind(s, open.known ? open.slug : '', minute, open.known ? 1 : 0, open.closed, minute - LIVE_WINDOW_MIN, p, wire));
+    }
     if (sweep) statements.push(sql(LIVE_SWEEP).bind(minute - LIVE_WINDOW_MIN));
+    let results;
     try {
-      await run(statements, now);
+      results = await run(statements, now);
     } catch (error) {
       if (v2 && DUPLICATE.test(error && error.message)) return false;
       throw error;
+    }
+    if (!v2 && days.length && factIdx.some(i => (results[i]?.meta?.changes || 0) > 0)) {
+      await run([sql(LATE).bind(JSON.stringify(days))], now);
     }
     if (sweep) sweptMinute = minute;
     // Another instance or the owner may have set the zone first: the next request reads the settings again.
@@ -1096,9 +1155,10 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
         }
       }
       statements.push(sql(ROLL_DAY).bind(done.rolled, R), sql(ROLLED).bind(done.kind === 'first' ? done.rolled : ''));
-      // The vote, once a day: the zone most PCs report, locked once LOCK_PCS of them report it.
+      // The vote, once a day: the zone most PCs report, locked once LOCK_PCS of them report it
+      // (UTC never locks tz_source = 'pcs' so real school timezones always win).
       const vote = row.vote ? JSON.parse(row.vote) : null;
-      if (done.kind === 'first' && done.rolled === yesterday && vote && BY_VOTE.includes(',' + conf.tzSource + ',')) {
+      if (done.kind === 'first' && done.rolled === yesterday && vote && isAutoZone(vote[0]) && BY_VOTE.includes(',' + conf.tzSource + ',')) {
         const change = [vote[0], vote[1] >= LOCK_PCS ? 'pcs' : 'pc', weekStartOf(vote[0]), BY_VOTE, ''];
         statements.push(bound(ZONE_DIRTY, change), bound(ZONE, change));
         done.voted = { tz: vote[0], pcs: vote[1] };
@@ -1352,35 +1412,66 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       if (row[1] !== 1) continue;
       for (let i = 0; i < v.length; i++) facts[i] += v[i];
     }
-    // The engaged ms of sessions on the current portal and on the old one, the PCs, and the
-    // recent-7d vs prior-21d organic play windows per game.
-    const kinds = { 3: 0, 2: 0 }, pcs = new Set(), winBySlug = new Map();
+    // The engaged ms of sessions on the current portal and on the old one, the PCs,
+    // the recent-7d vs prior-21d organic + perf windows per game, daily perf aggregates, and daily builds.
+    const kinds = { 3: 0, 2: 0 }, pcs = new Set(), winBySlug = new Map(), perfByDay = new Map(), buildsByDay = new Map();
+    const blankWin = () => ({ opens: 0, ms: 0, b25: 0, allOpens: 0, f0: 0, fAll: 0, loads: 0, loadMs: 0, errs: 0 });
     for (const extras of parts) {
       for (const [, kind, ms] of extras.kinds) kinds[kind === '2' ? 2 : 3] += ms;
       for (const p of extras.pcs) pcs.add(p);
-      for (const [slug, rec, opens, ms, b25] of extras.windows || []) {
+      for (const [slug, rec, opens, ms, b25, allOpens = 0, f0 = 0, fAll = 0, loads = 0, loadMs = 0, errs = 0] of extras.windows || []) {
         let w = winBySlug.get(slug);
-        if (!w) winBySlug.set(slug, w = { r: { opens: 0, ms: 0, b25: 0 }, p: { opens: 0, ms: 0, b25: 0 } });
+        if (!w) winBySlug.set(slug, w = { r: blankWin(), p: blankWin() });
         const b = rec ? w.r : w.p;
         b.opens += opens; b.ms += ms; b.b25 += b25;
+        b.allOpens += allOpens; b.f0 += f0; b.fAll += fAll; b.loads += loads; b.loadMs += loadMs; b.errs += errs;
+      }
+      for (const [day, opens, f0, fAll, f3, loads, loadMs, ilSlow, ilAll, et, ex, el] of extras.perfDays || []) {
+        const d = perfByDay.get(day) || perfByDay.set(day, { opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, ilSlow: 0, ilAll: 0, et: 0, ex: 0, el: 0 }).get(day);
+        d.opens += opens; d.f0 += f0; d.fAll += fAll; d.f3 += f3; d.loads += loads; d.loadMs += loadMs;
+        d.ilSlow += ilSlow; d.ilAll += ilAll; d.et += et; d.ex += ex; d.el += el;
+      }
+      for (const [day, k, n] of extras.builds || []) {
+        if (!k) continue;
+        const m = buildsByDay.get(day) || buildsByDay.set(day, new Map()).get(day);
+        m.set(k, (m.get(k) || 0) + n);
       }
     }
+    const topBuild = map => {
+      if (!map || !map.size) return '';
+      let bestK = '', bestN = -1;
+      for (const [k, n] of map) if (n > bestN || (n === bestN && natural(k, bestK) < 0)) { bestK = k; bestN = n; }
+      return bestK;
+    };
 
     const sessions = total[D.sessions];
     const totals = group({}, sessions, () => ({
       engagedMinutes: minutes(total[D.engaged_ms]), avgEngagedMinutesPerSession: mean(total[D.engaged_ms] / 60000, sessions, 2),
       gameOpens: total[D.opens], roundsStarted: total[D.starts], roundsEnded: total[D.ends], errors: total[D.errors]
     }));
-    const daily = [];
+    const daily = [], perfDaily = [];
     for (let t = Date.parse(from + 'T00:00:00Z'), end = Date.parse(to + 'T00:00:00Z'); t <= end; t += DAY_MS) {
-      const day = utcDay(t), v = byDay.get(day);
+      const day = utcDay(t), v = byDay.get(day), p = perfByDay.get(day);
       daily.push(group({ day }, v ? v[D.sessions] : 0, () => ({ engagedMinutes: minutes(v ? v[D.engaged_ms] : 0), opens: v ? v[D.opens] : 0 })));
+      perfDaily.push(p ? {
+        day, opens: p.opens, smoothShare: ratio(p.f0, p.fAll), stallShare: ratio(p.f3, p.fAll), frames: p.fAll,
+        avgLoadMs: p.loads ? Math.round(p.loadMs / p.loads) : null, loads: p.loads, slowInputShare: ratio(p.ilSlow, p.ilAll),
+        errors: { t: p.et, x: p.ex, l: p.el }, build: topBuild(buildsByDay.get(day))
+      } : {
+        day, opens: 0, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, slowInputShare: null,
+        errors: { t: 0, x: 0, l: 0 }, build: topBuild(buildsByDay.get(day))
+      });
     }
     const modes = ['web', 'app'].filter(mode => total[D[mode]] > 0).map(mode => group({ mode }, total[D[mode]], () => ({})));
 
     // Per game.
-    const ZERO_WIN = { opens: 0, ms: 0, b25: 0 };
-    const winStat = b => ({ opens: b.opens, avgSec: mean(b.ms / 1000, b.opens, 1), bounce25Rate: ratio(b.b25, b.opens) });
+    const ZERO_WIN = blankWin();
+    const winStat = b => ({
+      opens: b.opens, avgSec: mean(b.ms / 1000, b.opens, 1), bounce25Rate: ratio(b.b25, b.opens),
+      allOpens: b.allOpens, frames: b.fAll, smoothShare: ratio(b.f0, b.fAll),
+      loads: b.loads, avgLoadMs: b.loads ? Math.round(b.loadMs / b.loads) : null,
+      errors: b.errs, failRate: ratio(b.errs, b.allOpens)
+    });
     const bySlug = sumRows(gameRows, 1);
     const games = [...bySlug.keys()].sort(natural).map(slug => {
       const g = bySlug.get(slug).v, c = codes(g, G), starts = g[G.starts], closes = g[G.closes];
@@ -1390,7 +1481,7 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       for (let i = 0; i < SOURCES.length; i++) if (g[G_SOURCES[i]]) sources[SOURCES[i]] = g[G_SOURCES[i]];
       return {
         slug, sessions: g[G.sessions], opens: g[G.opens], closes,
-        engagedMinutes: minutes(g[G.engaged_ms]), avgEngagedSecPerOpen: mean(g[G.engaged_ms] / 1000, closes, 1),
+        engagedMinutes: minutes(g[G.engaged_ms]), avgEngagedSecPerOpen: mean(g[G.engaged_ms] / 1000, g[G.opens], 1),
         rounds: { starts, ends: g[G.ends], codes: c },
         completionRate: ratio(c.w, starts), winRate: ratio(c.w, c.w + c.l), dropOffRate: ratio(c.q, starts),
         avgTier: mean(g[G.tier_sum], g[G.tier_n], 2),
@@ -1457,7 +1548,7 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     // The clock goes last, when the answer is sent (withClock).
     return {
       v: 1, range: { from, to, days: daily.length, legacyUntil: conf.legacyUntil, factsSince: conf.factsSince },
-      minSessions: MIN_SESSIONS, totals, daily, games, levels, sources, devices, modes, quality
+      minSessions: MIN_SESSIONS, totals, daily, perfDaily, games, levels, sources, devices, modes, quality
     };
   }
 

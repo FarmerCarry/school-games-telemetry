@@ -53,7 +53,8 @@ export function namesSource(catalogText = fs.readFileSync(CATALOG, 'utf8')) {
   const lines = games.map(g => '  ' + JSON.stringify(g.slug) + ': ' + JSON.stringify([catalogName(g, 'ar'), catalogName(g, 'en')]));
   const players = text => Math.max(...String(text || '1').split('-').map(Number).filter(Number.isFinite), 1);
   const info = games.map(g => '  ' + JSON.stringify(g.slug) + ': ' + JSON.stringify({ cats: g.cats || [], players: players(g.players), input: g.inputStyle || '',
-    dda: uses(g.slug, /\bKit\.dda\b/), track: uses(g.slug, /\bKit\.track\b/), tutorial: uses(g.slug, /\bstats\.tutorial\b/) }));
+    dda: uses(g.slug, /\bKit\.dda\b/), track: uses(g.slug, /\bKit\.track\b/), tutorial: uses(g.slug, /\bstats\.tutorial\b/),
+    webgl: uses(g.slug, /three\.min\.js|\bKit\.webgl\b|webgl\.js/) }));
   const cats = site.CATEGORIES.map(c => {
     if (!Object.hasOwn(CATEGORY_EN, c.id)) throw new Error('make-names: no English name for the category ' + c.id + ' (add it to CATEGORY_EN)');
     return '  ' + JSON.stringify(c.id) + ': ' + JSON.stringify([c.label, CATEGORY_EN[c.id]]);
@@ -61,8 +62,8 @@ export function namesSource(catalogText = fs.readFileSync(CATALOG, 'utf8')) {
   return '// Game names from the games site\'s js/catalog.js, written by make-names.mjs (do not edit).\n' +
     'window.SG_GAME_NAMES = {\n' + lines.join(',\n') + '\n};\n' +
     '// Each game\'s categories, the most players at once and its input style (js/catalog.js);\n' +
-    '// dda, track, tutorial: its code adapts the difficulty to each child, counts hits and\n' +
-    '// reaction times, shows a tutorial (games/<slug>/).\n' +
+    '// dda, track, tutorial, webgl: its code adapts the difficulty to each child, counts hits and\n' +
+    '// reaction times, shows a tutorial, or renders in 3D WebGL (games/<slug>/).\n' +
     'window.SG_GAME_INFO = {\n' + info.join(',\n') + '\n};\n' +
     '// Category names: [Arabic, English].\n' +
     'window.SG_CATEGORIES = {\n' + cats.join(',\n') + '\n};\n';

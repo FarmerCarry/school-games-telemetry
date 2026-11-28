@@ -40,8 +40,12 @@ const sums = (alias, columns) => columns.map(c => `TOTAL(${alias}.${c}) AS ${c}`
 // the session's start, and from each game played on that day). Each as one JSON text of
 // arrays (the Worker parses one string, and makes no object per row).
 const asArrays = (text, columns) => `SELECT json_group_array(json_array(${columns.join(', ')})) AS rows FROM (${text})`;
-const GAME_DAYS = src => asArrays(`SELECT x.day AS day, TOTAL(x.engaged_ms) AS ms, TOTAL(x.opens) AS opens FROM ${src.from} ` +
-  `WHERE ${src.days} AND x.a IN ${A_LIST} AND x.slug = ?3 GROUP BY 1`, ['day', 'ms', 'opens']);
+const GAME_DAYS = src => asArrays(`SELECT x.day AS day, TOTAL(x.engaged_ms) AS ms, TOTAL(x.opens) AS opens, ` +
+  `TOTAL(x.f0) AS f0, TOTAL(x.f0 + x.f1 + x.f2 + x.f3) AS f_all, TOTAL(x.f3) AS f3, ` +
+  `TOTAL(x.loads) AS loads, TOTAL(x.load_ms) AS load_ms, ` +
+  `TOTAL(x.error_t) AS et, TOTAL(x.error_x) AS ex, TOTAL(x.error_l) AS el FROM ${src.from} ` +
+  `WHERE ${src.days} AND x.a IN ${A_LIST} AND x.slug = ?3 GROUP BY 1`,
+  ['day', 'ms', 'opens', 'f0', 'f_all', 'f3', 'loads', 'load_ms', 'et', 'ex', 'el']);
 const STAT_SUMS = ROLLUPS.r_stat.sums;
 const GAME_METRICS = METRICS.filter(m => !['hour', 'sesslen', 'games'].includes(m));
 const STAT_ROWS = (keys, where, sums = STAT_SUMS) => `SELECT json_group_array(json_array(${[...keys, ...sums].join(', ')})) AS rows FROM (` +
@@ -150,18 +154,29 @@ export function adminViews(ctx) {
     }
     const parts = [closed, open].filter(Boolean).map(part => JSON.parse(part)), closedPart = closed ? parts[0] : null;
     const byDay = new Map();
-    for (const [day, ms, opens] of parts.flatMap(part => part.days || [])) {
-      const d = byDay.get(day) || byDay.set(day, { ms: 0, opens: 0 }).get(day);
-      d.ms += ms; d.opens += opens;
+    for (const [day, ms, opens, f0 = 0, fAll = 0, f3 = 0, loads = 0, loadMs = 0, et = 0, ex = 0, el = 0] of parts.flatMap(part => part.days || [])) {
+      const d = byDay.get(day) || byDay.set(day, { ms: 0, opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, et: 0, ex: 0, el: 0 }).get(day);
+      d.ms += ms; d.opens += opens; d.f0 += f0; d.fAll += fAll; d.f3 += f3;
+      d.loads += loads; d.loadMs += loadMs; d.et += et; d.ex += ex; d.el += el;
     }
     const stats = closedPart?.stats || [], flowsOut = new Map();
     for (const row of stats) if (row[0] === 'flow') flowsOut.set(row[1], (flowsOut.get(row[1]) || 0) + row[3]);
     const flowsIn = new Map();
     for (const [from, n] of closedPart?.flowsIn || []) flowsIn.set(from, (flowsIn.get(from) || 0) + n);
     const top = (map, name) => [...map].sort((a, b) => b[1] - a[1] || natural(a[0], b[0])).map(([key, n]) => ({ [name]: key, n }));
+    const days = dayList(from, to);
     return answer(now, {
       slug, range: range(from, to),
-      daily: dayList(from, to).map(day => { const d = byDay.get(day) || { ms: 0, opens: 0 }; return { day, minutes: minutes(d.ms), opens: d.opens }; }),
+      daily: days.map(day => { const d = byDay.get(day) || { ms: 0, opens: 0 }; return { day, minutes: minutes(d.ms), opens: d.opens }; }),
+      perfDaily: days.map(day => {
+        const d = byDay.get(day);
+        if (!d) return { day, opens: 0, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, errors: { t: 0, x: 0, l: 0 } };
+        return {
+          day, opens: d.opens, smoothShare: ratio(d.f0, d.fAll), stallShare: ratio(d.f3, d.fAll), frames: d.fAll,
+          avgLoadMs: d.loads ? Math.round(d.loadMs / d.loads) : null, loads: d.loads,
+          errors: { t: d.et, x: d.ex, l: d.el }
+        };
+      }),
       stats: { columns: ['metric', 'k1', 'k2', ...STAT_SUMS], rows: stats },
       flowsIn: top(flowsIn, 'from'), flowsOut: top(flowsOut, 'to')
     });

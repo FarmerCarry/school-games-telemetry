@@ -127,12 +127,18 @@ export const EVENTS_V3 = {
 // The kinds whose fields after the declared ones are read past (the declared ones must
 // be there and valid).
 const OPEN_ENDED = new Set(['ss']);
+// Optional trailing fields accepted on wire version 3 events (e.g. gp may append cumulative
+// [il[6], f[4]] in the same order as gx so unclosed visits retain smoothness & input latency).
+const OPTIONAL_V3 = { gp: [histogram(6, LIMITS.count), histogram(4, LIMITS.frames)] };
 
 // The cleaned event as a new array, or null when it is unknown or malformed.
 export function cleanEvent(event, kinds = EVENTS) {
   if (!Array.isArray(event) || typeof event[0] !== 'string' || !Object.hasOwn(kinds, event[0])) return null;
-  const fields = kinds[event[0]];
-  if (OPEN_ENDED.has(event[0]) ? event.length < fields.length + 1 : event.length !== fields.length + 1) return null;
+  const base = kinds[event[0]];
+  const opt = kinds === EVENTS_V3 ? OPTIONAL_V3[event[0]] : null;
+  const withOpt = !!opt && event.length === base.length + opt.length + 1;
+  const fields = withOpt ? [...base, ...opt] : base;
+  if (!withOpt && (OPEN_ENDED.has(event[0]) ? event.length < fields.length + 1 : event.length !== fields.length + 1)) return null;
   const out = [event[0]];
   for (let i = 0; i < fields.length; i++) {
     const value = fields[i](event[i + 1]);

@@ -35,6 +35,13 @@ export function zoneName(z) {
   if (typeof z === 'string' && UTC_NAMES.has(z)) return 'UTC';
   return isZone(z) ? z : null;
 }
+// Whether a zone may lock the automatic PC vote (tz_source = 'pcs') or supersede a provisional
+// UTC clock: excludes 'UTC' so privacy/headless browsers reporting Etc/UTC cannot lock a school
+// out of its real timezone.
+export function isAutoZone(z) {
+  const name = zoneName(z);
+  return !!name && name !== 'UTC';
+}
 
 function format(zone) {
   let f = formats.get(zone);

@@ -990,6 +990,10 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
     clock: UTC_CLOCK('2026-10-21'),
     totals: { sessions: 4, engagedMinutes: 2.8, avgEngagedMinutesPerSession: 0.71, gameOpens: 5, roundsStarted: 5, roundsEnded: 5, errors: 1 },
     daily: [{ day: '2026-10-20', sessions: 3, engagedMinutes: 2.8, opens: 4 }, { day: '2026-10-21', sessions: 1, engagedMinutes: 0, opens: 1 }],
+    perfDaily: [
+      { day: '2026-10-20', opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300, avgLoadMs: 1000, loads: 3, slowInputShare: 0, errors: { t: 0, x: 0, l: 0 }, build: 'src' },
+      { day: '2026-10-21', opens: 1, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, slowInputShare: null, errors: { t: 1, x: 0, l: 0 }, build: '5c18c6d2d1c052ad' }
+    ],
     games: [
       {
         slug: 'road-hopper', sessions: 3, opens: 3, closes: 3, engagedMinutes: 2.3, avgEngagedSecPerOpen: 46.7,
@@ -1278,7 +1282,11 @@ async function studentDays(t) {
 const RANGE = { from: '2026-10-19', to: '2026-10-20', days: 2 };
 const GAME = {
   v: 1, slug: 'road-hopper', range: RANGE,
-  daily: [{ day: '2026-10-19', minutes: 3, opens: 1 }, { day: '2026-10-20', minutes: 6.8, opens: 4 }]
+  daily: [{ day: '2026-10-19', minutes: 3, opens: 1 }, { day: '2026-10-20', minutes: 6.8, opens: 4 }],
+  perfDaily: [
+    { day: '2026-10-19', opens: 1, smoothShare: 1, stallShare: 0, frames: 100, avgLoadMs: null, loads: 0, errors: { t: 0, x: 0, l: 0 } },
+    { day: '2026-10-20', opens: 4, smoothShare: 1, stallShare: 0, frames: 300, avgLoadMs: null, loads: 0, errors: { t: 0, x: 0, l: 0 } }
+  ]
 };
 const STAT_COLUMNS = ['n', 'w', 'l', 'q', 'ms', 'win_ms', 'hits', 'misses', 'rt_sum', 'rt_n', 'inputs', 'gap_sum', 'gap_n'];
 const pcRow = (p, fields) => ({ p, label: p.slice(0, 4).toUpperCase(), firstDay: '2026-10-19', lastDay: '2026-10-20', days: 2, smoothShare: 1, stallShare: 0,
@@ -1897,8 +1905,8 @@ test('KPIs compute 7d-vs-21d organic trend windows and cross-session PC repeat o
   const before = await store.kpis(query, queryAt);
   const rh = before.games.find(g => g.slug === 'road-hopper');
   assert.deepEqual(rh.trend, {
-    recent: { opens: 10, avgSec: 30, bounce25Rate: 0 },
-    prior: { opens: 10, avgSec: 180, bounce25Rate: 0 }
+    recent: { opens: 10, avgSec: 30, bounce25Rate: 0, allOpens: 11, frames: 5100, smoothShare: 1, loads: 0, avgLoadMs: null, errors: 0, failRate: 0 },
+    prior: { opens: 10, avgSec: 180, bounce25Rate: 0, allOpens: 10, frames: 5000, smoothShare: 1, loads: 0, avgLoadMs: null, errors: 0, failRate: 0 }
   });
   // 10 plays_b=0 opens on Oct 5 + 1 plays_b=0 surprise open on Oct 25 = 11 plays_b=0 opens on PC P => 10 pcRepeatOpens.
   // The 10 plays_b=2 opens on Oct 25 are already counted in playsBefore[1..4], NOT in r_pc_game_day.
@@ -1952,5 +1960,115 @@ test('main.mjs starts from the environment without the SQLite warning and refuse
     assert.equal(run.status, 1, name + '=' + value);
     assert.match(run.stderr, message);
   }
+});
+
+test('D1 efficiency: duplicate v3 retry from a rolled day writes 0 rows, skips LATE re-roll, and skips stale live upsert', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T10:00:00Z');
+  const batch = envelope3('dd0000000001', [
+    ['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0],
+    ['gx', 61, 1, 'road-hopper', 60000, z6, [500, 10, 0, 0]], ['se', 62, 60000, 'u']
+  ], { p: P, z: 'Asia/Riyadh', w: 62 });
+  await store.ingest(validateBatch(batch), t0);
+  // Roll 2026-10-19 after 01:00 local on 2026-10-20.
+  const tRoll = Date.parse('2026-10-20T02:00:00Z');
+  assert.equal((await store.rollupStep(tRoll)).rolled, '2026-10-19');
+  assert.equal((await db.prepare("SELECT dirty FROM roll_days WHERE day = '2026-10-19'").all()).results[0].dirty, 0);
+  await db.prepare('DELETE FROM live').run();
+  // Re-deliver the exact same batch on 2026-10-20 (duplicate pagehide retry with newer w, >5 min old).
+  const tRetry = Date.parse('2026-10-20T09:00:00Z');
+  const retryBatch = { ...batch, w: Math.round((tRetry - (t0 - 62000)) / 1000) };
+  await store.ingest(validateBatch(retryBatch), tRetry);
+  assert.equal((await db.prepare("SELECT dirty FROM roll_days WHERE day = '2026-10-19'").all()).results[0].dirty, 0,
+    'duplicate v3 retry must NOT mark rolled day dirty');
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM live').all()).results[0].n, 0,
+    'stale retry (>5 min old) must NOT upsert live table');
+  // A genuinely new late event on that rolled day DOES mark it dirty = 1.
+  const lateNew = envelope3('dd0000000001', [['go', 70, 2, 'bubble-bop', 'catalog', 0, 0]],
+    { p: P, z: 'Asia/Riyadh', w: Math.round((tRetry - (t0 - 62000)) / 1000) });
+  await store.ingest(validateBatch(lateNew), tRetry);
+  assert.equal((await db.prepare("SELECT dirty FROM roll_days WHERE day = '2026-10-19'").all()).results[0].dirty, 1,
+    'genuinely new late fact must mark rolled day dirty');
+  db.close();
+});
+
+test('clock hygiene: UTC never locks tz_source=pcs, real school zone supersedes provisional UTC, and PLAN gates st_pcs vote once locked', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t1 = Date.parse('2026-10-19T10:00:00Z');
+  // 1. Even 3 headless/privacy PCs reporting UTC only set provisional tz_source='pc'.
+  for (let i = 1; i <= 3; i++) {
+    await store.ingest(validateBatch(envelope3('ee000000000' + i, [['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0]],
+      { p: `aa112233445${i}`, z: 'UTC', w: 2 })), t1 + i * 1000);
+  }
+  let s = await store.settings(t1 + 5000);
+  assert.deepEqual([s.clock.tz, s.clock.source], ['UTC', 'pc']);
+  // 2. Nightly cron runs: UTC must NOT lock tz_source to 'pcs' even with >=3 PCs.
+  await store.rollupStep(Date.parse('2026-10-20T02:00:00Z'));
+  s = await store.settings(Date.parse('2026-10-20T02:05:00Z'));
+  assert.deepEqual([s.clock.tz, s.clock.source], ['UTC', 'pc'], 'UTC must not lock tz_source to pcs');
+  // 3. Real school PCs reporting Asia/Riyadh supersede provisional UTC cleanly!
+  const t2 = Date.parse('2026-10-20T08:00:00Z');
+  for (let i = 1; i <= 3; i++) {
+    await store.ingest(validateBatch(envelope3('ee000000001' + i, [['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0]],
+      { p: `bb112233445${i}`, z: 'Asia/Riyadh', w: 2 })), t2 + i * 1000);
+  }
+  s = await store.settings(t2 + 5000);
+  assert.deepEqual([s.clock.tz, s.clock.source], ['Asia/Riyadh', 'pc']);
+  // 4. Nightly cron votes Asia/Riyadh (>=3 PCs) -> locks tz_source='pcs'.
+  await store.rollupStep(Date.parse('2026-10-21T02:00:00Z'));
+  s = await store.settings(Date.parse('2026-10-21T02:05:00Z'));
+  assert.deepEqual([s.clock.tz, s.clock.source], ['Asia/Riyadh', 'pcs']);
+  // 5. Once locked, PLAN's vote subquery is gated off (st_pcs not scanned even with fresh PCs).
+  const voteCheck = await db.prepare(
+    "SELECT CASE WHEN (SELECT value FROM settings WHERE key = 'tz_source') IN ('none', 'dashboard', 'pc') THEN " +
+    "(SELECT json_array(z, n) FROM (SELECT z, COUNT(*) AS n FROM st_pcs WHERE last_s >= 0 AND z <> '' AND z <> 'UTC' GROUP BY z ORDER BY 2 DESC, z LIMIT 1)) END AS vote"
+  ).all();
+  assert.equal(voteCheck.results[0].vote, null);
+  db.close();
+});
+
+test('telemetry accuracy: avgEngagedSecPerOpen divides by opens (not closes) and gp optional [il, f] merges monotonically via MAX()', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T10:00:00Z');
+  // Validate 5-elem gp, 7-elem gp, and malformed 7-elem gp (dropped).
+  const ok5 = validateBatch(envelope3('ff0000000001', [['ss', 0], ['go', 1, 1, 'dino-3d', 'catalog', 0, 0], ['gp', 30, 1, 'dino-3d', 30000]], { p: P, z: '', w: 30 }));
+  assert.equal(ok5.events.length, 3);
+  const bad7 = validateBatch(envelope3('ff0000000001', [['gp', 30, 1, 'dino-3d', 30000, [1, 2], [3]]], { p: P, z: '', w: 30 }));
+  assert.equal(bad7.events.length, 0, 'malformed trailing histograms on gp are dropped');
+
+  // Visit 1: closed (30s). Visit 2: unclosed with two 7-elem gp heartbeats (60s -> 90s) + out-of-order retry (40s).
+  await store.ingest(validateBatch(envelope3('ff0000000001', [
+    ['ss', 0],
+    ['go', 1, 1, 'dino-3d', 'catalog', 0, 0],
+    ['gx', 31, 1, 'dino-3d', 30000, [10, 5, 2, 1, 0, 0], [300, 10, 0, 0]],
+    ['go', 35, 2, 'dino-3d', 'catalog', 0, 0],
+    ['gp', 95, 2, 'dino-3d', 60000, [20, 10, 5, 2, 1, 0], [600, 40, 10, 2]]
+  ], { p: P, z: '', w: 95 })), t0);
+  // Newer heartbeat increases counts; older retry must NOT overwrite higher counts.
+  await store.ingest(validateBatch(envelope3('ff0000000001', [
+    ['gp', 125, 2, 'dino-3d', 90000, [30, 15, 5, 3, 2, 1], [900, 60, 15, 3]]
+  ], { p: P, z: '', w: 125 })), t0 + 30000);
+  await store.ingest(validateBatch(envelope3('ff0000000001', [
+    ['gp', 75, 2, 'dino-3d', 40000, [5, 1, 0, 0, 0, 0], [100, 5, 0, 0]]
+  ], { p: P, z: '', w: 130 })), t0 + 35000);
+
+  const checkKpis = async label => {
+    const k = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, Date.parse('2026-10-20T12:00:00Z'));
+    const g = k.games.find(x => x.slug === 'dino-3d');
+    assert.equal(g.opens, 2, label);
+    assert.equal(g.closes, 1, label);
+    // Total engaged = 30s + 90s = 120s over 2 opens => 60.0s (NOT 120s / 1 close = 120s!).
+    assert.equal(g.avgEngagedSecPerOpen, 60, label + ': divides by opens, not closes');
+    // Unclosed visit 2 retained its gp histograms via MAX(): [300+900, 10+60, 0+15, 0+3] = [1200, 70, 15, 3].
+    assert.deepEqual(g.frames.counts, [1200, 70, 15, 3], label + ': gp frames retained and merged via MAX()');
+    assert.deepEqual(g.il, [40, 20, 7, 4, 2, 1], label + ': gp input latency retained and merged via MAX()');
+  };
+  await checkKpis('before rollup');
+  await store.rollupStep(Date.parse('2026-10-20T02:00:00Z'));
+  await checkKpis('after rollup');
+  db.close();
 });
 

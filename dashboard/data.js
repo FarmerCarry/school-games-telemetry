@@ -18,10 +18,11 @@
 
   tabs.data = {
     load: function (ctx) {
+      var scripts = ctx.loadScripts(['dictionary.js', 'zip.js', 'export.js']);
       var settings = ctx.demo() ? ctx.get('settings', {}) : ctx.request('/v1/admin/settings');
-      return Promise.all([settings, ctx.part(ctx.get('kpis', {}))]).then(function (x) {
-        ctx.state.settings = x[0];
-        return { settings: x[0], kpis: x[1] };
+      return Promise.all([scripts, settings, ctx.part(ctx.get('kpis', {}))]).then(function (x) {
+        ctx.state.settings = x[1];
+        return { settings: x[1], kpis: x[2] };
       });
     },
     render: function (ctx, view, data) {

@@ -105,7 +105,7 @@
     var c = ctx.card(sec, 'flows-card', null, T.flowsTopSub, true);
     var edges = R.flows(rows, { games: true }).slice(0, 10);
     var max = edges.length ? edges[0].n : 1;
-    var label = function (e) { return ctx.gameName(e.from) + ' → ' + ctx.gameName(e.to); };
+    var label = function (e) { return ctx.gameName(e.from) + (ctx.rtl() ? ' ← ' : ' → ') + ctx.gameName(e.to); };
     if (!edges.length) ctx.note(c.chart, T.noData);
     else ctx.draw(function () {
       if (c.chart.hidden) return;

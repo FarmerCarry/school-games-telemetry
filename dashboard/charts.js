@@ -34,9 +34,10 @@
     return node;
   }
   var r1 = function (v) { return Math.round(v * 10) / 10; };
-  // A label made of numbers only ("4–5", "+3", "07") reads left to right even in an
-  // Arabic page: in right-to-left text the bidi rules would show "5–4" and "3+".
-  var NUMERIC = /^[\d\s.,:+%–<>-]+$/;
+  // A label made of numbers/math tokens only ("4–5", "+3", "<1%", "≥2") reads left to right
+  // even in an Arabic page: in RTL text the bidi rules would mirror < / > and flip "5–4".
+  var NUMERIC = /^[\d\s.,:+%–<>≥≤—-]+$/;
+  var isNumeric = function (text) { return text != null && NUMERIC.test(String(text)); };
   var dirOf = function (text, rtl) { return NUMERIC.test(String(text)) ? 'ltr' : rtl ? 'rtl' : 'ltr'; };
 
   // ---- tooltip: one for the page ------------------------------------------
@@ -59,7 +60,7 @@
         var key = h('span', { class: 'tip-key ' + (row.swatch === 'bar' ? 'is-bar' : 'is-line') }, line);
         key.style.background = row.color;
       }
-      h('span', { class: 'tip-value' }, line, row.value);
+      h('span', { class: 'tip-value', dir: isNumeric(row.value) ? 'ltr' : null }, line, row.value);
       if (row.label) h('span', { class: 'tip-label' }, line, row.label);
     });
     if (content.note) h('div', { class: 'tip-note' }, t, content.note);
@@ -154,7 +155,7 @@
     var axis = opts.axis || compact, format = opts.format || compact;
     var font = '12px ' + getComputedStyle(host).fontFamily;
     var axisW = Math.ceil(Math.max.apply(null, yt.map(function (v) { return textWidth(axis(v), font); }))) + 10;
-    var top = 22, bottom = 26, padEnd = 12;
+    var top = opts.markers && opts.markers.length ? 28 : 22, bottom = 26, padEnd = 12;
     var left = rtl ? padEnd : axisW, right = rtl ? W - axisW : W - padEnd;
     var plotH = H - top - bottom;
     var X = function (i) { var f = n > 1 ? i / (n - 1) : 0.5; return rtl ? right - f * (right - left) : left + f * (right - left); };
@@ -190,7 +191,34 @@
       s('text', { x: r1(x), y: H - 7, class: 'tick', 'text-anchor': anchor, direction: dir }, svg, points[i].tick);
     }
 
+    // Optional horizontal threshold reference line (e.g. 90% smoothness target).
+    if (opts.refLine && opts.refLine.value != null && opts.refLine.value >= 0 && opts.refLine.value <= yMax) {
+      var ry = r1(Y(opts.refLine.value)) + 0.5;
+      s('line', { x1: left, x2: right, y1: ry, y2: ry, class: 'ref-line' }, grid);
+      if (opts.refLine.label) {
+        s('text', { x: rtl ? right - 4 : left + 4, y: ry - 4, class: 'ref-label', 'text-anchor': rtl ? 'end' : 'start', direction: 'ltr' }, grid, opts.refLine.label);
+      }
+    }
+    // Optional vertical deploy-version markers where the dominant site build changed.
+    if (opts.markers && opts.markers.length) {
+      var mGroup = s('g', { class: 'deploy-markers' }, svg), mPlaced = [];
+      opts.markers.forEach(function (m) {
+        if (m.index < 0 || m.index >= n) return;
+        var mx = r1(X(m.index)) + 0.5;
+        s('line', { x1: mx, x2: mx, y1: top - 4, y2: Y(0), class: 'deploy-line' }, mGroup);
+        if (m.label) {
+          var mw = textWidth(m.label, '11px ' + getComputedStyle(host).fontFamily) + 8;
+          var x0 = Math.max(Math.min(left, right), Math.min(Math.max(left, right) - mw, mx - mw / 2));
+          if (!mPlaced.some(function (b) { return x0 < b[1] + 4 && x0 + mw > b[0] - 4; })) {
+            mPlaced.push([x0, x0 + mw]);
+            s('rect', { x: r1(x0), y: 2, width: r1(mw), height: 15, rx: 4, class: 'deploy-pill' }, mGroup);
+            s('text', { x: r1(x0 + mw / 2), y: 13, class: 'deploy-tag', 'text-anchor': 'middle', direction: 'ltr' }, mGroup, m.label);
+          }
+        }
+      });
+    }
     // The line breaks at a day without a number (an older server's); an isolated day is a dot.
+    // When partialLast is set, the final segment to today is dashed so partial data is obvious.
     var segs = [], cur = [];
     points.forEach(function (p, i) {
       if (p.value == null) { if (cur.length) segs.push(cur); cur = []; } else cur.push(i);
@@ -202,12 +230,24 @@
         s('circle', { cx: r1(X(seg[0])), cy: r1(Y(points[seg[0]].value)), r: 3, fill: opts.color }, marks);
         return;
       }
-      var d = seg.map(function (i, k) {
+      var hasPartial = !!(opts.partialLast && seg[seg.length - 1] === n - 1 && seg.length >= 2);
+      var solidSeg = hasPartial ? seg.slice(0, -1) : seg;
+      var dAll = seg.map(function (i, k) {
         return (k ? 'L' : 'M') + r1(X(i)) + ' ' + r1(Y(points[i].value));
       }).join('');
-      s('path', { d: d + 'L' + r1(X(seg[seg.length - 1])) + ' ' + r1(Y(0)) + 'L' + r1(X(seg[0])) + ' ' + r1(Y(0)) + 'Z',
+      s('path', { d: dAll + 'L' + r1(X(seg[seg.length - 1])) + ' ' + r1(Y(0)) + 'L' + r1(X(seg[0])) + ' ' + r1(Y(0)) + 'Z',
         fill: opts.color, class: 'area' }, marks);
-      s('path', { d: d, stroke: opts.color, class: 'line' }, marks);
+      if (solidSeg.length >= 2) {
+        var dSolid = solidSeg.map(function (i, k) {
+          return (k ? 'L' : 'M') + r1(X(i)) + ' ' + r1(Y(points[i].value));
+        }).join('');
+        s('path', { d: dSolid, stroke: opts.color, class: 'line' }, marks);
+      }
+      if (hasPartial) {
+        var p0 = seg[seg.length - 2], p1 = seg[seg.length - 1];
+        var dPart = 'M' + r1(X(p0)) + ' ' + r1(Y(points[p0].value)) + 'L' + r1(X(p1)) + ' ' + r1(Y(points[p1].value));
+        s('path', { d: dPart, stroke: opts.color, class: 'line is-partial' }, marks);
+      }
     });
     points.forEach(function (p, i) {
       if (p.value == null) s('rect', { x: r1(X(i)) - 3, y: r1(Y(0)) - 1, width: 6, height: 3, rx: 1.5, class: 'no-day' }, marks);
@@ -215,11 +255,15 @@
     // The newest shown value gets a dot and its number.
     for (var last = n - 1; last >= 0 && points[last].value == null; last--);
     if (last >= 0) {
-      var lx = X(last), ly = Y(points[last].value);
-      s('circle', { cx: r1(lx), cy: r1(ly), r: 4, fill: opts.color, class: 'end-dot' }, marks);
+      var lx = X(last), ly = Y(points[last].value), lastPartial = !!(opts.partialLast && last === n - 1);
+      s('circle', { cx: r1(lx), cy: r1(ly), r: 4, fill: lastPartial ? 'var(--surface)' : opts.color, stroke: lastPartial ? opts.color : null,
+        class: 'end-dot' + (lastPartial ? ' is-partial' : '') }, marks);
       var atEdge = last === n - 1;
-      s('text', { x: r1(lx), y: r1(ly) - 10, class: 'end-label', direction: 'ltr',
-        'text-anchor': atEdge ? (rtl ? 'start' : 'end') : 'middle' }, marks, format(points[last].value));
+      var nearMarker = opts.markers && opts.markers.some(function (m) { return Math.abs(X(m.index) - lx) < 42; });
+      var labelY = ly < top + 14 && nearMarker ? ly + 17 : ly - 10;
+      var endText = format(points[last].value), endDir = dirOf(endText, rtl);
+      var endAnchor = atEdge ? (rtl ? (endDir === 'rtl' ? 'end' : 'start') : 'end') : 'middle';
+      s('text', { x: r1(lx), y: r1(labelY), class: 'end-label', direction: endDir, 'text-anchor': endAnchor }, marks, endText);
     }
 
     // Crosshair: snaps to the nearest day.
@@ -550,7 +594,8 @@
         if (track) s('path', { d: barPath(X(labelW), X(barEnd), by, barH, 4), class: 'track' }, g);
         if (w) s('path', { d: barPath(X(labelW), X(labelW + w), by, barH, 4), fill: color, class: 'bar' }, g);
         var vx = track ? barEnd + 10 : labelW + w + 8;
-        s('text', { x: X(vx), y: base, class: 'bar-value', 'text-anchor': 'start', direction: dir }, g, row.valueText);
+        var vdir = dirOf(row.valueText, rtl);
+        s('text', { x: X(vx), y: base, class: 'bar-value', 'text-anchor': vdir === dir ? 'start' : 'end', direction: vdir }, g, row.valueText);
         var sx = vx + textWidth(row.valueText, valueFont) + 8, sub = subOf(row);
         if (sub) { s('text', { x: X(sx), y: base, class: 'bar-sub', 'text-anchor': 'start', direction: dir }, g, sub); sx += textWidth(sub, subFont) + 8; }
         if (row.pill) {
@@ -560,9 +605,10 @@
         }
       } else {
         var rowValueW = textWidth(row.valueText, valueFont), rowSubW = row.sub ? textWidth(row.sub, subFont) + 10 : 0;
+        var nvdir = dirOf(row.valueText, rtl);
         s('text', { x: X(0), y: y + 14, class: 'bar-label' + (row.pill ? ' is-small' : ''), 'text-anchor': 'start', direction: dir }, g, fit(row.label, W - rowValueW - rowSubW - 14, labelFont));
         if (row.sub) s('text', { x: X(W - rowValueW - 8), y: y + 14, class: 'bar-sub', 'text-anchor': 'end', direction: dir }, g, row.sub);
-        s('text', { x: X(W), y: y + 14, class: 'bar-value', 'text-anchor': 'end', direction: dir }, g, row.valueText);
+        s('text', { x: X(W), y: y + 14, class: 'bar-value', 'text-anchor': nvdir === dir ? 'end' : 'start', direction: nvdir }, g, row.valueText);
         var sy = y + 22, sw = row.value > 0 ? Math.max(2, (row.value / max) * W) : 0;
         if (track) s('path', { d: barPath(X(0), X(W), sy, barH, 4), class: 'track' }, g);
         if (sw) s('path', { d: barPath(X(0), X(sw), sy, barH, 4), fill: color, class: 'bar' }, g);
@@ -608,8 +654,9 @@
       var tr = h('tr', null, body);
       row.forEach(function (cell, i) {
         var muted = cell && typeof cell === 'object' && !cell.node;
-        var td = h(i ? 'td' : 'th', { scope: i ? null : 'row', class: (columns[i].num ? 'num' : '') + (muted ? ' muted' : '') || null }, tr,
-          muted ? cell.text : cell && cell.node ? null : cell);
+        var text = muted ? cell.text : cell && cell.node ? null : cell;
+        var td = h(i ? 'td' : 'th', { scope: i ? null : 'row', class: (columns[i].num ? 'num' : '') + (muted ? ' muted' : '') || null,
+          dir: columns[i].num && isNumeric(text) ? 'ltr' : null }, tr, text);
         if (cell && cell.node) td.appendChild(cell.node);
         if (muted && cell.colspan) td.setAttribute('colspan', cell.colspan);
       });
@@ -620,6 +667,6 @@
   window.SGCharts = {
     h: h, s: s, lineChart: lineChart, barList: barList, stackedBar: stackedBar, table: table, fit: fit,
     columns: columns, multiples: multiples, heatmap: heatmap, stackRows: stackRows,
-    interactive: interactive, hideTip: hideTip, compact: compact
+    interactive: interactive, hideTip: hideTip, compact: compact, isNumeric: isNumeric
   };
 }());

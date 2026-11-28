@@ -23,7 +23,7 @@
   var KPI_EVERY_MS = 5 * 60000, LIVE_EVERY_MS = 30000, MAX_RANGE = 366;
   var PERIODS = [1, 7, 30, 90, 'year', 'custom'], DEMO_PERIODS = [1, 7, 30, 90];
   var TABS = ['overview', 'games', 'habits', 'pcs', 'data'];
-  var KEY = { lang: 'sg:dash:lang', theme: 'sg:dash:theme', token: 'sg:dash:token', tab: 'sg:dash:tab', period: 'sg:dash:period' };
+  var KEY = { lang: 'sg:dash:lang', theme: 'sg:dash:theme', token: 'sg:dash:token', tab: 'sg:dash:tab', period: 'sg:dash:period', clock: 'sg:dash:clock' };
   var TOP = 10;
   var SLUG_RE = /^[a-z0-9-]{1,40}$/;
 
@@ -71,6 +71,15 @@
   function savePeriod() {
     save(KEY.period, state.period === 'custom' && state.custom ? 'custom:' + state.custom.from + ':' + state.custom.to : String(state.period));
   }
+  (function restoreClock() {
+    if (state.demo) return;
+    try {
+      var c = JSON.parse(load(KEY.clock) || 'null');
+      if (c && typeof c === 'object' && R.isDay(c.today) && typeof c.tz === 'string') {
+        state.clock = { tz: c.tz, source: String(c.source || 'none'), offsetMin: Number(c.offsetMin) || 0, today: c.today };
+      }
+    } catch (e) { /* ignore */ }
+  }());
 
   // ---- game names ---------------------------------------------------------------
   // Bundled in names.js (make-names.mjs). No script from another site ever runs here:
@@ -93,7 +102,7 @@
   var longDay = function (day) { return dayText(day, { weekday: 'long', day: 'numeric', month: 'long' }); };
   function weekdayName(wd, style) { return dayText(R.shift('2026-01-04', wd), { weekday: style || 'long' }); }   // 4 Jan 2026 is a Sunday
   function timeText(date) {
-    return new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit' }).format(date);
+    return new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date);
   }
   function minutesText(m) { var d = I.duration(m, state.lang); return d.value + ' ' + d.unit; }
   function secondsText(ms) { return ms == null ? '—' : t().secondsValue(I.seconds(ms)); }
@@ -255,12 +264,31 @@
   }
   var failed = function (x) { return !x || !!x.failed; };
 
+  // Lazy script loader for heavy tab-only bundles (dictionary.js, zip.js, export.js on #/data).
+  var scriptPromises = {};
+  function loadScript(src) {
+    if (scriptPromises[src]) return scriptPromises[src];
+    scriptPromises[src] = new Promise(function (resolve, reject) {
+      var el = document.createElement('script');
+      el.src = src;
+      el.onload = function () { resolve(); };
+      el.onerror = function () { delete scriptPromises[src]; reject(new Failure('network')); };
+      document.head.appendChild(el);
+    });
+    return scriptPromises[src];
+  }
+  function loadScripts(urls) {
+    return urls.reduce(function (p, src) { return p.then(function () { return loadScript(src); }); }, Promise.resolve());
+  }
+
   // ---- the school's clock ------------------------------------------------------------
   function setClock(clock) {
     var old = state.clock && JSON.stringify(state.clock);
     state.clock = { tz: String(clock.tz || ''), source: String(clock.source || 'none'), offsetMin: Number(clock.offsetMin) || 0,
       today: String(clock.today || '') };
-    if (old !== JSON.stringify(state.clock)) renderClock();
+    var next = JSON.stringify(state.clock);
+    if (!state.demo) save(KEY.clock, next);
+    if (old !== next) renderClock();
   }
   function browserZone() {
     try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { return ''; }
@@ -292,8 +320,10 @@
     var m = Math.abs(min), sign = min < 0 ? '-' : '+';
     return 'UTC' + (m ? sign + Math.floor(m / 60) + (m % 60 ? ':' + String(m % 60).padStart(2, '0') : '') : '');
   }
-  // The school's time now, for the clock line.
+  // The school's time now, for the clock line (pinned in demo mode when settings.clock.now is present).
   function schoolTime(clock) {
+    var pinned = state.demo && state.settings && state.settings.clock && state.settings.clock.now;
+    if (typeof pinned === 'string' && /^\d\d:\d\d$/.test(pinned)) return pinned;
     try {
       return new Intl.DateTimeFormat('en-GB', { timeZone: clock.tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
     } catch (e) {
@@ -413,7 +443,7 @@
     C.hideTip();
     renderTabs();
     renderFilters();
-    refreshView({ top: true });
+    refreshView({ top: true, keepCache: true });
   });
   function renderTabs() { keepFocus(drawTabs); }
   function drawTabs() {
@@ -582,6 +612,7 @@
     state.views = {}; state.cache = {};
     state.clock = null; state.settings = null; state.clockPosted = false; state.clockOpen = false; state.clockNotice = null; state.zoneMoved = false;
     save(KEY.token, null);
+    save(KEY.clock, null);
     clearView();
     showSignIn(reason ? { kind: reason } : null);
   }
@@ -596,8 +627,13 @@
     renderTabs();
     renderFilters();
     renderClock();
-    // The school's day decides the period, so the clock comes first.
-    loadSettings().then(function () { renderFilters(); refreshView(); });
+    // Fetch settings and the active tab in parallel; only re-fetch if the school's day changed.
+    var startDay = today();
+    refreshView();
+    loadSettings().then(function () {
+      renderFilters();
+      if (!state.demo && today() !== startDay) refreshView();
+    });
     if (!haveLive) refreshLive();
     startTimers();
   }
@@ -667,7 +703,12 @@
     });
     return group;
   }
-  function changed() { renderFilters(); refreshView(); }
+  function changed() {
+    var cur = routeKey(state.route);
+    Object.keys(state.views).forEach(function (k) { if (k !== cur) delete state.views[k]; });
+    renderFilters();
+    refreshView();
+  }
   function renderFilters() { keepFocus(drawFilters); }
   function drawFilters() {
     var T = t(), periods = state.demo ? DEMO_PERIODS : PERIODS;
@@ -823,10 +864,10 @@
     var el = h('div', { class: 'tile', 'data-key': key, 'data-value': raw == null ? '' : String(raw) }, parent);
     h('div', { class: 'tile-label' }, el, label);
     var v = h('div', { class: 'tile-value' }, el);
-    h('span', { class: 'tile-number' }, v, value);
+    h('span', { class: 'tile-number', dir: C.isNumeric(value) ? 'ltr' : null }, v, value);
     if (unit) h('span', { class: 'tile-unit' }, v, unit);
     var hintNode = h('div', { class: 'tile-hint' }, el, hint);
-    return { el: el, hint: hintNode };
+    return { el: el, value: v, hint: hintNode };
   }
   // A link to a page of the dashboard.
   function link(parent, hash, text, cls) {
@@ -901,6 +942,7 @@
     t: t, rtl: rtl, lang: function () { return state.lang; }, state: state,
     get: get, part: part, failed: failed, request: function (path, method, body) { return request(path, state.token, method, body); },
     requestPage: function (path) { return requestPage(path, state.token); }, store: { load: load, save: save },
+    loadScripts: loadScripts,
     range: range, today: today, weekStart: weekStart, demo: function () { return state.demo; },
     route: function () { return state.route; },
     gameName: gameName, gameInfo: function (slug) { return own(INFO, slug); }, categoryName: categoryName,
@@ -932,6 +974,7 @@
       note(view, k && I.shown(k.totals) ? T.emptyHint : T.oldServer, 'empty');
       return;
     }
+    renderFleetHealth(view, k);
     renderDaily(view, k);
     renderWhen(view, data.hours);
     renderFavourites(view, k);
@@ -1162,7 +1205,7 @@
     var c = card(sec, 'back-card', null, T.backSub, true);
     if (back.overall != null) {
       var lead = h('p', { class: 'lead' }, c.chart);
-      h('strong', { class: 'lead-number' }, lead, I.pct(back.overall));
+      h('strong', { class: 'lead-number', dir: C.isNumeric(I.pct(back.overall)) ? 'ltr' : null }, lead, I.pct(back.overall));
       lead.appendChild(document.createTextNode(' ' + T.backOverall));
     }
     var host = h('div', { class: 'chart-host' }, c.chart);
@@ -1182,19 +1225,212 @@
   }
   ctx.whenHeatmap = whenHeatmap;
 
-  // PC health summary: the headline tiles and the games with a problem; each PC on the PCs tab.
+  // Error-cause chips (timeout / script / load) and sample-size confidence badges.
+  function errorChips(parent, errors) {
+    if (!errors) return null;
+    var T = t(), parts = [];
+    ['x', 't', 'l'].forEach(function (k) { if (errors[k] > 0) parts.push([k, errors[k]]); });
+    if (!parts.length) return null;
+    var wrap = h('span', { class: 'err-chips' }, parent);
+    parts.forEach(function (p) {
+      var chip = h('span', { class: 'err-chip is-' + p[0] }, wrap);
+      h('span', { dir: 'ltr' }, chip, I.int(p[1]));
+      chip.appendChild(document.createTextNode(' ' + T.errorCauses[p[0]]));
+    });
+    return wrap;
+  }
+  function sampleChip(parent, text, low) {
+    return h('span', { class: 'sample-chip' + (low ? ' is-low' : '') }, parent, text);
+  }
+  function deltaBadge(parent, kind, delta) {
+    if (delta == null || !isFinite(delta)) return null;
+    var T = t(), cls = 'tile-delta', text = '';
+    if (kind === 'smooth') {
+      var pp = Math.round(delta * 100);
+      if (Math.abs(pp) < 1) { cls += ' is-flat'; text = T.deltaStable; }
+      else { cls += pp > 0 ? ' is-good' : pp <= -5 ? ' is-crit' : ' is-warn'; text = T.delta7d((pp > 0 ? '+' : '') + pp + 'pp'); }
+    } else if (kind === 'load') {
+      if (Math.abs(delta) < 100) { cls += ' is-flat'; text = T.deltaStable; }
+      else { cls += delta < 0 ? ' is-good' : delta >= 400 ? ' is-crit' : ' is-warn'; text = T.delta7d((delta > 0 ? '+' : '') + I.decimal(delta / 1000, 1) + 's'); }
+    } else if (kind === 'fail') {
+      var fp = Math.round(delta * 1000) / 10;
+      if (Math.abs(fp) < 0.2) { cls += ' is-flat'; text = T.deltaStable; }
+      else { cls += fp < 0 ? ' is-good' : fp >= 2 ? ' is-crit' : ' is-warn'; text = T.delta7d((fp > 0 ? '+' : '') + I.decimal(fp, 1) + 'pp'); }
+    }
+    return h('span', { class: cls }, parent, text);
+  }
+  // Above-the-fold 1-row Fleet Health Strip + 3D vs 2D comparison + 7d perf regression banner.
+  function renderFleetHealth(parent, k) {
+    var T = t(), fh = I.fleetHealth(k, INFO), o = fh.overall, dl = fh.deltas;
+    if (o.smooth == null && o.loadMs == null && o.slowInput == null && !o.fails) return;
+    var sec = h('section', { class: 'section', id: 'fleet-health', 'aria-labelledby': 'fleet-health-h' }, parent);
+    var head = h('div', { class: 'section-head' }, sec);
+    h('h2', { class: 'section-title', id: 'fleet-health-h' }, head, T.fleetHealthTitle);
+    var jump = h('button', { type: 'button', class: 'btn-link section-jump' }, head, T.fleetHealthJump);
+    jump.addEventListener('click', function () { var el = $('health'); if (el) el.scrollIntoView({ behavior: 'smooth' }); });
+    h('p', { class: 'section-intro' }, sec, T.fleetHealthSub);
+    if (fh.regressions.length) {
+      var banner = h('div', { class: 'perf-reg-banner', role: 'status' }, sec);
+      h('strong', { class: 'perf-reg-title' }, banner, T.perfRegAlert + ':');
+      var list = h('span', { class: 'perf-reg-list' }, banner);
+      fh.regressions.slice(0, 4).forEach(function (r) {
+        var item = h('span', { class: 'perf-reg-item' }, list);
+        link(item, '#/game/' + encodeURIComponent(r.slug), gameName(r.slug), 'game-link');
+        var bits = [];
+        if (r.smoothDropped) bits.push(I.pct(r.recentSmooth) + ' (' + (-Math.round(r.smoothDrop * 100)) + 'pp)');
+        if (r.loadJumped) bits.push(secondsText(r.recentLoadMs) + ' (+' + I.decimal(r.loadJumpMs / 1000, 1) + 's)');
+        if (r.errorsSpiked) bits.push(I.pct(r.recentFailRate) + ' (+' + I.decimal(r.failJump * 100, 1) + 'pp)');
+        if (bits.length) h('span', { class: 'perf-reg-metric', dir: 'ltr' }, item, ' ' + bits.join(' · '));
+      });
+    }
+    var tiles = h('div', { class: 'tiles tiles-small tiles-health' }, sec);
+    var smoothHint = o.p95Band != null ? T.p95FrameLabel(T.frameBands[o.p95Band]) : T.smoothHint;
+    var tSmooth = tile(tiles, 'fleet-smooth', T.smooth, o.smooth == null ? '—' : I.pct(o.smooth), '', smoothHint, o.smooth);
+    var mSmooth = h('div', { class: 'tile-meta' }, tSmooth.el);
+    if (o.frames) sampleChip(mSmooth, T.nFrames(o.frames), o.frames < I.PERF_T.MIN_FRAMES);
+    deltaBadge(mSmooth, 'smooth', dl.smoothDelta);
+
+    var tLoad = tile(tiles, 'fleet-load', T.loadTime, o.loadMs == null ? '—' : I.seconds(o.loadMs), o.loadMs == null ? '' : T.secondsUnit, T.loadHint, o.loadMs);
+    var mLoad = h('div', { class: 'tile-meta' }, tLoad.el);
+    if (o.loads) sampleChip(mLoad, T.nLoads(o.loads), o.loads < I.PERF_T.MIN_LOADS);
+    deltaBadge(mLoad, 'load', dl.loadDeltaMs);
+
+    var tInput = tile(tiles, 'fleet-input', T.inputDelay, o.slowInput == null ? '—' : I.pct(o.slowInput), '', T.inputHint, o.slowInput);
+    var mInput = h('div', { class: 'tile-meta' }, tInput.el);
+    if (o.inputs) sampleChip(mInput, T.nInputs(o.inputs), o.inputs < I.PERF_T.MIN_INPUTS);
+
+    var failVal = o.failRate != null ? I.pct(o.failRate) : I.int(o.fails);
+    var failHint = o.failRate != null ? I.int(o.fails) + ' · ' + T.fails : T.fails;
+    var tFail = tile(tiles, 'fleet-fails', T.errorRate, failVal, '', failHint, o.failRate);
+    var mFail = h('div', { class: 'tile-meta' }, tFail.el);
+    errorChips(mFail, o.errors);
+    deltaBadge(mFail, 'fail', dl.failDelta);
+
+    // 3D WebGL vs 2D engine comparison strip.
+    var w = fh.engines.webgl, c2 = fh.engines.canvas2d;
+    if (w.games > 0 && c2.games > 0) {
+      var split = h('div', { class: 'engine-split', 'aria-label': T.engineSplitTitle }, sec);
+      [[T.engine3d(w.games), w, 'is-3d'], [T.engine2d(c2.games), c2, 'is-2d']].forEach(function (spec) {
+        var cardEl = h('div', { class: 'engine-card ' + spec[2] }, split);
+        var ch = h('div', { class: 'engine-head' }, cardEl);
+        h('span', { class: 'engine-title' }, ch, spec[0]);
+        h('span', { class: 'engine-opens' }, ch, T.nOpens(spec[1].opens));
+        var row = h('div', { class: 'engine-metrics' }, cardEl);
+        [
+          [T.smooth, I.pct(spec[1].smooth)],
+          [T.loadTime, secondsText(spec[1].loadMs)],
+          [T.inputDelay, I.pct(spec[1].slowInput)],
+          [T.errorRate, I.pct(spec[1].failRate)]
+        ].forEach(function (m) {
+          var cell = h('div', { class: 'engine-metric' }, row);
+          h('span', { class: 'engine-metric-label' }, cell, m[0]);
+          h('strong', { class: 'engine-metric-val', dir: C.isNumeric(m[1]) ? 'ltr' : null }, cell, m[1]);
+        });
+        errorChips(cardEl, spec[1].errors);
+      });
+    }
+  }
+  // Daily Smooth% & Avg Load Time charts with vertical deploy-version markers (Overview, PCs, Game).
+  function perfTrendCharts(parent, perfDaily, idPrefix, opts) {
+    var T = t(), o = opts || {};
+    var days = (perfDaily || []).filter(Boolean);
+    if (!days.length) return;
+    var hasAny = days.some(function (d) { return d.smoothShare != null || d.avgLoadMs != null; });
+    if (!hasAny) return;
+    var wrap = h('div', { class: 'perf-daily-wrap' }, parent);
+    if (o.heading !== false) {
+      h('h3', { class: 'sub-title' }, wrap, T.perfDailyTitle);
+      h('p', { class: 'note perf-daily-sub' }, wrap, T.perfDailySub);
+    }
+    if (days.length < 3) { note(wrap, T.dailyNeedsDays); return; }
+    var markers = [];
+    if (o.deploys && o.deploys.length) {
+      o.deploys.forEach(function (d) { markers.push({ index: d.index, label: d.build.slice(0, 7), day: d.day, build: d.build }); });
+    } else if (o.deployByDay) {
+      days.forEach(function (d, i) {
+        var b = o.deployByDay[d.day];
+        if (b) markers.push({ index: i, label: b.slice(0, 7), day: d.day, build: b });
+      });
+    } else {
+      var prev = '';
+      days.forEach(function (d, i) {
+        if (!d.build) return;
+        if (prev && d.build !== prev) markers.push({ index: i, label: d.build.slice(0, 7), day: d.day, build: d.build });
+        prev = d.build;
+      });
+    }
+    var markerByIndex = {};
+    markers.forEach(function (m) { markerByIndex[m.index] = m; });
+    var todayDay = today(), partialLast = days.length >= 2 && days[days.length - 1].day === todayDay;
+    var tick = function (day) { return days.length <= 7 ? dayText(day, { weekday: 'short', day: 'numeric' }) : shortDay(day); };
+    var grid = h('div', { class: 'grid-2' }, wrap);
+
+    // Chart 1: Daily Smooth motion (%) with 90% target reference line + deploy markers.
+    var cSmooth = card(grid, idPrefix + '-smooth', T.dailySmooth, null, true);
+    var smoothPts = days.map(function (d, i) {
+      var v = d.smoothShare != null ? Math.round(d.smoothShare * 1000) / 10 : null;
+      var notes = [];
+      var b = d.build || (markerByIndex[i] && markerByIndex[i].build);
+      if (b) notes.push(T.deployNote(b.slice(0, 7)));
+      if (partialLast && i === days.length - 1) notes.push(T.partialTodayNote);
+      var rows = v == null ? [] : [{ value: I.pct(d.smoothShare), label: T.smooth, color: 'var(--s1)', swatch: 'line' }];
+      if (d.frames) rows.push({ value: T.nFrames(d.frames) });
+      return { title: longDay(d.day), tick: tick(d.day), value: v,
+        tip: v == null ? { title: longDay(d.day), note: T.noNumbers } : { title: longDay(d.day), rows: rows, note: notes.join(' · ') || null } };
+    });
+    draw(function () {
+      if (cSmooth.chart.hidden) return;
+      C.lineChart(cSmooth.chart, {
+        points: smoothPts, color: 'var(--s1)', rtl: rtl(), name: T.dailySmooth, max: 100, height: 185,
+        axis: function (v) { return v + '%'; }, format: function (v) { return Math.round(v) + '%'; },
+        refLine: { value: 90, label: '90%' }, markers: markers, partialLast: partialLast,
+        emptyText: T.noNumbers, keysHint: T.keysDays
+      });
+    });
+    C.table(cSmooth.table, T.dailySmooth, [{ label: T.day }, { label: T.smooth, num: true }, { label: T.count, num: true }],
+      days.slice().reverse().map(function (d) { return [longDay(d.day), I.pct(d.smoothShare), I.int(d.frames || 0)]; }));
+
+    // Chart 2: Daily Avg Load Time (s) with error counts in tooltips + deploy markers.
+    var cLoad = card(grid, idPrefix + '-load', T.dailyLoad, null, true);
+    var loadPts = days.map(function (d, i) {
+      var v = d.avgLoadMs != null ? d.avgLoadMs : null;
+      var e = d.errors || { t: 0, x: 0, l: 0 }, errN = (e.t || 0) + (e.x || 0) + (e.l || 0);
+      var notes = [];
+      var b = d.build || (markerByIndex[i] && markerByIndex[i].build);
+      if (b) notes.push(T.deployNote(b.slice(0, 7)));
+      if (partialLast && i === days.length - 1) notes.push(T.partialTodayNote);
+      var rows = v == null ? [] : [{ value: secondsText(v), label: T.loadTime, color: 'var(--s1)', swatch: 'line' }];
+      if (d.loads) rows.push({ value: T.nLoads(d.loads) });
+      if (errN > 0) {
+        var cause = ['x', 't', 'l'].filter(function (k) { return e[k] > 0; }).map(function (k) { return e[k] + ' ' + T.errorCauses[k]; }).join(', ');
+        rows.push({ value: I.int(errN), label: T.dailyErrors + (cause ? ' (' + cause + ')' : ''), color: 'var(--critical)', swatch: 'bar' });
+      }
+      return { title: longDay(d.day), tick: tick(d.day), value: v,
+        tip: v == null && !errN ? { title: longDay(d.day), note: T.noNumbers } : { title: longDay(d.day), rows: rows, note: notes.join(' · ') || null } };
+    });
+    draw(function () {
+      if (cLoad.chart.hidden) return;
+      C.lineChart(cLoad.chart, {
+        points: loadPts, color: 'var(--s1)', rtl: rtl(), name: T.dailyLoad, height: 185,
+        axis: function (v) { return I.seconds(v); }, format: function (v) { return secondsText(v); },
+        markers: markers, partialLast: partialLast, emptyText: T.noNumbers, keysHint: T.keysDays
+      });
+    });
+    C.table(cLoad.table, T.dailyLoad, [{ label: T.day }, { label: T.loadTime, num: true }, { label: T.count, num: true }, { label: T.fails, num: true }],
+      days.slice().reverse().map(function (d) {
+        var e = d.errors || { t: 0, x: 0, l: 0 };
+        return [longDay(d.day), secondsText(d.avgLoadMs), I.int(d.loads || 0), I.int((e.t || 0) + (e.x || 0) + (e.l || 0))];
+      }));
+  }
+  // PC health deep-dive: daily perf trends with deploy markers + per-game clickable table.
   function renderHealth(parent, k) {
     var T = t(), sec = section(parent, 'health', T.healthTitle);
-    var health = I.pcHealth(k), o = health.overall;
-    var tiles = h('div', { class: 'tiles tiles-small' }, sec);
-    tile(tiles, 'smooth', T.smooth, o.smooth == null ? '—' : I.pct(o.smooth), '', T.smoothHint, o.smooth);
-    tile(tiles, 'load', T.loadTime, o.loadMs == null ? '—' : I.seconds(o.loadMs), o.loadMs == null ? '' : T.secondsUnit, T.loadHint, o.loadMs);
-    tile(tiles, 'slowInput', T.inputDelay, o.slowInput == null ? '—' : I.pct(o.slowInput), '', T.inputHint, o.slowInput);
-    tile(tiles, 'fails', T.fails, o.fails == null ? '—' : I.int(o.fails), '', o.failRate == null ? '' : T.failsHint(I.short(o.failRate * 100)), o.fails);
+    var health = I.pcHealth(k), fh = I.fleetHealth(k, INFO);
+    perfTrendCharts(sec, k.perfDaily, 'overview-perf', { deploys: fh.deploys });
     healthByGame(sec, health);
     link(h('p', { class: 'more-link' }, sec), '#/pcs', T.healthMore);
   }
-  // By game: a table, problems first.
+  // By game: a table, critical problems first, with clickable game links and error-cause chips.
   function healthByGame(parent, health, id) {
     var T = t();
     var g = card(parent, id || 'game-health', T.byGame, T.byGameSub, false);
@@ -1205,32 +1441,47 @@
     var hr = h('tr', null, h('thead', null, tableEl));
     labels.forEach(function (label, i) { h('th', { scope: 'col', class: i && i < 5 ? 'num' : null }, hr, label); });
     var body = h('tbody', null, tableEl);
+    var flagKeys = ['choppy', 'slowLoad', 'slowInput', 'fails'];
     top(id || 'health', health.rows).forEach(function (r) {
       var tr = h('tr', { 'data-slug': r.slug }, body);
-      h('th', { scope: 'row' }, tr, gameName(r.slug));
+      var th = h('th', { scope: 'row' }, tr);
+      link(th, '#/game/' + encodeURIComponent(r.slug), gameName(r.slug), 'game-link');
       var cells = [
-        [I.pct(r.smooth), r.flags.indexOf('choppy') >= 0], [secondsText(r.loadMs), r.flags.indexOf('slowLoad') >= 0],
-        [I.pct(r.slowInput), r.flags.indexOf('slowInput') >= 0], [I.int(r.fails), r.flags.indexOf('fails') >= 0]];
+        [I.pct(r.smooth), r.flagLevels.choppy || null, r.frames ? T.nFrames(r.frames) : ''],
+        [secondsText(r.loadMs), r.flagLevels.slowLoad || null, r.loads ? T.nLoads(r.loads) : ''],
+        [I.pct(r.slowInput), r.flagLevels.slowInput || null, r.inputs ? T.nInputs(r.inputs) : ''],
+        [I.int(r.fails), r.flagLevels.fails || null, '']
+      ];
       cells.forEach(function (cell, i) {
-        var td = h('td', { class: 'num' + (cell[1] ? ' is-flagged' : ''), 'data-label': labels[i + 1] }, tr);
-        if (cell[1]) { h('span', { class: 'flag-dot', 'aria-hidden': 'true' }, td); td.title = T.flag[['choppy', 'slowLoad', 'slowInput', 'fails'][i]]; }
-        h('span', null, td, cell[0]);
+        var lvl = cell[1];
+        var cls = 'num' + (lvl ? ' is-flagged is-' + (lvl === 'crit' ? 'critical' : 'warn') : '');
+        var td = h('td', { class: cls, 'data-label': labels[i + 1] }, tr);
+        if (lvl) {
+          h('span', { class: 'flag-dot is-' + (lvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, td);
+          td.title = T.flag[flagKeys[i]] + (cell[2] ? ' · ' + cell[2] : '');
+        } else if (cell[2]) td.title = cell[2];
+        h('span', { dir: C.isNumeric(cell[0]) ? 'ltr' : null }, td, cell[0]);
+        if (i === 3 && r.fails > 0) errorChips(td, r.errors);
       });
       var flags = h('td', { class: 'flags' }, tr);
       if (!r.flags.length) h('span', { class: 'flag-ok' }, flags, T.noProblem);
-      r.flags.forEach(function (f) { flagChip(flags, T.flag[f]); });
+      r.flags.forEach(function (f) { flagChip(flags, T.flag[f], r.flagLevels[f]); });
     });
     moreButton(g.foot, id || 'health', health.rows.length);
     return g;
   }
-  function flagChip(parent, text) {
-    var flag = h('span', { class: 'flag' }, parent);
+  function flagChip(parent, text, level) {
+    var cls = 'flag' + (level === 'crit' ? ' is-critical' : level === 'warn' ? ' is-warn' : '');
+    var flag = h('span', { class: cls }, parent);
     var svg = C.s('svg', { viewBox: '0 0 24 24', class: 'flag-icon', 'aria-hidden': 'true' }, flag);
     C.s('path', { d: 'M12 4 3 19h18L12 4Z' }, svg);
     h('span', null, flag, text);
     return flag;
   }
   ctx.flagChip = flagChip;
+  ctx.errorChips = errorChips;
+  ctx.sampleChip = sampleChip;
+  ctx.perfTrendCharts = perfTrendCharts;
 
   // ---- start ----------------------------------------------------------------------------
   var lastWidth = 0, resizeTimer = 0;

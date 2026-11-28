@@ -80,6 +80,23 @@
     HEARTS_MIN: 3,             // net hearts before a game is called the most hearted
     SMALL_TRIES: 20            // fewer tries than this carries the small-sample chip
   });
+  // Performance regression (7d vs prior 21d) & tiered severity thresholds (kept separate from T).
+  const PERF_T = Object.freeze({
+    MIN_FRAMES: 500,           // min frames in both windows for smoothness regression
+    SMOOTH_DROP: 0.05,         // >= 5 pp drop in smooth motion
+    MIN_LOADS: 10,             // min loads in both windows for load-time regression
+    LOAD_PCT: 0.40,            // >= +40% relative load jump ...
+    LOAD_MS: 400,              // ... and >= +400 ms absolute jump
+    MIN_OPENS: 20,             // min opens in both windows for error-rate spike
+    FAIL_JUMP: 0.02,           // >= +2 pp error-rate jump
+    CRIT_SMOOTH: 0.80,         // < 80% smooth = critical red (80-89% = soft amber warning)
+    CRIT_STALL: 0.01,          // >= 1% severe >250ms stalls = critical
+    CRIT_LOAD_MS: 1500,        // >= 1.5s load = critical (0.4-1.4s = warning)
+    CRIT_SLOW_INPUT: 0.20,     // >= 20% slow input = critical (10-19% = warning)
+    CRIT_FAIL_RATE: 0.05,      // >= 5% fail rate = critical
+    CRIT_SCRIPT_ERRS: 3,       // >= 3 JS script crashes (x) = critical
+    MIN_INPUTS: 20             // sample-size floor for input-latency confidence
+  });
   const KIND_ORDER = ['regression', 'stuck', 'hard', 'favourite', 'health', 'returning', 'trend', 'easy', 'hearts'];
   const MAX_INSIGHTS = 5;
   const VERDICT_RANK = { hard: 0, easy: 1, right: 2, few: 3, none: 4, missing: 5 };
@@ -125,6 +142,8 @@
     if (p === 100 && r < 1) return '>99%';
     return p + '%';
   }
+  // Bidi-safe percentage for Arabic prose: isolates <1% and >99% so RTL does not mirror < / >.
+  const pctAr = rate => { const s = pct(rate); return /^[<>]/.test(s) ? iso(s) : s; };
   // Minutes as the reader thinks of them: "45 min", "4.5 h", "378 h".
   function duration(minutes, lang) {
     const m = num(minutes) || 0;
@@ -202,8 +221,8 @@
       ar: { 1: 'نواة واحدة', 2: iso('2–3') + ' أنوية', 4: iso('4–7') + ' أنوية', 8: iso('8–15') + ' نواة', 16: '16 نواة أو أكثر' }
     },
     memory: {
-      en: { 0: 'under 1 GB', 1: '1 GB', 2: '2 GB', 4: '4 GB', 8: '8 GB or more' },
-      ar: { 0: 'أقل من 1 غيغابايت', 1: '1 غيغابايت', 2: '2 غيغابايت', 4: '4 غيغابايت', 8: '8 غيغابايت أو أكثر' }
+      en: { 0: 'Unknown', 1: '1 GB', 2: '2 GB', 4: '4 GB', 8: '8 GB or more' },
+      ar: { 0: 'غير معروف', 1: '1 غيغابايت', 2: '2 غيغابايت', 4: '4 غيغابايت', 8: '8 غيغابايت أو أكثر' }
     },
     screen: {
       en: { 1366: 'under 1600 px', 1600: '1600–1919 px', 1920: '1920–2559 px', 2560: '2560 px or more' },
@@ -217,8 +236,8 @@
   // "PCs with 2–3 processor cores" / "الأجهزة التي يحوي معالجها 2–3 أنوية".
   function devicePhrase(dimension, value, lang) {
     const label = deviceLabel(dimension, value, lang);
-    if (lang === 'ar') return dimension === 'cores' ? 'يحوي معالجها ' + label : dimension === 'memory' ? 'ذاكرتها ' + label : 'عرض شاشتها ' + label;
-    return dimension === 'cores' ? label.replace(/cores?$/, c => 'processor ' + c) : dimension === 'memory' ? label + ' of memory' : 'a screen ' + label + ' wide';
+    if (lang === 'ar') return dimension === 'cores' ? 'يحوي معالجها ' + label : dimension === 'memory' ? (value === 0 ? 'ذاكرتها غير معروفة' : 'ذاكرتها ' + label) : 'عرض شاشتها ' + label;
+    return dimension === 'cores' ? label.replace(/cores?$/, c => 'processor ' + c) : dimension === 'memory' ? (value === 0 ? 'unknown memory' : label + ' of memory') : 'a screen ' + label + ' wide';
   }
 
   // ---- derived views (the page draws these; the sentences use them too) -----
@@ -349,8 +368,87 @@
     return { rows };
   }
 
+  // 7d-vs-21d performance regression detector: smoothness drop >=5pp, load jump >=+40% & >=+400ms,
+  // or error-rate spike >=+2pp (with minimum sample floors), plus fleet-wide 7d-vs-21d perf deltas.
+  function perfRegressions(kpis) {
+    const rows = [];
+    const fleet = {
+      rec: { f0: 0, frames: 0, loadSum: 0, loads: 0, errors: 0, opens: 0 },
+      pri: { f0: 0, frames: 0, loadSum: 0, loads: 0, errors: 0, opens: 0 }
+    };
+    let hasTrend = false;
+    for (const g of list(kpis && kpis.games).filter(shown)) {
+      const tr = g.trend, rec = tr && tr.recent, pri = tr && tr.prior;
+      if (!rec || !pri) continue;
+      const rFrames = num(rec.frames) || 0, pFrames = num(pri.frames) || 0;
+      const rSmooth = num(rec.smoothShare), pSmooth = num(pri.smoothShare);
+      const rLoads = num(rec.loads) || 0, pLoads = num(pri.loads) || 0;
+      const rLoad = num(rec.avgLoadMs), pLoad = num(pri.avgLoadMs);
+      const rOpens = num(rec.allOpens) || 0, pOpens = num(pri.allOpens) || 0;
+      const rErrs = num(rec.errors) || 0, pErrs = num(pri.errors) || 0;
+      const rFail = num(rec.failRate), pFail = num(pri.failRate);
+      if (rFrames || pFrames || rLoads || pLoads || rOpens || pOpens) hasTrend = true;
+      if (rFrames && rSmooth !== null) { fleet.rec.f0 += rFrames * rSmooth; fleet.rec.frames += rFrames; }
+      if (pFrames && pSmooth !== null) { fleet.pri.f0 += pFrames * pSmooth; fleet.pri.frames += pFrames; }
+      if (rLoads && rLoad !== null) { fleet.rec.loadSum += rLoads * rLoad; fleet.rec.loads += rLoads; }
+      if (pLoads && pLoad !== null) { fleet.pri.loadSum += pLoads * pLoad; fleet.pri.loads += pLoads; }
+      fleet.rec.errors += rErrs; fleet.rec.opens += rOpens;
+      fleet.pri.errors += pErrs; fleet.pri.opens += pOpens;
+
+      const smoothDrop = rFrames >= PERF_T.MIN_FRAMES && pFrames >= PERF_T.MIN_FRAMES && rSmooth !== null && pSmooth !== null
+        ? pSmooth - rSmooth : null;
+      const smoothDropped = smoothDrop !== null && Math.round(smoothDrop * 100) >= Math.round(PERF_T.SMOOTH_DROP * 100);
+      const loadJumpMs = rLoads >= PERF_T.MIN_LOADS && pLoads >= PERF_T.MIN_LOADS && pLoad && pLoad > 0 && rLoad !== null
+        ? rLoad - pLoad : null;
+      const loadJumpPct = loadJumpMs !== null ? loadJumpMs / pLoad : null;
+      const loadJumped = loadJumpMs !== null && loadJumpMs >= PERF_T.LOAD_MS && loadJumpPct >= PERF_T.LOAD_PCT;
+      const failJump = rOpens >= PERF_T.MIN_OPENS && pOpens >= PERF_T.MIN_OPENS && rErrs >= 2 && rFail !== null && pFail !== null
+        ? rFail - pFail : null;
+      const errorsSpiked = failJump !== null && Math.round(failJump * 100) >= Math.round(PERF_T.FAIL_JUMP * 100);
+      if (!smoothDropped && !loadJumped && !errorsSpiked) continue;
+      const severity = Math.max(smoothDropped ? smoothDrop * 4 : 0, loadJumped ? loadJumpPct : 0, errorsSpiked ? failJump * 10 : 0);
+      rows.push({
+        slug: g.slug,
+        recentSmooth: rSmooth, priorSmooth: pSmooth, smoothDrop, smoothDropped, recentFrames: rFrames, priorFrames: pFrames,
+        recentLoadMs: rLoad, priorLoadMs: pLoad, loadJumpMs, loadJumpPct, loadJumped, recentLoads: rLoads, priorLoads: pLoads,
+        recentFailRate: rFail, priorFailRate: pFail, recentErrors: rErrs, priorErrors: pErrs, failJump, errorsSpiked,
+        recentOpens: rOpens, priorOpens: pOpens, severity
+      });
+    }
+    rows.sort((a, b) => b.severity - a.severity || (b.smoothDrop ?? -1) - (a.smoothDrop ?? -1) ||
+      (b.loadJumpMs ?? -1) - (a.loadJumpMs ?? -1) || (b.failJump ?? -1) - (a.failJump ?? -1) || cmp(a.slug, b.slug));
+    const sumOf = w => ({
+      smooth: w.frames ? w.f0 / w.frames : null, frames: w.frames,
+      loadMs: w.loads ? Math.round(w.loadSum / w.loads) : null, loads: w.loads,
+      failRate: w.opens ? w.errors / w.opens : null, errors: w.errors, opens: w.opens
+    });
+    const rec = sumOf(fleet.rec), pri = sumOf(fleet.pri);
+    return {
+      rows,
+      fleet: {
+        hasTrend, recent: rec, prior: pri,
+        smoothDelta: rec.smooth !== null && pri.smooth !== null && rec.frames >= PERF_T.MIN_FRAMES && pri.frames >= PERF_T.MIN_FRAMES ? rec.smooth - pri.smooth : null,
+        loadDeltaMs: rec.loadMs !== null && pri.loadMs !== null && rec.loads >= PERF_T.MIN_LOADS && pri.loads >= PERF_T.MIN_LOADS ? rec.loadMs - pri.loadMs : null,
+        failDelta: rec.failRate !== null && pri.failRate !== null && rec.opens >= PERF_T.MIN_OPENS && pri.opens >= PERF_T.MIN_OPENS ? rec.failRate - pri.failRate : null
+      }
+    };
+  }
+
+  // Derived p95 frame-time bucket index from 4-bucket counts ([<=20ms, <=34ms, <=250ms, >250ms]).
+  function p95FrameBand(counts) {
+    const total = sum(counts);
+    if (!total) return null;
+    const target = total * 0.95;
+    let seen = 0;
+    for (let i = 0; i < 4; i++) {
+      seen += num(counts[i]) || 0;
+      if (seen >= target) return i;
+    }
+    return 3;
+  }
+
   // Quality scorecard per game: organic (non-Surprise) avg time, bounce <25s, stay >=2m,
-  // smooth motion, load time, opens, and warning flags.
+  // smooth motion, load time, failures, opens, and tiered warning/critical flags.
   function scorecard(kpis) {
     const healthBySlug = new Map(pcHealth(kpis).rows.map(r => [r.slug, r]));
     const regBySlug = new Map(regressions(kpis).rows.map(r => [r.slug, r]));
@@ -363,17 +461,24 @@
       const h = healthBySlug.get(g.slug) || {};
       const reg = regBySlug.get(g.slug) || null;
       const flags = [];
-      if (reg) flags.push('regression');
-      if (orgOpens >= T.REGRESS_MIN_OPENS && bounce25 !== null && shownRate(bounce25) >= 0.50) flags.push('highBounce');
-      if (orgOpens >= T.REGRESS_MIN_OPENS && orgAvgSec !== null && orgAvgSec < 60) flags.push('shortPlay');
+      const flagLevels = Object.assign({}, h.flagLevels || {});
+      if (reg) { flags.push('regression'); flagLevels.regression = 'crit'; }
+      if (orgOpens >= T.REGRESS_MIN_OPENS && bounce25 !== null && shownRate(bounce25) >= 0.50) { flags.push('highBounce'); flagLevels.highBounce = 'warn'; }
+      if (orgOpens >= T.REGRESS_MIN_OPENS && orgAvgSec !== null && orgAvgSec < 60) { flags.push('shortPlay'); flagLevels.shortPlay = 'warn'; }
       for (const f of h.flags || []) flags.push(f);
+      const severity = flags.some(f => flagLevels[f] === 'crit') ? 'crit' : flags.length ? 'warn' : 'ok';
       return {
         slug: g.slug, opens: opensOf(g), sessions: num(g.sessions) || 0,
         orgOpens, orgAvgSec, bounce25, stay2m,
         smooth: h.smooth !== undefined ? h.smooth : num(g.frames && g.frames.smoothShare),
+        stall: h.stall !== undefined ? h.stall : num(g.frames && g.frames.stallShare),
+        frames: h.frames || 0, frameCounts: h.frameCounts || [0, 0, 0, 0], p95Band: h.p95Band ?? null,
         loadMs: h.loadMs !== undefined ? h.loadMs : num(g.avgLoadMs),
         loads: h.loads !== undefined ? h.loads : (num(g.loads) || 0),
-        regression: reg, flags
+        slowInput: h.slowInput !== undefined ? h.slowInput : slowInput(list(g.il)),
+        inputs: h.inputs || 0,
+        fails: h.fails || 0, failRate: h.failRate ?? null, errors: h.errors || { t: 0, x: 0, l: 0 },
+        regression: reg, perfRegression: h.perfReg || null, flags, flagLevels, severity
       };
     });
     return { rows };
@@ -382,25 +487,55 @@
   // Input delay: clicks and key presses answered in 50 ms or more (il buckets 4 and 5).
   const slowInput = il => { const total = sum(il); return total ? ((num(il[4]) || 0) + (num(il[5]) || 0)) / total : null; };
 
-  // PC health per game and per PC type.
+  // PC health per game and per PC type, with tiered severity, error causes, and sample counts.
   function pcHealth(kpis) {
     let frames = [0, 0, 0, 0], il = [0, 0, 0, 0, 0, 0], loadSum = 0, loads = 0;
+    const perfRegBySlug = new Map(perfRegressions(kpis).rows.map(r => [r.slug, r]));
     const rows = list(kpis && kpis.games).filter(shown).map(g => {
       const counts = list(g.frames && g.frames.counts);
-      counts.forEach((c, i) => { if (i < 4) frames[i] += num(c) || 0; });
-      list(g.il).forEach((c, i) => { if (i < 6) il[i] += num(c) || 0; });
+      const fc = [0, 1, 2, 3].map(i => num(counts[i]) || 0);
+      fc.forEach((c, i) => { frames[i] += c; });
+      const gIl = list(g.il);
+      gIl.forEach((c, i) => { if (i < 6) il[i] += num(c) || 0; });
       const n = num(g.loads) || 0, ms = num(g.avgLoadMs);
       if (n && ms !== null) { loadSum += n * ms; loads += n; }
-      const fails = sum(Object.values(g.errors || {})), opens = opensOf(g);
-      const smooth = num(g.frames && g.frames.smoothShare), slow = slowInput(list(g.il));
-      const flags = [];
-      if (smooth !== null && sum(counts) > 0 && shownRate(smooth) < T.CHOPPY_SMOOTH) flags.push('choppy');
-      if (ms !== null && n >= T.SLOW_LOAD_MIN && Math.round(ms / 100) * 100 >= T.SLOW_LOAD_MS) flags.push('slowLoad');
-      if (slow !== null && shownRate(slow) >= T.SLOW_INPUT) flags.push('slowInput');
-      if (opens >= T.FAIL_MIN_OPENS && fails >= T.FAIL_MIN && shownRate(fails / opens) >= T.FAIL_RATE) flags.push('fails');
-      return { slug: g.slug, smooth, stall: num(g.frames && g.frames.stallShare), loadMs: ms, loads: n, slowInput: slow,
-        fails, opens, failRate: opens ? fails / opens : null, flags };
-    }).sort((a, b) => b.flags.length - a.flags.length || (a.smooth ?? 2) - (b.smooth ?? 2) || cmp(a.slug, b.slug));
+      const rawErr = g.errors || {};
+      const errors = { t: num(rawErr.t) || 0, x: num(rawErr.x) || 0, l: num(rawErr.l) || 0 };
+      const fails = sum(Object.values(rawErr)), opens = opensOf(g);
+      const smooth = num(g.frames && g.frames.smoothShare), stall = num(g.frames && g.frames.stallShare);
+      const slow = slowInput(gIl), failRate = opens ? fails / opens : null;
+      const gFrames = sum(fc), gInputs = sum(gIl);
+      const perfReg = perfRegBySlug.get(g.slug) || null;
+      const flags = [], flagLevels = {};
+      if (perfReg) { flags.push('perfReg'); flagLevels.perfReg = 'crit'; }
+      if (smooth !== null && gFrames > 0 && shownRate(smooth) < T.CHOPPY_SMOOTH) {
+        flags.push('choppy');
+        flagLevels.choppy = (shownRate(smooth) < PERF_T.CRIT_SMOOTH || (stall !== null && stall >= PERF_T.CRIT_STALL)) ? 'crit' : 'warn';
+      }
+      if (ms !== null && n >= T.SLOW_LOAD_MIN && Math.round(ms / 100) * 100 >= T.SLOW_LOAD_MS) {
+        flags.push('slowLoad');
+        flagLevels.slowLoad = ms >= PERF_T.CRIT_LOAD_MS ? 'crit' : 'warn';
+      }
+      if (slow !== null && shownRate(slow) >= T.SLOW_INPUT) {
+        flags.push('slowInput');
+        flagLevels.slowInput = shownRate(slow) >= PERF_T.CRIT_SLOW_INPUT ? 'crit' : 'warn';
+      }
+      if (opens >= T.FAIL_MIN_OPENS && fails >= T.FAIL_MIN && shownRate(fails / opens) >= T.FAIL_RATE) {
+        flags.push('fails');
+        flagLevels.fails = (shownRate(failRate) >= PERF_T.CRIT_FAIL_RATE || errors.x >= PERF_T.CRIT_SCRIPT_ERRS) ? 'crit' : 'warn';
+      }
+      const critCount = flags.filter(f => flagLevels[f] === 'crit').length;
+      const severity = critCount ? 'crit' : flags.length ? 'warn' : 'ok';
+      return {
+        slug: g.slug, smooth, stall, frames: gFrames, frameCounts: fc, p95Band: p95FrameBand(fc),
+        loadMs: ms, loads: n, slowInput: slow, inputs: gInputs,
+        fails, errors, opens, failRate, perfReg, flags, flagLevels, severity
+      };
+    }).sort((a, b) => {
+      const ca = a.flags.filter(f => a.flagLevels[f] === 'crit').length;
+      const cb = b.flags.filter(f => b.flagLevels[f] === 'crit').length;
+      return cb - ca || b.flags.length - a.flags.length || (a.smooth ?? 2) - (b.smooth ?? 2) || cmp(a.slug, b.slug);
+    });
     const totalFrames = sum(frames);
     const devices = {};
     for (const dim of ['cores', 'memory', 'screen']) {
@@ -417,6 +552,52 @@
         slowInput: slowInput(il), fails: t ? num(t.errors) : null,
         failRate: t && num(t.gameOpens) ? (num(t.errors) || 0) / t.gameOpens : null
       }
+    };
+  }
+
+  // Rich fleet health summary: aggregate metrics + error breakdown + 7d-vs-21d deltas + 3D vs 2D split + deploy markers.
+  function fleetHealth(kpis, info) {
+    const pr = perfRegressions(kpis);
+    const blank = () => ({ games: 0, opens: 0, fc: [0, 0, 0, 0], il: [0, 0, 0, 0, 0, 0], loadSum: 0, loads: 0, errors: { t: 0, x: 0, l: 0 } });
+    const all = blank(), webgl = blank(), canvas2d = blank();
+    const addTo = (bucket, g) => {
+      bucket.games++;
+      bucket.opens += opensOf(g);
+      list(g.frames && g.frames.counts).forEach((c, i) => { if (i < 4) bucket.fc[i] += num(c) || 0; });
+      list(g.il).forEach((c, i) => { if (i < 6) bucket.il[i] += num(c) || 0; });
+      const n = num(g.loads) || 0, ms = num(g.avgLoadMs);
+      if (n && ms !== null) { bucket.loadSum += n * ms; bucket.loads += n; }
+      const e = g.errors || {};
+      bucket.errors.t += num(e.t) || 0; bucket.errors.x += num(e.x) || 0; bucket.errors.l += num(e.l) || 0;
+    };
+    for (const g of list(kpis && kpis.games).filter(shown)) {
+      addTo(all, g);
+      const is3d = !!(info && Object.prototype.hasOwnProperty.call(info, g.slug) && info[g.slug] && info[g.slug].webgl === 1);
+      addTo(is3d ? webgl : canvas2d, g);
+    }
+    const finish = b => {
+      const fTotal = sum(b.fc), ilTotal = sum(b.il), fails = b.errors.t + b.errors.x + b.errors.l;
+      return {
+        games: b.games, opens: b.opens, frames: fTotal, frameCounts: b.fc, p95Band: p95FrameBand(b.fc),
+        smooth: fTotal ? b.fc[0] / fTotal : null, stall: fTotal ? b.fc[3] / fTotal : null,
+        loadMs: b.loads ? Math.round(b.loadSum / b.loads) : null, loads: b.loads,
+        slowInput: slowInput(b.il), inputs: ilTotal,
+        fails, failRate: b.opens ? fails / b.opens : null, errors: b.errors
+      };
+    };
+    const deploys = [];
+    let prevBuild = '';
+    list(kpis && kpis.perfDaily).forEach((d, index) => {
+      if (!d || !d.build) return;
+      if (prevBuild && d.build !== prevBuild) deploys.push({ index, day: d.day, build: d.build, prevBuild });
+      prevBuild = d.build;
+    });
+    return {
+      overall: finish(all),
+      engines: { webgl: finish(webgl), canvas2d: finish(canvas2d) },
+      deltas: pr.fleet,
+      regressions: pr.rows,
+      deploys
     };
   }
 
@@ -441,22 +622,22 @@
       let text;
       if (r.dropped && r.jumped) {
         text = ar
-          ? 'تراجع الإقبال على ' + game(r.slug) + ' بشدّة في آخر 7 أيام: انخفض متوسط اللعب بنسبة ' + pct(r.avgDrop) +
+          ? 'تراجع الإقبال على ' + game(r.slug) + ' بشدّة في آخر 7 أيام: انخفض متوسط اللعب بنسبة ' + pctAr(r.avgDrop) +
             ' (' + secAr(r.recentAvgSec) + ' مقابل ' + secAr(r.priorAvgSec) + ')، وارتفع الخروج قبل 25 ثانية إلى ' +
-            pct(r.recentBounce25) + ' (بعد ' + pct(r.priorBounce25) + ').'
+            pctAr(r.recentBounce25) + ' (بعد ' + pctAr(r.priorBounce25) + ').'
           : nameOf(r.slug) + ' dropped sharply in the last 7 days: average play fell ' + pct(r.avgDrop) +
             ' (' + secEn(r.recentAvgSec) + ' against ' + secEn(r.priorAvgSec) + ') and quick exits under 25 s rose to ' +
             pct(r.recentBounce25) + ' (from ' + pct(r.priorBounce25) + ').';
       } else if (r.dropped) {
         text = ar
-          ? 'تراجع الإقبال على ' + game(r.slug) + ' بشدّة في آخر 7 أيام: انخفض متوسط اللعب بنسبة ' + pct(r.avgDrop) +
+          ? 'تراجع الإقبال على ' + game(r.slug) + ' بشدّة في آخر 7 أيام: انخفض متوسط اللعب بنسبة ' + pctAr(r.avgDrop) +
             ' (' + secAr(r.recentAvgSec) + ' مقابل ' + secAr(r.priorAvgSec) + ').'
           : nameOf(r.slug) + ' dropped sharply in the last 7 days: average play fell ' + pct(r.avgDrop) +
             ' (' + secEn(r.recentAvgSec) + ' against ' + secEn(r.priorAvgSec) + ').';
       } else {
         text = ar
           ? 'ارتفع الخروج السريع من ' + game(r.slug) + ' في آخر 7 أيام: بلغت الزيارات الأقل من 25 ثانية ' +
-            pct(r.recentBounce25) + ' (بعد ' + pct(r.priorBounce25) + ').'
+            pctAr(r.recentBounce25) + ' (بعد ' + pctAr(r.priorBounce25) + ').'
           : nameOf(r.slug) + ' saw many more quick exits in the last 7 days: visits under 25 s rose to ' +
             pct(r.recentBounce25) + ' (from ' + pct(r.priorBounce25) + ').';
       }
@@ -500,7 +681,25 @@
       break;
     }
 
-    // PC health: failed starts, then the least smooth PC type, the least smooth game, the slowest load.
+    // PC health: 7d-vs-21d performance regressions first, then failed starts, device gap, choppy, slowest load.
+    for (const p of perfRegressions(kpis).rows) {
+      const partsEn = [], partsAr = [];
+      if (p.smoothDropped) {
+        partsEn.push('smooth motion fell to ' + pct(p.recentSmooth) + ' (from ' + pct(p.priorSmooth) + ')');
+        partsAr.push('انخفضت سلاسة الحركة إلى ' + pctAr(p.recentSmooth) + ' (بعد ' + pctAr(p.priorSmooth) + ')');
+      }
+      if (p.loadJumped) {
+        partsEn.push('loading rose to ' + seconds(p.recentLoadMs) + ' s (from ' + seconds(p.priorLoadMs) + ' s)');
+        partsAr.push('ارتفع وقت التحميل إلى ' + seconds(p.recentLoadMs) + ' ث (بعد ' + seconds(p.priorLoadMs) + ' ث)');
+      }
+      if (p.errorsSpiked) {
+        partsEn.push('start failures rose to ' + pct(p.recentFailRate) + ' (from ' + pct(p.priorFailRate) + ')');
+        partsAr.push('ارتفع تعذّر التشغيل إلى ' + pctAr(p.recentFailRate) + ' (بعد ' + pctAr(p.priorFailRate) + ')');
+      }
+      add('health', 'perf ' + p.slug, ar
+        ? 'تراجع أداء ' + game(p.slug) + ' في آخر 7 أيام: ' + partsAr.join('، و') + '.'
+        : nameOf(p.slug) + ' slowed down in the last 7 days: ' + partsEn.join(' and ') + '.');
+    }
     const health = pcHealth(kpis);
     health.rows.filter(r => r.flags.includes('fails'))
       .sort((a, b) => b.failRate - a.failRate || b.fails - a.fails || cmp(a.slug, b.slug))
@@ -696,9 +895,9 @@
   }
 
   return Object.freeze({
-    T, KIND_ORDER, shown, small, researchInsights,
+    T, PERF_T, KIND_ORDER, shown, small, researchInsights,
     int, decimal, short, pct, duration, seconds, arWord, arTimes, enTimes,
     catalogName, levelLabel, deviceLabel,
-    favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, scorecard, pcHealth, insights
+    favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, perfRegressions, scorecard, pcHealth, fleetHealth, insights
   });
 }));

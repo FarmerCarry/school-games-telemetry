@@ -528,14 +528,15 @@ const SHAPES = {
   live: ['v', 'clock', 'windowSec', 'minSessions', 'total', 'pcs', 'games'],
   settings: ['v', 'clock', 'keep', 'storage', 'usage', 'rebuild', 'accepts', 'pcs', 'clearing'],
   settingsClock: [...CLOCK, 'now', 'weekStart', 'weekSource', 'detected', 'factsSince', 'legacyUntil', 'v3Since'],
-  game: ['v', 'clock', 'slug', 'range', 'daily', 'stats', 'flowsIn', 'flowsOut'],
+  game: ['v', 'clock', 'slug', 'range', 'daily', 'perfDaily', 'stats', 'flowsIn', 'flowsOut'],
   stats: ['v', 'clock', 'range', 'metrics', 'slug', 'columns', 'rows'],
   pcs: ['v', 'clock', 'range', 'pcs'],
   pcRow: ['p', 'label', 'firstDay', 'lastDay', 'days', 'sessions', 'minutes', 'smoothShare', 'stallShare', 'avgLoadMs',
     'slowInputShare', 'errors', 'z', 'build', 'flags']
 };
 // What the research server adds to the milestone-2 KPI answer, all of which the tabs read.
-const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'games[].hearts.on', 'games[].hearts.off',
+const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'perfDaily[].day', 'perfDaily[].build', 'perfDaily[].errors.t',
+  'games[].hearts.on', 'games[].hearts.off',
   'games[].tutorials.start', 'games[].tutorials.done', 'games[].wallMinutes', 'games[].actionsPerMinute', 'games[].avgScore', 'games[].unended',
   'games[].duoRounds', 'games[].replay.pcRepeatOpens', 'games[].organic.opens', 'games[].organic.engagedMinutes', 'games[].organic.avgSec',
   'games[].organic.bounce25Rate', 'games[].organic.stay2mRate', 'sources[].avgSec', 'sources[].bounce25Rate', 'levels[].avgScore', 'levels[].unended',
@@ -642,6 +643,7 @@ test('demo/ has an answer for every period and page the sample shows, in the sha
     assert.equal(f, 'game-' + g.slug + '.json');
     assert.ok(slugs.has(g.slug));
     g.daily.forEach(d => keysOf(d, ['day', 'minutes', 'opens'], f + ' daily'));
+    g.perfDaily.forEach(d => keysOf(d, ['day', 'opens', 'smoothShare', 'stallShare', 'frames', 'avgLoadMs', 'loads', 'errors'], f + ' perfDaily'));
     assert.deepEqual(g.stats.columns.slice(0, 3), ['metric', 'k1', 'k2'], 'a game\'s own stats rows have no slug column');
     g.flowsIn.forEach(x => keysOf(x, ['from', 'n'], f + ' flowsIn'));
     g.flowsOut.forEach(x => keysOf(x, ['to', 'n'], f + ' flowsOut'));
@@ -679,4 +681,80 @@ test('the sample research files: every line has the dictionary\'s columns, each 
     assert.ok(columns.every(([name, type]) => type !== 'code' || name !== 'student') && !columns.some(([name]) => /^band/.test(name)),
       file + ': no student code and no age group');
   }
+});
+
+test('perfRegressions, fleetHealth (3D vs 2D + deploy markers + tiered severity), memory=0 label, and Arabic RTL bidi isolation', () => {
+  const { SGDashText: TEXT, SG_GAME_INFO: INFO } = loadScripts('insights.js', 'i18n.js', 'names.js');
+  // 1. deviceMemory = 0 displays "Unknown" / "غير معروف", never "<1 GB".
+  assert.equal(I.deviceLabel('memory', 0, 'en'), 'Unknown');
+  assert.equal(I.deviceLabel('memory', 0, 'ar'), 'غير معروف');
+  // 2. Arabic RTL bidi hygiene: no mirrored < / >= glyphs in Arabic labels, and <1% / % isolated.
+  const LRI = '\u2066', PDI = '\u2069';
+  assert.ok(!/[<>≤≥]/.test(TEXT.ar.byBounce25) && TEXT.ar.byBounce25.includes('25'), 'byBounce25 avoids mirrored < in RTL');
+  assert.ok(!/[<>≤≥]/.test(TEXT.ar.byStay2m) && TEXT.ar.byStay2m.includes('2'), 'byStay2m avoids mirrored >= in RTL');
+  assert.ok(TEXT.ar.sourceSub(40, '<1%').includes(LRI + '<1%' + PDI) && !TEXT.ar.sourceSub(40, '4%').includes('<'), 'sourceSub isolates <1% and avoids mirrored <25');
+  assert.ok(TEXT.ar.freePlan('<1%', '2%').includes(LRI + '<1%' + PDI), 'freePlan isolates percentages');
+  assert.ok(TEXT.ar.exportCost(500, '2%').includes(LRI + '2%' + PDI), 'exportCost isolates percentages');
+
+  // 3. 7d-vs-21d performance regressions, 3D vs 2D split, deploy markers, and tiered severity.
+  const kpis = {
+    totals: { sessions: 200, gameOpens: 200, errors: 12 },
+    perfDaily: [
+      { day: '2026-10-01', opens: 50, smoothShare: 0.94, stallShare: 0.001, frames: 2000, avgLoadMs: 600, loads: 50, slowInputShare: 0.02, errors: { t: 0, x: 0, l: 0 }, build: 'aaaa111' },
+      { day: '2026-10-02', opens: 50, smoothShare: 0.93, stallShare: 0.001, frames: 2000, avgLoadMs: 620, loads: 50, slowInputShare: 0.02, errors: { t: 0, x: 0, l: 0 }, build: 'aaaa111' },
+      { day: '2026-10-03', opens: 50, smoothShare: 0.78, stallShare: 0.02, frames: 2000, avgLoadMs: 1650, loads: 50, slowInputShare: 0.12, errors: { t: 2, x: 4, l: 1 }, build: 'bbbb222' }
+    ],
+    games: [
+      {
+        slug: 'dino-3d', sessions: 100, opens: 100, closes: 100, engagedMinutes: 100,
+        frames: { counts: [760, 140, 80, 20], smoothShare: 0.76, stallShare: 0.02 },
+        loads: 80, avgLoadMs: 1700, il: [40, 30, 10, 5, 10, 5], errors: { t: 2, x: 4, l: 1 },
+        trend: {
+          recent: { opens: 25, avgSec: 80, bounce25Rate: 0.1, allOpens: 30, frames: 1000, smoothShare: 0.76, loads: 25, avgLoadMs: 1700, errors: 5, failRate: 0.1667 },
+          prior: { opens: 60, avgSec: 85, bounce25Rate: 0.1, allOpens: 70, frames: 2500, smoothShare: 0.93, loads: 55, avgLoadMs: 800, errors: 1, failRate: 0.0143 }
+        }
+      },
+      {
+        slug: 'bubble-bop', sessions: 100, opens: 100, closes: 100, engagedMinutes: 100,
+        frames: { counts: [850, 120, 28, 2], smoothShare: 0.85, stallShare: 0.002 },
+        loads: 80, avgLoadMs: 650, il: [70, 20, 5, 2, 2, 1], errors: { t: 1, x: 0, l: 0 },
+        trend: {
+          recent: { opens: 25, avgSec: 90, bounce25Rate: 0.1, allOpens: 30, frames: 1000, smoothShare: 0.85, loads: 25, avgLoadMs: 650, errors: 0, failRate: 0 },
+          prior: { opens: 60, avgSec: 92, bounce25Rate: 0.1, allOpens: 70, frames: 2500, smoothShare: 0.86, loads: 55, avgLoadMs: 640, errors: 1, failRate: 0.0143 }
+        }
+      }
+    ],
+    levels: [], devices: { cores: [], memory: [], screen: [] }
+  };
+  const pr = I.perfRegressions(kpis);
+  assert.equal(pr.rows.length, 1);
+  assert.equal(pr.rows[0].slug, 'dino-3d');
+  assert.equal(pr.rows[0].smoothDropped, true);
+  assert.equal(pr.rows[0].loadJumped, true);
+  assert.equal(pr.rows[0].errorsSpiked, true);
+
+  const ph = I.pcHealth(kpis);
+  const dino = ph.rows.find(r => r.slug === 'dino-3d');
+  const bubble = ph.rows.find(r => r.slug === 'bubble-bop');
+  assert.equal(dino.flagLevels.choppy, 'crit', '76% smooth / 2% stalls is critical');
+  assert.equal(dino.flagLevels.slowLoad, 'crit', '1700ms load is critical');
+  assert.equal(dino.flagLevels.fails, 'crit', '7% fail + 4 script errs is critical');
+  assert.equal(dino.flagLevels.perfReg, 'crit');
+  assert.equal(dino.p95Band, 2, 'p95 falls in 35-250ms choppy band');
+  assert.equal(bubble.flagLevels.choppy, 'warn', '85% smooth is soft amber warning, not critical');
+  assert.equal(bubble.flagLevels.slowLoad, 'warn', '650ms load is soft amber warning');
+  assert.equal(bubble.p95Band, 1, 'p95 falls in 21-34ms ok band');
+
+  const fh = I.fleetHealth(kpis, INFO);
+  assert.equal(fh.engines.webgl.games, 1, 'dino-3d classified as 3D WebGL');
+  assert.equal(fh.engines.canvas2d.games, 1, 'bubble-bop classified as 2D');
+  assert.equal(fh.deploys.length, 1);
+  assert.deepEqual({ index: fh.deploys[0].index, day: fh.deploys[0].day, build: fh.deploys[0].build }, { index: 2, day: '2026-10-03', build: 'bbbb222' });
+  assert.ok(fh.deltas.smoothDelta < -0.05 && fh.deltas.loadDeltaMs > 400);
+
+  // Perf regression sentence appears in both EN and AR insights.
+  const enIns = I.insights(kpis, { lang: 'en' }).find(x => x.key === 'perf dino-3d');
+  const arIns = I.insights(kpis, { lang: 'ar' }).find(x => x.key === 'perf dino-3d');
+  assert.ok(enIns && enIns.text.includes('dino-3d') && enIns.text.includes('76%'));
+  assert.ok(arIns && arIns.text.includes('تراجع أداء') && arIns.text.includes('76%'));
 });
