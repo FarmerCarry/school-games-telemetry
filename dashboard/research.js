@@ -257,7 +257,9 @@
     return list(answer && answer.pcs).filter(p => p && p.p != null).map(p => ({
       p: String(p.p), label: p.label || String(p.p).slice(0, 4).toUpperCase(), lastDay: p.lastDay || null, firstDay: p.firstDay || null,
       days: num(p.days) || 0, sessions: num(p.sessions) || 0, minutes: num(p.minutes) || 0, smoothShare: num(p.smoothShare),
-      stallShare: num(p.stallShare), avgLoadMs: num(p.avgLoadMs), slowInputShare: num(p.slowInputShare), errors: num(p.errors) || 0,
+      stallShare: num(p.stallShare), avgLoadMs: num(p.avgLoadMs),
+      loadBuckets: list(p.loadBuckets).length === 5 ? p.loadBuckets.map(v => num(v) || 0) : [0, 0, 0, 0, 0],
+      p95LoadMs: num(p.p95LoadMs), slowInputShare: num(p.slowInputShare), errors: num(p.errors) || 0,
       z: p.z || '', build: p.build || '',
       flags: list(p.flags).filter(f => PC_FLAGS.includes(f))
     })).sort((a, b) => b.flags.length - a.flags.length || cmp(a.label, b.label) || cmp(a.p, b.p));

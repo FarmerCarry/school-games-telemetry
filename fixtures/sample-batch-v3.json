@@ -10,6 +10,7 @@
   "ev": [
     ["ss", 0],
     ["ct", 1, "s", 20],
+    ["pw", 2, 1450, 95, 32, 680, 1],
     ["go", 3, 1, "road-hopper", "catalog", 12, 1],
     ["ld", 4, 1, "road-hopper", 910],
     ["tu", 5, 1, "road-hopper", "s"],

@@ -102,21 +102,26 @@
       var tr = h('tr', { 'data-slug': r.slug }, body);
       var th = h('th', { scope: 'row' }, tr);
       ctx.link(th, '#/game/' + encodeURIComponent(r.slug), ctx.gameName(r.slug), 'game-link');
+      var loadTip = [r.p95LoadMs != null ? T.p95LoadTip(ctx.secondsText(r.p95LoadMs)) : '', r.loads ? T.nLoads(r.loads) : ''].filter(Boolean).join(' · ');
       var cells = [
         [I.int(r.opens), null, ''],
         [r.orgAvgSec == null ? '—' : T.secondsValue(I.short(r.orgAvgSec)), r.flagLevels.shortPlay || null, T.scorecardFlag.shortPlay],
         [I.pct(r.bounce25), r.flagLevels.highBounce || null, T.scorecardFlag.highBounce],
         [I.pct(r.stay2m), null, ''],
         [I.pct(r.smooth), r.flagLevels.choppy || null, T.scorecardFlag.choppy + (r.frames ? ' · ' + T.nFrames(r.frames) : '')],
-        [ctx.secondsText(r.loadMs), r.flagLevels.slowLoad || null, T.scorecardFlag.slowLoad + (r.loads ? ' · ' + T.nLoads(r.loads) : '')],
+        [ctx.secondsText(r.loadMs), r.flagLevels.slowLoad || null, loadTip],
         [I.int(r.fails), r.flagLevels.fails || null, T.scorecardFlag.fails]
       ];
       cells.forEach(function (cell, i) {
         var lvl = cell[1];
         var td = h('td', { class: 'num' + (lvl ? ' is-flagged is-' + (lvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': labels[i + 1] }, tr);
-        if (lvl) { h('span', { class: 'flag-dot is-' + (lvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, td); td.title = cell[2]; }
+        if (lvl) {
+          h('span', { class: 'flag-dot is-' + (lvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, td);
+          td.title = (i === 5 ? T.scorecardFlag.slowLoad + (cell[2] ? ' · ' + cell[2] : '') : cell[2]);
+        } else if (cell[2]) td.title = cell[2];
         h('span', { dir: C.isNumeric(cell[0]) ? 'ltr' : null }, td, cell[0]);
-        if (i === 6 && r.fails > 0) ctx.errorChips(td, r.errors);
+        if (i === 5 && r.p95LoadMs != null) h('span', { class: 'cell-sub' }, td, T.p95LoadShort(ctx.secondsText(r.p95LoadMs)));
+        if (i === 6 && r.fails > 0) ctx.errorChips(td, r.errors, r.errorSubs);
       });
       var flags = h('td', { class: 'flags' }, tr);
       if (!r.flags.length) h('span', { class: 'flag-ok' }, flags, T.noProblem);
@@ -421,32 +426,55 @@
     var box = h('div', { class: 'tiles tiles-small tiles-health' }, sec);
     var tSmooth = ctx.tile(box, 'smooth', T.smooth, r.smooth == null ? '—' : I.pct(r.smooth), '', r.p95Band != null ? T.p95FrameLabel(T.frameBands[r.p95Band]) : T.smoothHint, r.smooth);
     if (r.frames) ctx.sampleChip(h('div', { class: 'tile-meta' }, tSmooth.el), T.nFrames(r.frames), r.frames < I.PERF_T.MIN_FRAMES);
-    var tLoad = ctx.tile(box, 'load', T.loadTime, r.loadMs == null ? '—' : I.seconds(r.loadMs), r.loadMs == null ? '' : T.secondsUnit, T.loadHint, r.loadMs);
-    if (r.loads) ctx.sampleChip(h('div', { class: 'tile-meta' }, tLoad.el), T.nLoads(r.loads), r.loads < I.PERF_T.MIN_LOADS);
+    var loadHint = r.p95LoadMs != null ? T.p95LoadTip(ctx.secondsText(r.p95LoadMs)) : T.loadHint;
+    var tLoad = ctx.tile(box, 'load', T.loadTime, r.loadMs == null ? '—' : I.seconds(r.loadMs), r.loadMs == null ? '' : T.secondsUnit, loadHint, r.loadMs);
+    ctx.loadMiniBar(tLoad.el, r.loadBuckets, r.p95LoadMs);
+    var mLoad = h('div', { class: 'tile-meta' }, tLoad.el);
+    if (r.loads) ctx.sampleChip(mLoad, T.nLoads(r.loads), r.loads < I.PERF_T.MIN_LOADS);
     var tInput = ctx.tile(box, 'slowInput', T.inputDelay, r.slowInput == null ? '—' : I.pct(r.slowInput), '', T.inputHint, r.slowInput);
     if (r.inputs) ctx.sampleChip(h('div', { class: 'tile-meta' }, tInput.el), T.nInputs(r.inputs), r.inputs < I.PERF_T.MIN_INPUTS);
     var tFail = ctx.tile(box, 'fails', T.fails, I.int(r.fails), '', r.failRate == null ? '' : T.failsHint(I.short(r.failRate * 100)), r.fails);
-    if (r.fails > 0) ctx.errorChips(h('div', { class: 'tile-meta' }, tFail.el), r.errors);
+    if (r.fails > 0) ctx.errorChips(h('div', { class: 'tile-meta' }, tFail.el), r.errors, r.errorSubs);
     if (r.flags.length) {
       var flags = h('p', { class: 'flags-line' }, sec);
       r.flags.forEach(function (f) { ctx.flagChip(flags, T.flag[f], r.flagLevels[f]); });
     }
-    if (r.frames > 0) {
-      var distCard = h('div', { class: 'card frame-dist-card' }, sec);
-      var distHead = h('div', { class: 'frame-dist-head' }, distCard);
-      h('h3', { class: 'card-title' }, distHead, T.frameDistTitle);
-      if (r.p95Band != null) h('span', { class: 'sample-chip' }, distHead, T.p95FrameLabel(T.frameBands[r.p95Band]));
-      var bandColors = ['var(--s3)', 'var(--s1)', 'var(--warning)', 'var(--critical)'];
-      var legend = h('ul', { class: 'legend frame-bands' }, distCard);
-      T.frameBands.forEach(function (label, i) {
-        var li = h('li', null, legend);
-        h('span', { class: 'swatch' }, li).style.background = bandColors[i];
-        h('span', null, li, label + ' ');
-        h('strong', { dir: 'ltr' }, li, I.pct(r.frameCounts[i] / r.frames));
-      });
-      var barHost = h('div', { class: 'frame-dist-bar' }, distCard);
-      var parts = r.frameCounts.map(function (v, i) { return { value: v, color: bandColors[i] }; });
-      ctx.draw(function () { C.stackedBar(barHost, parts, { rtl: ctx.rtl(), height: 12 }); });
+    var lbTotal = (r.loadBuckets || []).reduce(function (a, b) { return a + (b || 0); }, 0);
+    if (r.frames > 0 || lbTotal > 0) {
+      var distHost = (r.frames > 0 && lbTotal > 0) ? h('div', { class: 'grid-2 dist-grid' }, sec) : sec;
+      if (r.frames > 0) {
+        var distCard = h('div', { class: 'card frame-dist-card' }, distHost);
+        var distHead = h('div', { class: 'frame-dist-head' }, distCard);
+        h('h3', { class: 'card-title' }, distHead, T.frameDistTitle);
+        if (r.p95Band != null) h('span', { class: 'sample-chip' }, distHead, T.p95FrameLabel(T.frameBands[r.p95Band]));
+        var bandColors = ['var(--s3)', 'var(--s1)', 'var(--warning)', 'var(--critical)'];
+        var legend = h('ul', { class: 'legend frame-bands' }, distCard);
+        T.frameBands.forEach(function (label, i) {
+          var li = h('li', null, legend);
+          h('span', { class: 'swatch' }, li).style.background = bandColors[i];
+          h('span', null, li, label + ' ');
+          h('strong', { dir: 'ltr' }, li, I.pct(r.frameCounts[i] / r.frames));
+        });
+        var barHost = h('div', { class: 'frame-dist-bar' }, distCard);
+        var parts = r.frameCounts.map(function (v, i) { return { value: v, color: bandColors[i] }; });
+        ctx.draw(function () { C.stackedBar(barHost, parts, { rtl: ctx.rtl(), height: 12 }); });
+      }
+      if (lbTotal > 0) {
+        var loadCard = h('div', { class: 'card frame-dist-card load-dist-card' }, distHost);
+        var loadHead = h('div', { class: 'frame-dist-head' }, loadCard);
+        h('h3', { class: 'card-title' }, loadHead, T.loadDistTitle);
+        if (r.p95LoadMs != null) h('span', { class: 'sample-chip' }, loadHead, T.p95LoadShort(ctx.secondsText(r.p95LoadMs)));
+        var loadLegend = h('ul', { class: 'legend frame-bands' }, loadCard);
+        T.loadBands.forEach(function (label, i) {
+          var li = h('li', null, loadLegend);
+          h('span', { class: 'swatch' }, li).style.background = ctx.LOAD_COLORS[i];
+          h('span', null, li, label + ' ');
+          h('strong', { dir: 'ltr' }, li, I.pct(r.loadBuckets[i] / lbTotal));
+        });
+        var lbarHost = h('div', { class: 'frame-dist-bar' }, loadCard);
+        var lparts = r.loadBuckets.map(function (v, i) { return { value: v, color: ctx.LOAD_COLORS[i] }; });
+        ctx.draw(function () { C.stackedBar(lbarHost, lparts, { rtl: ctx.rtl(), height: 12 }); });
+      }
     }
     if (!ctx.failed(game) && game && game.perfDaily && game.perfDaily.length) {
       var deployByDay = {};

@@ -447,6 +447,53 @@
     return 3;
   }
 
+  // Bucket-interpolated p95 load time (ms) from 5-bucket counts ([<250, 250-499, 500-999, 1000-2499, >=2500]).
+  const LOAD_EDGES = [0, 250, 500, 1000, 2500, 5000];
+  function p95LoadMs(buckets) {
+    const arr = list(buckets);
+    if (arr.length < 5) return null;
+    let total = 0;
+    for (let i = 0; i < 5; i++) total += num(arr[i]) || 0;
+    if (!total) return null;
+    const target = total * 0.95;
+    let seen = 0;
+    for (let i = 0; i < 5; i++) {
+      const c = num(arr[i]) || 0;
+      if (seen + c >= target && c > 0) {
+        const lo = LOAD_EDGES[i], hi = LOAD_EDGES[i + 1];
+        return Math.round(lo + (hi - lo) * Math.max(0, Math.min(1, (target - seen) / c)));
+      }
+      seen += c;
+    }
+    return LOAD_EDGES[5];
+  }
+
+  // Portal Core Web Vitals + Light Mode adoption summary with Google CWV status ratings.
+  function portalVitals(kpis) {
+    const pv = kpis && kpis.portalVitals && typeof kpis.portalVitals === 'object' ? kpis.portalVitals : null;
+    const samples = pv ? num(pv.samples) || 0 : 0;
+    const rate = (v, good, poor) => v === null ? null : v <= good ? 'good' : v <= poor ? 'warn' : 'poor';
+    if (!pv || samples <= 0) {
+      return {
+        samples: 0,
+        avgLcpMs: null, lcpRating: null, lcpGoodShare: null, lcpPoorShare: null,
+        avgInpMs: null, inpRating: null, inpGoodShare: null, inpPoorShare: null,
+        avgCls: null, clsRating: null, clsGoodShare: null, clsPoorShare: null,
+        avgFcpMs: null, fcpRating: null,
+        lightModeShare: null, lightSessions: pv ? num(pv.lightSessions) || 0 : 0
+      };
+    }
+    const avgLcpMs = num(pv.avgLcpMs), avgInpMs = num(pv.avgInpMs), avgCls = num(pv.avgCls), avgFcpMs = num(pv.avgFcpMs);
+    return {
+      samples,
+      avgLcpMs, lcpRating: rate(avgLcpMs, 2500, 4000), lcpGoodShare: num(pv.lcpGoodShare), lcpPoorShare: num(pv.lcpPoorShare),
+      avgInpMs, inpRating: rate(avgInpMs, 200, 500), inpGoodShare: num(pv.inpGoodShare), inpPoorShare: num(pv.inpPoorShare),
+      avgCls, clsRating: rate(avgCls, 0.1, 0.25), clsGoodShare: num(pv.clsGoodShare), clsPoorShare: num(pv.clsPoorShare),
+      avgFcpMs, fcpRating: rate(avgFcpMs, 1800, 3000),
+      lightModeShare: num(pv.lightModeShare), lightSessions: num(pv.lightSessions) || 0
+    };
+  }
+
   // Quality scorecard per game: organic (non-Surprise) avg time, bounce <25s, stay >=2m,
   // smooth motion, load time, failures, opens, and tiered warning/critical flags.
   function scorecard(kpis) {
@@ -475,9 +522,11 @@
         frames: h.frames || 0, frameCounts: h.frameCounts || [0, 0, 0, 0], p95Band: h.p95Band ?? null,
         loadMs: h.loadMs !== undefined ? h.loadMs : num(g.avgLoadMs),
         loads: h.loads !== undefined ? h.loads : (num(g.loads) || 0),
+        loadBuckets: h.loadBuckets || [0, 0, 0, 0, 0], p95LoadMs: h.p95LoadMs ?? null,
         slowInput: h.slowInput !== undefined ? h.slowInput : slowInput(list(g.il)),
         inputs: h.inputs || 0,
         fails: h.fails || 0, failRate: h.failRate ?? null, errors: h.errors || { t: 0, x: 0, l: 0 },
+        errorSubs: h.errorSubs || { webgl: 0, script: 0, boot: 0 },
         regression: reg, perfRegression: h.perfReg || null, flags, flagLevels, severity
       };
     });
@@ -499,8 +548,12 @@
       gIl.forEach((c, i) => { if (i < 6) il[i] += num(c) || 0; });
       const n = num(g.loads) || 0, ms = num(g.avgLoadMs);
       if (n && ms !== null) { loadSum += n * ms; loads += n; }
-      const rawErr = g.errors || {};
+      const rawLb = list(g.loadBuckets);
+      const loadBuckets = [0, 1, 2, 3, 4].map(i => num(rawLb[i]) || 0);
+      const gP95LoadMs = num(g.p95LoadMs) ?? p95LoadMs(loadBuckets);
+      const rawErr = g.errors || {}, rawSub = g.errorSubs || {};
       const errors = { t: num(rawErr.t) || 0, x: num(rawErr.x) || 0, l: num(rawErr.l) || 0 };
+      const errorSubs = { webgl: num(rawSub.webgl) || 0, script: num(rawSub.script) || 0, boot: num(rawSub.boot) || 0 };
       const fails = sum(Object.values(rawErr)), opens = opensOf(g);
       const smooth = num(g.frames && g.frames.smoothShare), stall = num(g.frames && g.frames.stallShare);
       const slow = slowInput(gIl), failRate = opens ? fails / opens : null;
@@ -528,8 +581,8 @@
       const severity = critCount ? 'crit' : flags.length ? 'warn' : 'ok';
       return {
         slug: g.slug, smooth, stall, frames: gFrames, frameCounts: fc, p95Band: p95FrameBand(fc),
-        loadMs: ms, loads: n, slowInput: slow, inputs: gInputs,
-        fails, errors, opens, failRate, perfReg, flags, flagLevels, severity
+        loadMs: ms, loads: n, loadBuckets, p95LoadMs: gP95LoadMs, slowInput: slow, inputs: gInputs,
+        fails, errors, errorSubs, opens, failRate, perfReg, flags, flagLevels, severity
       };
     }).sort((a, b) => {
       const ca = a.flags.filter(f => a.flagLevels[f] === 'crit').length;
@@ -539,10 +592,13 @@
     const totalFrames = sum(frames);
     const devices = {};
     for (const dim of ['cores', 'memory', 'screen']) {
-      devices[dim] = list(kpis && kpis.devices && kpis.devices[dim]).filter(shown).map(d => ({
-        value: d.value, sessions: num(d.sessions) || 0, smooth: num(d.frames && d.frames.smoothShare),
-        loadMs: num(d.avgLoadMs), slowInput: slowInput(list(d.il))
-      }));
+      devices[dim] = list(kpis && kpis.devices && kpis.devices[dim]).filter(shown).map(d => {
+        const rawLb = list(d.loadBuckets), lb = [0, 1, 2, 3, 4].map(i => num(rawLb[i]) || 0);
+        return {
+          value: d.value, sessions: num(d.sessions) || 0, smooth: num(d.frames && d.frames.smoothShare),
+          loadMs: num(d.avgLoadMs), loadBuckets: lb, p95LoadMs: num(d.p95LoadMs) ?? p95LoadMs(lb), slowInput: slowInput(list(d.il))
+        };
+      });
     }
     const t = totalsShown(kpis) ? kpis.totals : null;
     return {
@@ -555,20 +611,23 @@
     };
   }
 
-  // Rich fleet health summary: aggregate metrics + error breakdown + 7d-vs-21d deltas + 3D vs 2D split + deploy markers.
+  // Rich fleet health summary: aggregate metrics + error breakdown + 7d-vs-21d deltas + 3D vs 2D split + deploy markers + portal CWV.
   function fleetHealth(kpis, info) {
     const pr = perfRegressions(kpis);
-    const blank = () => ({ games: 0, opens: 0, fc: [0, 0, 0, 0], il: [0, 0, 0, 0, 0, 0], loadSum: 0, loads: 0, errors: { t: 0, x: 0, l: 0 } });
+    const blank = () => ({ games: 0, opens: 0, fc: [0, 0, 0, 0], il: [0, 0, 0, 0, 0, 0], lb: [0, 0, 0, 0, 0],
+      loadSum: 0, loads: 0, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } });
     const all = blank(), webgl = blank(), canvas2d = blank();
     const addTo = (bucket, g) => {
       bucket.games++;
       bucket.opens += opensOf(g);
       list(g.frames && g.frames.counts).forEach((c, i) => { if (i < 4) bucket.fc[i] += num(c) || 0; });
       list(g.il).forEach((c, i) => { if (i < 6) bucket.il[i] += num(c) || 0; });
+      list(g.loadBuckets).forEach((c, i) => { if (i < 5) bucket.lb[i] += num(c) || 0; });
       const n = num(g.loads) || 0, ms = num(g.avgLoadMs);
       if (n && ms !== null) { bucket.loadSum += n * ms; bucket.loads += n; }
-      const e = g.errors || {};
+      const e = g.errors || {}, s = g.errorSubs || {};
       bucket.errors.t += num(e.t) || 0; bucket.errors.x += num(e.x) || 0; bucket.errors.l += num(e.l) || 0;
+      bucket.errorSubs.webgl += num(s.webgl) || 0; bucket.errorSubs.script += num(s.script) || 0; bucket.errorSubs.boot += num(s.boot) || 0;
     };
     for (const g of list(kpis && kpis.games).filter(shown)) {
       addTo(all, g);
@@ -581,8 +640,9 @@
         games: b.games, opens: b.opens, frames: fTotal, frameCounts: b.fc, p95Band: p95FrameBand(b.fc),
         smooth: fTotal ? b.fc[0] / fTotal : null, stall: fTotal ? b.fc[3] / fTotal : null,
         loadMs: b.loads ? Math.round(b.loadSum / b.loads) : null, loads: b.loads,
+        loadBuckets: b.lb, p95LoadMs: p95LoadMs(b.lb),
         slowInput: slowInput(b.il), inputs: ilTotal,
-        fails, failRate: b.opens ? fails / b.opens : null, errors: b.errors
+        fails, failRate: b.opens ? fails / b.opens : null, errors: b.errors, errorSubs: b.errorSubs
       };
     };
     const deploys = [];
@@ -592,8 +652,14 @@
       if (prevBuild && d.build !== prevBuild) deploys.push({ index, day: d.day, build: d.build, prevBuild });
       prevBuild = d.build;
     });
+    const overall = finish(all);
+    if (kpis && Array.isArray(kpis.loadBuckets) && !sum(overall.loadBuckets)) {
+      overall.loadBuckets = [0, 1, 2, 3, 4].map(i => num(kpis.loadBuckets[i]) || 0);
+      overall.p95LoadMs = num(kpis.p95LoadMs) ?? p95LoadMs(overall.loadBuckets);
+    }
     return {
-      overall: finish(all),
+      overall,
+      vitals: portalVitals(kpis),
       engines: { webgl: finish(webgl), canvas2d: finish(canvas2d) },
       deltas: pr.fleet,
       regressions: pr.rows,
@@ -897,7 +963,7 @@
   return Object.freeze({
     T, PERF_T, KIND_ORDER, shown, small, researchInsights,
     int, decimal, short, pct, duration, seconds, arWord, arTimes, enTimes,
-    catalogName, levelLabel, deviceLabel,
+    catalogName, levelLabel, deviceLabel, p95LoadMs, portalVitals,
     favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, perfRegressions, scorecard, pcHealth, fleetHealth, insights
   });
 }));

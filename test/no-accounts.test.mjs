@@ -91,11 +91,21 @@ async function upgrade(db, now) {
   db.prepare = text => { prepared++; assert.equal(d1LimitError(text), null, text.slice(0, 80)); return prepare(text); };
   db.batch = async list => { const results = await batch(list); written += results.reduce((n, r) => n + r.meta.rows_written, 0); return results; };
   try {
-    const store = openStore(db);
-    assert.equal(await store.setup(now), 'migrated');
-    const step = { prepared, written };
+    const store = openStore(db), steps = [];
+    for (let i = 0; i < 4; i++) {
+      prepared = 0; written = 0;
+      const state = await store.setup(now);
+      if (state === 'ready') break;
+      assert.equal(state, 'migrated');
+      steps.push({ prepared, written });
+    }
+    assert.ok(steps.length >= 1, 'at least one migration step');
     assert.equal(await store.setup(now), 'ready');
-    return step;
+    return {
+      prepared: Math.max(...steps.map(s => s.prepared)),
+      written: steps.reduce((n, s) => n + s.written, 0),
+      steps
+    };
   } finally {
     db.prepare = prepare;
     db.batch = batch;
@@ -383,7 +393,8 @@ test('the upgrade of a database the schema 4 server wrote (students, links, remo
     await store4.students({ from: '2026-10-01', to: '2026-10-24', band: null }, at))).students;
   await store4.student({ u: students[0].u, from: '2026-10-01', to: '2026-10-24' }, at);
   await store4.cohorts({ from: '2026-10-01', to: '2026-10-24', band: null }, at);
-  const late = { ...JSON.parse(fs.readFileSync(path.join(repo, 'fixtures/sample-batch-v3-accounts.json'), 'utf8')), w: 30 };
+  const rawLate = JSON.parse(fs.readFileSync(path.join(repo, 'fixtures/sample-batch-v3-accounts.json'), 'utf8'));
+  const late = { ...rawLate, ev: rawLate.ev.filter(e => e[0] !== 'pw'), w: 30 };
   await store4.ingest(oldSchema.validateBatch(late), at + 30000);
   await store5.ingest(validateBatch(late), at + 30000);
   const seeded = await leftovers(db4);
@@ -403,21 +414,29 @@ test('the upgrade of a database the schema 4 server wrote (students, links, remo
     for (const g of copy.kpis.games) { delete g.wallMinutes; delete g.actionsPerMinute; }
     return copy;
   };
-  // Before the background schema-6 recount fills the new additive columns and re-classifies visitlen,
-  // schema 4's existing rollup rows still hold default 0s for schema-6 fields.
+  // Before the background schema-6/7 recount fills the new additive columns and re-classifies visitlen,
+  // schema 4's existing rollup rows still hold default 0s for schema-6/7 fields.
   const preRecount = answer => {
     const copy = rounded(answer);
-    for (const g of copy.kpis.games) { delete g.organic; delete g.trend; delete g.replay.pcRepeatOpens; }
+    delete copy.kpis.loadBuckets; delete copy.kpis.p95LoadMs;
+    for (const d of copy.kpis.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; }
+    for (const g of copy.kpis.games) { delete g.organic; delete g.trend; delete g.replay.pcRepeatOpens; delete g.loadBuckets; delete g.p95LoadMs; delete g.errorSubs; }
+    for (const list of Object.values(copy.kpis.devices)) for (const d of list) { delete d.loadBuckets; delete d.p95LoadMs; }
     for (const s of copy.kpis.sources) { delete s.avgSec; delete s.bounce25Rate; }
+    for (const p of copy.pcs.pcs) { delete p.loadBuckets; delete p.p95LoadMs; }
     for (const [k, v] of Object.entries(copy)) {
-      if (k.startsWith('game ')) v.stats.rows = v.stats.rows.filter(r => r[0] !== 'visitlen');
+      if (k.startsWith('game ')) {
+        delete v.loadBuckets; delete v.p95LoadMs; delete v.errorSubs;
+        for (const d of v.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; delete d.errorSubs; }
+        v.stats.rows = v.stats.rows.filter(r => r[0] !== 'visitlen');
+      }
     }
     return copy;
   };
 
-  // The deploy: one request upgrades, inside D1's limits.
+  // The deploy: each upgrade step stays inside D1's 50-statement free-plan limit.
   const step = await upgrade(db4, at + MIN);
-  assert.ok(step.prepared <= 45, `the upgrade took ${step.prepared} statements`);
+  assert.ok(step.prepared <= 50, `an upgrade step took ${step.prepared} statements (${JSON.stringify(step.steps)})`);
   assert.ok(step.written < 500, `the upgrade wrote ${step.written} rows`);
   assert.deepEqual(preRecount(await answers(openStore(db4), '2026-10-01', '2026-10-24', at + MIN)), preRecount(said), 'the answers before the clearing');
   // Then the cron (recount of schema-6 columns + clearing of schema-4 data).

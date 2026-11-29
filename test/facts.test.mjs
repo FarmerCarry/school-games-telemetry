@@ -491,7 +491,7 @@ test('simulate.mjs: one school in Riyadh at the sink\'s cadence, on the current 
   assert.ok(perSession > 6 && perSession < 16, perSession + ' batches per session');
   assert.ok(new Set(v3.map(s => s.p)).size > 30, 'one PC has a new code each day');
   assert.ok(late > 0, 'late batches from offline PCs');
-  for (const kind of ['ss', 'go', 'ld', 'er', 'rs', 're', 're:duo', 'gp', 'gx', 'tu', 'fv', 'ct', 'se']) assert.ok(kinds.has('3' + kind), kind);
+  for (const kind of ['ss', 'pw', 'go', 'ld', 'er', 'rs', 're', 're:duo', 'gp', 'gx', 'tu', 'fv', 'ct', 'se']) assert.ok(kinds.has('3' + kind), kind);
   for (const kind of ['lv', 'pr', 'cd']) assert.ok(!kinds.has('3' + kind), 'the current portal sends no ' + kind);
   // The old portal still sends its level-ups (which the server ignores).
   for (const kind of ['ss', 'go', 'rs', 're', 'gx', 'lv']) assert.ok(kinds.has('2' + kind), 'v2 ' + kind);

@@ -528,14 +528,17 @@ const SHAPES = {
   live: ['v', 'clock', 'windowSec', 'minSessions', 'total', 'pcs', 'games'],
   settings: ['v', 'clock', 'keep', 'storage', 'usage', 'rebuild', 'accepts', 'pcs', 'clearing'],
   settingsClock: [...CLOCK, 'now', 'weekStart', 'weekSource', 'detected', 'factsSince', 'legacyUntil', 'v3Since'],
-  game: ['v', 'clock', 'slug', 'range', 'daily', 'perfDaily', 'stats', 'flowsIn', 'flowsOut'],
+  game: ['v', 'clock', 'slug', 'range', 'loadBuckets', 'p95LoadMs', 'errorSubs', 'daily', 'perfDaily', 'stats', 'flowsIn', 'flowsOut'],
   stats: ['v', 'clock', 'range', 'metrics', 'slug', 'columns', 'rows'],
   pcs: ['v', 'clock', 'range', 'pcs'],
   pcRow: ['p', 'label', 'firstDay', 'lastDay', 'days', 'sessions', 'minutes', 'smoothShare', 'stallShare', 'avgLoadMs',
-    'slowInputShare', 'errors', 'z', 'build', 'flags']
+    'loadBuckets', 'p95LoadMs', 'slowInputShare', 'errors', 'z', 'build', 'flags']
 };
 // What the research server adds to the milestone-2 KPI answer, all of which the tabs read.
-const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'perfDaily[].day', 'perfDaily[].build', 'perfDaily[].errors.t',
+const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'portalVitals.samples', 'portalVitals.avgLcpMs', 'portalVitals.lightModeShare',
+  'loadBuckets[]', 'p95LoadMs', 'perfDaily[].day', 'perfDaily[].build', 'perfDaily[].errors.t', 'perfDaily[].loadBuckets[]', 'perfDaily[].p95LoadMs',
+  'games[].loadBuckets[]', 'games[].p95LoadMs', 'games[].errorSubs.webgl', 'games[].errorSubs.script', 'games[].errorSubs.boot',
+  'devices.cores[].loadBuckets[]', 'devices.cores[].p95LoadMs',
   'games[].hearts.on', 'games[].hearts.off',
   'games[].tutorials.start', 'games[].tutorials.done', 'games[].wallMinutes', 'games[].actionsPerMinute', 'games[].avgScore', 'games[].unended',
   'games[].duoRounds', 'games[].replay.pcRepeatOpens', 'games[].organic.opens', 'games[].organic.engagedMinutes', 'games[].organic.avgSec',
@@ -643,7 +646,7 @@ test('demo/ has an answer for every period and page the sample shows, in the sha
     assert.equal(f, 'game-' + g.slug + '.json');
     assert.ok(slugs.has(g.slug));
     g.daily.forEach(d => keysOf(d, ['day', 'minutes', 'opens'], f + ' daily'));
-    g.perfDaily.forEach(d => keysOf(d, ['day', 'opens', 'smoothShare', 'stallShare', 'frames', 'avgLoadMs', 'loads', 'errors'], f + ' perfDaily'));
+    g.perfDaily.forEach(d => keysOf(d, ['day', 'opens', 'smoothShare', 'stallShare', 'frames', 'avgLoadMs', 'loads', 'loadBuckets', 'p95LoadMs', 'errors', 'errorSubs'], f + ' perfDaily'));
     assert.deepEqual(g.stats.columns.slice(0, 3), ['metric', 'k1', 'k2'], 'a game\'s own stats rows have no slug column');
     g.flowsIn.forEach(x => keysOf(x, ['from', 'n'], f + ' flowsIn'));
     g.flowsOut.forEach(x => keysOf(x, ['to', 'n'], f + ' flowsOut'));
@@ -757,4 +760,65 @@ test('perfRegressions, fleetHealth (3D vs 2D + deploy markers + tiered severity)
   const arIns = I.insights(kpis, { lang: 'ar' }).find(x => x.key === 'perf dino-3d');
   assert.ok(enIns && enIns.text.includes('dino-3d') && enIns.text.includes('76%'));
   assert.ok(arIns && arIns.text.includes('تراجع أداء') && arIns.text.includes('76%'));
+});
+
+test('Schema-7 insights: p95LoadMs, portalVitals ratings + empty state, errorSubs, and Arabic RTL hygiene for CWV & load bands', () => {
+  const { SGDashText: TEXT, SG_GAME_INFO: INFO } = loadScripts('insights.js', 'i18n.js', 'names.js');
+  // 1. p95LoadMs interpolation across load buckets [<250, 250-499, 500-999, 1000-2499, >=2500].
+  assert.equal(I.p95LoadMs(null), null);
+  assert.equal(I.p95LoadMs([0, 0, 0, 0, 0]), null);
+  assert.equal(I.p95LoadMs([100, 0, 0, 0, 0]), 238);
+  assert.equal(I.p95LoadMs([50, 45, 5, 0, 0]), 500);
+  assert.equal(I.p95LoadMs([10, 20, 50, 15, 5]), 2500);
+  assert.ok(I.p95LoadMs([0, 0, 0, 0, 10]) > 4500);
+
+  // 2. portalVitals: empty/collecting state vs populated ratings (good / warn / poor).
+  const empty = I.portalVitals({ portalVitals: { samples: 0, avgLcpMs: null, avgInpMs: null, avgCls: null, avgFcpMs: null, lightModeShare: null, lightSessions: 0 } });
+  assert.equal(empty.samples, 0);
+  assert.equal(empty.lcpRating, null);
+  assert.equal(empty.inpRating, null);
+  assert.equal(empty.clsRating, null);
+  assert.equal(empty.fcpRating, null);
+
+  const mixed = I.portalVitals({
+    portalVitals: {
+      samples: 120,
+      avgLcpMs: 2100, lcpGoodShare: 0.82, lcpPoorShare: 0.02,
+      avgInpMs: 280, inpGoodShare: 0.65, inpPoorShare: 0.08,
+      avgCls: 0.31, clsGoodShare: 0.40, clsPoorShare: 0.35,
+      avgFcpMs: 1200, lightModeShare: 0.25, lightSessions: 30
+    }
+  });
+  assert.equal(mixed.samples, 120);
+  assert.equal(mixed.lcpRating, 'good');
+  assert.equal(mixed.inpRating, 'warn');
+  assert.equal(mixed.clsRating, 'poor');
+  assert.equal(mixed.fcpRating, 'good');
+  assert.equal(mixed.lightModeShare, 0.25);
+  assert.equal(mixed.lightSessions, 30);
+
+  // 3. fleetHealth aggregates loadBuckets, p95LoadMs, errorSubs, and attaches vitals.
+  const fh = I.fleetHealth({
+    totals: { sessions: 100, gameOpens: 100, errors: 5 },
+    portalVitals: { samples: 80, avgLcpMs: 1850, lcpGoodShare: 0.85, lcpPoorShare: 0.01, avgInpMs: 110, inpGoodShare: 0.9, inpPoorShare: 0, avgCls: 0.04, clsGoodShare: 0.95, clsPoorShare: 0, avgFcpMs: 720, lightModeShare: 0.2, lightSessions: 16 },
+    loadBuckets: [10, 20, 40, 25, 5],
+    p95LoadMs: 2500,
+    perfDaily: [],
+    games: [
+      { slug: 'dino-3d', sessions: 50, opens: 50, closes: 50, engagedMinutes: 60, frames: { counts: [900, 80, 15, 5], smoothShare: 0.9, stallShare: 0.005 }, loads: 50, avgLoadMs: 900, loadBuckets: [5, 10, 20, 10, 5], p95LoadMs: 2500, il: [40, 10, 0, 0, 0, 0], errors: { t: 1, x: 2, l: 0 }, errorSubs: { webgl: 2, script: 1, boot: 0 } },
+      { slug: 'bubble-bop', sessions: 50, opens: 50, closes: 50, engagedMinutes: 60, frames: { counts: [950, 40, 8, 2], smoothShare: 0.95, stallShare: 0.002 }, loads: 50, avgLoadMs: 420, loadBuckets: [5, 10, 20, 15, 0], p95LoadMs: 2250, il: [45, 5, 0, 0, 0, 0], errors: { t: 0, x: 1, l: 1 }, errorSubs: { webgl: 0, script: 1, boot: 1 } }
+    ],
+    levels: [], devices: { cores: [], memory: [], screen: [] }
+  }, INFO);
+  assert.deepEqual(fh.overall.loadBuckets, [10, 20, 40, 25, 5]);
+  assert.equal(fh.overall.p95LoadMs, 2500);
+  assert.deepEqual(fh.overall.errorSubs, { webgl: 2, script: 2, boot: 1 });
+  assert.deepEqual(fh.engines.webgl.errorSubs, { webgl: 2, script: 1, boot: 0 });
+  assert.deepEqual(fh.engines.canvas2d.errorSubs, { webgl: 0, script: 1, boot: 1 });
+  assert.equal(fh.vitals.samples, 80);
+  assert.equal(fh.vitals.lcpRating, 'good');
+
+  // 4. Arabic RTL bidi hygiene for new load-band labels and CWV hints (no mirrored < / >= glyphs in AR).
+  for (const label of TEXT.ar.loadBands) assert.ok(!/[<>≤≥]/.test(label), 'AR loadBands avoids mirrored </>: ' + label);
+  for (const hint of Object.values(TEXT.ar.cwvHints)) assert.ok(!/[<>≤≥]/.test(hint), 'AR cwvHints avoids mirrored </>: ' + hint);
 });

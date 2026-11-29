@@ -7,7 +7,7 @@
 // rows of a day add up whatever their a (rollups.mjs). Every answer takes at most 20
 // statements, and JavaScript only merges small rows per day, game or PC. Pure apart from
 // the store context it is given (adminViews(ctx)).
-import { A_KEYS, METRICS, METRIC_SUMS, ROLLUPS, rollupSelect, statK2 } from './rollups.mjs';
+import { A_KEYS, LD, METRICS, METRIC_SUMS, ROLLUPS, p95LoadMs, rollupSelect, statK2 } from './rollups.mjs';
 
 const DAY_MS = 86400000;
 // A PC is choppy under 90% smooth frames (as the dashboard's insights say).
@@ -43,9 +43,11 @@ const asArrays = (text, columns) => `SELECT json_group_array(json_array(${column
 const GAME_DAYS = src => asArrays(`SELECT x.day AS day, TOTAL(x.engaged_ms) AS ms, TOTAL(x.opens) AS opens, ` +
   `TOTAL(x.f0) AS f0, TOTAL(x.f0 + x.f1 + x.f2 + x.f3) AS f_all, TOTAL(x.f3) AS f3, ` +
   `TOTAL(x.loads) AS loads, TOTAL(x.load_ms) AS load_ms, ` +
-  `TOTAL(x.error_t) AS et, TOTAL(x.error_x) AS ex, TOTAL(x.error_l) AS el FROM ${src.from} ` +
+  `TOTAL(x.error_t) AS et, TOTAL(x.error_x) AS ex, TOTAL(x.error_l) AS el, ` +
+  `TOTAL(x.ld0) AS ld0, TOTAL(x.ld1) AS ld1, TOTAL(x.ld2) AS ld2, TOTAL(x.ld3) AS ld3, TOTAL(x.ld4) AS ld4, ` +
+  `TOTAL(x.err_webgl) AS ew, TOTAL(x.err_script) AS es, TOTAL(x.err_boot) AS eb FROM ${src.from} ` +
   `WHERE ${src.days} AND x.a IN ${A_LIST} AND x.slug = ?3 GROUP BY 1`,
-  ['day', 'ms', 'opens', 'f0', 'f_all', 'f3', 'loads', 'load_ms', 'et', 'ex', 'el']);
+  ['day', 'ms', 'opens', 'f0', 'f_all', 'f3', 'loads', 'load_ms', 'et', 'ex', 'el', 'ld0', 'ld1', 'ld2', 'ld3', 'ld4', 'ew', 'es', 'eb']);
 const STAT_SUMS = ROLLUPS.r_stat.sums;
 const GAME_METRICS = METRICS.filter(m => !['hour', 'sesslen', 'games'].includes(m));
 const STAT_ROWS = (keys, where, sums = STAT_SUMS) => `SELECT json_group_array(json_array(${[...keys, ...sums].join(', ')})) AS rows FROM (` +
@@ -68,7 +70,7 @@ const statsKept = (one, sums) => `INSERT INTO kpi_cache (key, made, rows) SELECT
 // PCs (not '' : v2 and unknown PCs) over the rolled days ?1..?2 (or the open days); the PCs'
 // own rows (?1, a JSON array of codes); and the build of the PC seen last since ?1.
 const PC_SUMS = ['sessions', 'engaged_ms', 'opens', 'loads', 'load_ms', 'errors', 'f0', 'f1', 'f2', 'f3',
-  'il0', 'il1', 'il2', 'il3', 'il4', 'il5'];
+  'il0', 'il1', 'il2', 'il3', 'il4', 'il5', ...LD];
 const PC_DAYS = src => `SELECT x.p AS p, COUNT(*) AS days, ${sums('x', PC_SUMS)} FROM ${src.from} WHERE ${src.days} AND x.p <> '' GROUP BY 1`;
 const PC_INFO = L => `SELECT p, z, k, cores, mem, screen, date(${L('first_s')}, 'unixepoch') AS first_day, ` +
   `date(${L('last_s')}, 'unixepoch') AS last_day FROM st_pcs WHERE p IN ${IN_JSON(1)}`;
@@ -153,11 +155,17 @@ export function adminViews(ctx) {
       await keepParts(texts.filter(([entry]) => entry), now, { here: true });
     }
     const parts = [closed, open].filter(Boolean).map(part => JSON.parse(part)), closedPart = closed ? parts[0] : null;
-    const byDay = new Map();
-    for (const [day, ms, opens, f0 = 0, fAll = 0, f3 = 0, loads = 0, loadMs = 0, et = 0, ex = 0, el = 0] of parts.flatMap(part => part.days || [])) {
-      const d = byDay.get(day) || byDay.set(day, { ms: 0, opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, et: 0, ex: 0, el: 0 }).get(day);
+    const byDay = new Map(), totalLd = [0, 0, 0, 0, 0], totalSubs = { webgl: 0, script: 0, boot: 0 };
+    for (const [day, ms, opens, f0 = 0, fAll = 0, f3 = 0, loads = 0, loadMs = 0, et = 0, ex = 0, el = 0,
+      ld0 = 0, ld1 = 0, ld2 = 0, ld3 = 0, ld4 = 0, ew = 0, es = 0, eb = 0] of parts.flatMap(part => part.days || [])) {
+      const d = byDay.get(day) || byDay.set(day, { ms: 0, opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, et: 0, ex: 0, el: 0,
+        ld: [0, 0, 0, 0, 0], ew: 0, es: 0, eb: 0 }).get(day);
       d.ms += ms; d.opens += opens; d.f0 += f0; d.fAll += fAll; d.f3 += f3;
       d.loads += loads; d.loadMs += loadMs; d.et += et; d.ex += ex; d.el += el;
+      d.ld[0] += ld0; d.ld[1] += ld1; d.ld[2] += ld2; d.ld[3] += ld3; d.ld[4] += ld4;
+      d.ew += ew; d.es += es; d.eb += eb;
+      totalLd[0] += ld0; totalLd[1] += ld1; totalLd[2] += ld2; totalLd[3] += ld3; totalLd[4] += ld4;
+      totalSubs.webgl += ew; totalSubs.script += es; totalSubs.boot += eb;
     }
     const stats = closedPart?.stats || [], flowsOut = new Map();
     for (const row of stats) if (row[0] === 'flow') flowsOut.set(row[1], (flowsOut.get(row[1]) || 0) + row[3]);
@@ -167,14 +175,17 @@ export function adminViews(ctx) {
     const days = dayList(from, to);
     return answer(now, {
       slug, range: range(from, to),
+      loadBuckets: totalLd, p95LoadMs: p95LoadMs(totalLd), errorSubs: totalSubs,
       daily: days.map(day => { const d = byDay.get(day) || { ms: 0, opens: 0 }; return { day, minutes: minutes(d.ms), opens: d.opens }; }),
       perfDaily: days.map(day => {
         const d = byDay.get(day);
-        if (!d) return { day, opens: 0, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, errors: { t: 0, x: 0, l: 0 } };
+        if (!d) return { day, opens: 0, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0,
+          loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } };
         return {
           day, opens: d.opens, smoothShare: ratio(d.f0, d.fAll), stallShare: ratio(d.f3, d.fAll), frames: d.fAll,
           avgLoadMs: d.loads ? Math.round(d.loadMs / d.loads) : null, loads: d.loads,
-          errors: { t: d.et, x: d.ex, l: d.el }
+          loadBuckets: d.ld, p95LoadMs: p95LoadMs(d.ld),
+          errors: { t: d.et, x: d.ex, l: d.el }, errorSubs: { webgl: d.ew, script: d.es, boot: d.eb }
         };
       }),
       stats: { columns: ['metric', 'k1', 'k2', ...STAT_SUMS], rows: stats },
@@ -236,12 +247,14 @@ export function adminViews(ctx) {
       range: range(from, to),
       pcs: [...by.values()].sort((a, b) => natural(a.p, b.p)).map(x => {
         const pc = info.get(x.p) || {}, frames = x.f0 + x.f1 + x.f2 + x.f3, il = x.il0 + x.il1 + x.il2 + x.il3 + x.il4 + x.il5;
+        const loadBuckets = LD.map(c => x[c] || 0);
         const smoothShare = ratio(x.f0, frames), flags = [];
         if (smoothShare !== null && smoothShare < CHOPPY) flags.push('choppy');
         if (build && pc.k && pc.k !== build) flags.push('old');
         return { p: x.p, label: x.p.slice(0, 4).toUpperCase(), firstDay: pc.first_day ?? null, lastDay: pc.last_day ?? null, days: x.days,
           sessions: x.sessions, minutes: minutes(x.engaged_ms), smoothShare,
-          stallShare: ratio(x.f3, frames), avgLoadMs: x.loads ? Math.round(x.load_ms / x.loads) : null, slowInputShare: ratio(x.il4 + x.il5, il),
+          stallShare: ratio(x.f3, frames), avgLoadMs: x.loads ? Math.round(x.load_ms / x.loads) : null,
+          loadBuckets, p95LoadMs: p95LoadMs(loadBuckets), slowInputShare: ratio(x.il4 + x.il5, il),
           errors: x.errors, z: pc.z ?? '', build: pc.k ?? '', flags };
       })
     });

@@ -64,7 +64,9 @@
             var lvl = cell[1];
             var td = h('td', { class: 'num' + (lvl ? ' is-flagged is-' + (lvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': cols[i + 2] }, tr);
             if (lvl) h('span', { class: 'flag-dot is-' + (lvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, td);
+            if (i === 3 && p.p95LoadMs != null) td.title = T.p95LoadTip(ctx.secondsText(p.p95LoadMs));
             h('span', { dir: C.isNumeric(cell[0]) ? 'ltr' : null }, td, cell[0]);
+            if (i === 3 && p.p95LoadMs != null) h('span', { class: 'cell-sub' }, td, T.p95LoadShort(ctx.secondsText(p.p95LoadMs)));
           });
           h('td', { dir: 'ltr', class: 'build', 'data-label': cols[8] }, tr, p.build ? p.build.slice(0, 7) : '—');
           var flags = h('td', { class: 'flags' }, tr);
@@ -121,11 +123,14 @@
         if (c.chart.hidden) return;
         C.barList(host, { name: T.byType + ': ' + T.dims[dim], rtl: ctx.rtl(), color: 'var(--s1)', max: 1, track: true, sub: false,
           rows: items.map(function (d) {
+            var tipRows = [
+              { value: I.pct(d.smooth), label: T.smooth, color: 'var(--s1)', swatch: 'bar' },
+              { value: ctx.secondsText(d.loadMs), label: T.loadTime }
+            ];
+            if (d.p95LoadMs != null) tipRows.push({ value: T.p95LoadShort(ctx.secondsText(d.p95LoadMs)) });
+            tipRows.push({ value: I.pct(d.slowInput), label: T.inputDelay }, { value: ctx.t().nSessions(d.sessions) });
             return { label: I.deviceLabel(dim, d.value, ctx.lang()), value: d.smooth || 0, valueText: I.pct(d.smooth),
-              tip: { title: T.dims[dim] + ': ' + I.deviceLabel(dim, d.value, ctx.lang()), rows: [
-                { value: I.pct(d.smooth), label: T.smooth, color: 'var(--s1)', swatch: 'bar' },
-                { value: ctx.secondsText(d.loadMs), label: T.loadTime }, { value: I.pct(d.slowInput), label: T.inputDelay },
-                { value: ctx.t().nSessions(d.sessions) }] } };
+              tip: { title: T.dims[dim] + ': ' + I.deviceLabel(dim, d.value, ctx.lang()), rows: tipRows } };
           }) });
       });
     });

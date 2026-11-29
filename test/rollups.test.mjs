@@ -12,7 +12,7 @@ import { test } from 'node:test';
 const { openDatabase, d1LimitError } = await import('../sqlite-d1.mjs');
 const { openStore } = await import('../store.mjs');
 const { ROLLUPS, BUCKETS, METRICS, clearStatements, rollStatements } = await import('../rollups.mjs');
-const { validateBatch, CODES, ERRORS, SOURCES } = await import('../schema.mjs');
+const { validateBatch, CODES, ERRORS, ERROR_SUBS, SOURCES } = await import('../schema.mjs');
 const { dayBounds } = await import('../clock.mjs');
 
 const DAY_MS = 86400000;
@@ -66,14 +66,27 @@ function schoolDay({ day, zone, sessions = 120, seed = 7 }) {
     if (v3 && !current && u && r.chance(0.15)) ev.push(['cd', 0, r.pick(students).u]);
     if (v3 && !current && r.chance(0.1)) ev.push(['pr', 0, r.pick(students).u]);
     if (v3 && r.chance(0.2)) ev.push(['ct', 1, 's', 20]);
+    if (v3 && r.chance(0.9)) {
+      const lcp = r.chance(0.1) ? -1 : r.pick([1400, 2100, 3100, 4600]);
+      const inp = r.chance(0.15) ? -1 : r.pick([90, 180, 320, 620]);
+      const cls = r.chance(0.15) ? -1 : r.pick([25, 80, 170, 340]);
+      const fcp = lcp === -1 ? -1 : r.int(300, Math.min(lcp, 2500));
+      ev.push(['pw', 1, lcp, inp, cls, fcp, r.chance(0.25) ? 1 : 0]);
+    }
     const visits = r.int(1, 4);
     for (let n = 1; n <= visits; n++) {
       const slug = r.pick(GAMES), open = !(n === visits && r.chance(0.25));
       t += r.int(2, 40);
       if (v3) ev.push(['go', t, n, slug, r.pick(SOURCES), r.int(0, 15), r.chance(0.2) ? 1 : 0]);
       else ev.push(['go', t, slug, r.pick(SOURCES), r.int(0, 4)]);
-      if (r.chance(0.8)) ev.push(v3 ? ['ld', t + 1, n, slug, r.int(300, 3000)] : ['ld', t + 1, slug, r.int(300, 3000)]);
-      if (r.chance(0.05)) ev.push(v3 ? ['er', t + 1, n, slug, r.pick(ERRORS)] : ['er', t + 1, slug, r.pick(ERRORS)]);
+      if (r.chance(0.8)) {
+        const lms = r.pick([r.int(100, 240), r.int(250, 490), r.int(500, 990), r.int(1000, 2490), r.int(2500, 3500)]);
+        ev.push(v3 ? ['ld', t + 1, n, slug, lms] : ['ld', t + 1, slug, lms]);
+      }
+      if (r.chance(0.12)) {
+        const ek = r.pick(ERRORS);
+        ev.push(v3 ? (r.chance(0.85) ? ['er', t + 1, n, slug, ek, r.pick(ERROR_SUBS)] : ['er', t + 1, n, slug, ek]) : ['er', t + 1, slug, ek]);
+      }
       if (v3 && r.chance(0.3)) ev.push(['tu', t + 1, n, slug, 's']);
       let engaged = 0;
       const rounds = r.int(0, 6);
@@ -185,15 +198,26 @@ async function oracle(db, zone, day) {
     let g = row('r_day', [day, '']);
     add(g, { sessions: 1, web: s.m === 'web', app: s.m === 'app', v2_sessions: s.wire === 2, clock_r: s.clock === 'r',
       ...Object.fromEntries(['u', 'p', 'h', 'i'].map(w => ['why_' + w, s.why === w])),
+      cwv_n: s.lcp_ms !== null, lcp_sum: s.lcp_ms, lcp_good: s.lcp_ms !== null && s.lcp_ms <= 2500, lcp_poor: s.lcp_ms !== null && s.lcp_ms > 4000,
+      inp_n: s.inp_ms !== null, inp_sum: s.inp_ms, inp_good: s.inp_ms !== null && s.inp_ms <= 200, inp_poor: s.inp_ms !== null && s.inp_ms > 500,
+      cls_n: s.cls_x1000 !== null, cls_sum: s.cls_x1000, cls_good: s.cls_x1000 !== null && s.cls_x1000 <= 100, cls_poor: s.cls_x1000 !== null && s.cls_x1000 > 250,
+      fcp_sum: s.lcp_ms !== null ? s.fcp_ms : 0, light_sessions: s.gfx_light === 1,
       engaged_ms: engaged, opens: vs.filter(v => v.t_open !== null).length, errors: vs.filter(v => v.err !== null).length,
       unclosed: vs.filter(v => v.closed === 0).length,
       starts: rs.filter(x => x.t0 !== null).length, ends: rs.filter(x => x.code !== null).length, unended: rs.filter(x => x.code === null).length,
       duo: sumOf(rs, x => x.duo), hearts_on: ks.filter(k => k.kind === 'fv' && k.x === '1').length,
       hearts_off: ks.filter(k => k.kind === 'fv' && k.x === '0').length, timer_sessions: ks.some(k => k.kind === 'ct' && k.x.startsWith('s:')) });
+    const ldOf = v => ({
+      ld0: v.load_ms !== null && v.load_ms < 250,
+      ld1: v.load_ms !== null && v.load_ms >= 250 && v.load_ms < 500,
+      ld2: v.load_ms !== null && v.load_ms >= 500 && v.load_ms < 1000,
+      ld3: v.load_ms !== null && v.load_ms >= 1000 && v.load_ms < 2500,
+      ld4: v.load_ms !== null && v.load_ms >= 2500
+    });
     // r_device_day
     g = row('r_device_day', [day, '', s.cores, s.mem, s.screen]);
     add(g, { sessions: 1 });
-    for (const v of vs) add(g, { ...Object.fromEntries([...F, ...IL].map(col => [col, v[col]])), loads: v.load_ms !== null, load_ms: v.load_ms });
+    for (const v of vs) add(g, { ...Object.fromEntries([...F, ...IL].map(col => [col, v[col]])), loads: v.load_ms !== null, load_ms: v.load_ms, ...ldOf(v) });
     // r_pc_day
     g = row('r_pc_day', [day, s.p]);
     const lastT = s.se_t ?? Math.max(vs.length ? Math.max(...vs.map(v => Math.max(nn(v.t_open), nn(v.t_close)))) : 0,
@@ -202,7 +226,7 @@ async function oracle(db, zone, day) {
       opens: vs.filter(v => v.t_open !== null).length, loads: vs.filter(v => v.load_ms !== null).length, load_ms: sumOf(vs, v => v.load_ms),
       errors: vs.filter(v => v.err !== null).length, quits: rs.filter(x => x.code === 'q').length,
       ...Object.fromEntries([...F, ...IL].map(col => [col, sumOf(vs, v => v[col])])) });
-    for (const v of vs) most(g, 'load_max', v.load_ms);
+    for (const v of vs) { add(g, ldOf(v)); most(g, 'load_max', v.load_ms); }
     least(g, 'first_s', s.start_s);
     most(g, 'last_s', s.start_s);
     most(g, 'wire', s.wire);
@@ -212,7 +236,8 @@ async function oracle(db, zone, day) {
       g = row('r_game_day', [day, '', v.slug]);
       const isOrg = v.t_open !== null && (v.src || '') !== 'surprise';
       add(g, { opens: v.t_open !== null, closes: v.closed, engaged_ms: v.engaged_ms, ...Object.fromEntries([...F, ...IL].map(col => [col, v[col]])),
-        loads: v.load_ms !== null, load_ms: v.load_ms, ...Object.fromEntries(ERRORS.map(e => ['error_' + e, v.err === e])),
+        loads: v.load_ms !== null, load_ms: v.load_ms, ...ldOf(v), ...Object.fromEntries(ERRORS.map(e => ['error_' + e, v.err === e])),
+        err_webgl: v.err_sub === 'webgl', err_script: v.err_sub === 'script' || v.err_sub === 'reject', err_boot: v.err_sub === 'boot',
         ...Object.fromEntries(SOURCES.map(src => ['src_' + src, v.src === src])), ...Object.fromEntries([0, 1, 2, 3, 4].map(i => ['plays' + i, v.plays_b === i])),
         fav_opens: v.fav === 1,
         org_opens: isOrg, org_engaged_ms: isOrg ? v.engaged_ms : 0,

@@ -39,7 +39,7 @@ const pick = (object, keys) => Object.fromEntries(keys.map(key => [key, object[k
 const series = (prefix, values) => Object.fromEntries(values.map((v, i) => [prefix + i, v]));
 // Whole fact rows: the given fields, and every other column empty.
 const visitRow = (n, slug, fields = {}) => ({ sid: 1, n, slug, t_open: null, t_close: null, src: null, plays: null, plays_b: null, fav: null,
-  load_ms: null, err: null, engaged_ms: 0, closed: 0, ...series('il', Array(6).fill(null)), ...series('f', Array(4).fill(null)), ...fields });
+  load_ms: null, err: null, err_sub: null, engaged_ms: 0, closed: 0, ...series('il', Array(6).fill(null)), ...series('f', Array(4).fill(null)), ...fields });
 const roundRow = (n, k, slug, id, fields = {}) => ({ sid: 1, n, k, slug, id, t0: null, tier0: null, replay: null, t: null, code: null, ms: null,
   score: null, tier: null, hits: null, misses: null, ...series('rt', Array(6).fill(null)), wall_ms: null, inputs: null, idle: null, pauses: null,
   rt_sum: null, rt_n: null, dda: null, duo: 0, attempt: null, ...fields });
@@ -202,7 +202,8 @@ test('the v2 fixture has every v2 kind and is stored as facts, its visits and ro
   assert.deepEqual(await s.rows('st_sessions'), [{
     id: 1, s: fixture.s, u: '', p: '', wire: 2, a: '', k: fixture.k, m: 'web', cores: 4, mem: 4, screen: 1920, start_s: R0 - 160 - 10,
     clock: 'r', z: '', is_new: null, age_days: null, since_days: null, age_b: null, since_b: null, level0: null, np: null, cls: null,
-    se_t: 160, se_ms: 112000, why: null, vn: 2, open_n: null, open_slug: null, open_k: null, last_k: 0
+    se_t: 160, se_ms: 112000, why: null, vn: 2, open_n: null, open_slug: null, open_k: null, last_k: 0,
+    lcp_ms: null, inp_ms: null, cls_x1000: null, fcp_ms: null, gfx_light: null
   }]);
   assert.deepEqual(await s.rows('st_visits', 'n'), [
     visitRow(1, 'bubble-bop', { t_open: 2, t_close: 123, src: 'starter', plays_b: 2, load_ms: 840, engaged_ms: 112000, closed: 1,
@@ -237,7 +238,8 @@ test('the v3 fixture has every v3 kind and is stored as exact facts, with its PC
   assert.deepEqual(await s.rows('st_sessions'), [{
     id: 1, s: fixture3.s, u: '', p: P, wire: 3, a: '', k: fixture3.k, m: 'web', cores: 4, mem: 4, screen: 1920, start_s: at, clock: 'w',
     z: 'Asia/Riyadh', is_new: null, age_days: null, since_days: null, age_b: null, since_b: null, level0: null, np: null, cls: null, se_t: 160, se_ms: 103000,
-    why: 'h', vn: 0, open_n: null, open_slug: null, open_k: null, last_k: 0
+    why: 'h', vn: 0, open_n: null, open_slug: null, open_k: null, last_k: 0,
+    lcp_ms: 1450, inp_ms: 95, cls_x1000: 32, fcp_ms: 680, gfx_light: 1
   }]);
   assert.deepEqual(await s.rows('st_visits', 'n'), [
     visitRow(1, 'road-hopper', { t_open: 3, t_close: 84, src: 'catalog', plays: 12, plays_b: 4, fav: 1, load_ms: 910, engaged_ms: 71000, closed: 1,
@@ -586,21 +588,24 @@ const COLUMNS = {
   live: ['s', 'slug', 'seen_minute', 'p', 'wire'],
   st_pcs: ['p', 'first_s', 'last_s', 'z', 'cores', 'mem', 'screen', 'k'],
   st_sessions: ['id', 's', 'u', 'p', 'wire', 'a', 'k', 'm', 'cores', 'mem', 'screen', 'start_s', 'clock', 'z', 'is_new', 'age_days', 'since_days',
-    'age_b', 'since_b', 'level0', 'np', 'cls', 'se_t', 'se_ms', 'why', 'vn', 'open_n', 'open_slug', 'open_k', 'last_k'],
-  st_visits: ['sid', 'n', 'slug', 't_open', 't_close', 'src', 'plays', 'plays_b', 'fav', 'load_ms', 'err', 'engaged_ms', 'closed', ...list('il', 6), ...list('f', 4)],
+    'age_b', 'since_b', 'level0', 'np', 'cls', 'se_t', 'se_ms', 'why', 'vn', 'open_n', 'open_slug', 'open_k', 'last_k',
+    'lcp_ms', 'inp_ms', 'cls_x1000', 'fcp_ms', 'gfx_light'],
+  st_visits: ['sid', 'n', 'slug', 't_open', 't_close', 'src', 'plays', 'plays_b', 'fav', 'load_ms', 'err', 'engaged_ms', 'closed', ...list('il', 6), ...list('f', 4), 'err_sub'],
   st_rounds: ['sid', 'n', 'k', 'slug', 'id', 't0', 'tier0', 'replay', 't', 'code', 'ms', 'score', 'tier', 'hits', 'misses', ...list('rt', 6), 'wall_ms',
     'inputs', 'idle', 'pauses', 'rt_sum', 'rt_n', 'dda', 'duo', 'attempt'],
   st_marks: ['sid', 'kind', 't', 'n', 'x'],
   r_day: ['day', 'a', ...AGG_DAYS, 'v2_sessions', 'clock_r', 'unclosed', 'unended', 'duo', 'hearts_on', 'hearts_off', 'timer_sessions',
-    'why_u', 'why_p', 'why_h', 'why_i', ...AGG_DAYS_CLEARED, 'students', 'new_students', 'guest_sessions', 'linked_ms'],
+    'why_u', 'why_p', 'why_h', 'why_i', 'cwv_n', 'lcp_sum', 'lcp_good', 'lcp_poor', 'inp_n', 'inp_sum', 'inp_good', 'inp_poor',
+    'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_sum', 'light_sessions', ...AGG_DAYS_CLEARED, 'students', 'new_students', 'guest_sessions', 'linked_ms'],
   r_game_day: ['day', 'a', 'slug', ...AGG_GAMES, 'wall_s', 'inputs', 'idle', 'pauses', 'rt_sum', 'rt_n', 'dda_sum', 'dda_n', 'score_sum',
-    'score_n', 'score_max', 'unended', 'duo', 'hearts_on', 'hearts_off', 'tu_start', 'tu_done', 'fav_opens', 'org_opens', 'org_engaged_ms', 'org_b25', 'org_s2m', 'students'],
+    'score_n', 'score_max', 'unended', 'duo', 'hearts_on', 'hearts_off', 'tu_start', 'tu_done', 'fav_opens', 'org_opens', 'org_engaged_ms', 'org_b25', 'org_s2m',
+    ...list('ld', 5), 'err_webgl', 'err_script', 'err_boot', 'students'],
   r_level_day: ['day', 'a', 'slug', 'id', ...AGG_LEVELS, 'unended', 'hits', 'misses', 'score_sum', 'score_n', 'score_max', 'wall_ms', 'dda_sum', 'dda_n',
     'students'],
   r_source_day: ['day', 'a', 'src', 'sessions', 'opens', 'engaged_ms', 'bounces_25s'],
-  r_device_day: ['day', 'a', 'cores', 'mem', 'screen', ...AGG_DEVICES],
+  r_device_day: ['day', 'a', 'cores', 'mem', 'screen', ...AGG_DEVICES, ...list('ld', 5)],
   r_pc_day: ['day', 'p', 'k', 'sessions', 'engaged_ms', 'opens', 'loads', 'load_ms', 'load_max', 'errors', 'quits', ...list('f', 4),
-    ...list('il', 6), 'busy_s', 'first_s', 'last_s', 'wire', 'students', 'guests', 'np_max', 'new_profiles'],
+    ...list('il', 6), 'busy_s', 'first_s', 'last_s', 'wire', ...list('ld', 5), 'students', 'guests', 'np_max', 'new_profiles'],
   r_pc_game_day: ['day', 'p', 'slug', 'first_opens'],
   r_stat: ['day', 'a', 'metric', 'slug', 'k1', 'k2', 'n', 'w', 'l', 'q', 'ms', 'win_ms', 'hits', 'misses', 'rt_sum', 'rt_n', 'inputs', 'gap_sum', 'gap_n',
     'students', 'd', 'e', 'wall_ms', 'score_sum', 'score_n', 'tier_sum', 'tier_n', 'dda_sum', 'dda_n']
@@ -984,15 +989,19 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
   const s = await dataset(t);
   const res = await s.admin('/v1/admin/kpis?from=2026-10-20&to=2026-10-21');
   assert.equal(res.status, 200);
-  const z6 = [0, 0, 0, 0, 0, 0], empty = { counts: [0, 0, 0, 0], smoothShare: null, stallShare: null };
+  const z6 = [0, 0, 0, 0, 0, 0], z5 = [0, 0, 0, 0, 0], empty = { counts: [0, 0, 0, 0], smoothShare: null, stallShare: null };
+  const noSubs = { webgl: 0, script: 0, boot: 0 };
+  const noVitals = { samples: 0, avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null, avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
+    avgCls: null, clsGoodShare: null, clsPoorShare: null, avgFcpMs: null, lightModeShare: null, lightSessions: 0 };
   assert.deepEqual(res.json(), {
     v: 1, range: { from: '2026-10-20', to: '2026-10-21', days: 2, legacyUntil: '', factsSince: '2026-10-20' }, minSessions: 0,
     clock: UTC_CLOCK('2026-10-21'),
     totals: { sessions: 4, engagedMinutes: 2.8, avgEngagedMinutesPerSession: 0.71, gameOpens: 5, roundsStarted: 5, roundsEnded: 5, errors: 1 },
+    portalVitals: noVitals, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388,
     daily: [{ day: '2026-10-20', sessions: 3, engagedMinutes: 2.8, opens: 4 }, { day: '2026-10-21', sessions: 1, engagedMinutes: 0, opens: 1 }],
     perfDaily: [
-      { day: '2026-10-20', opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300, avgLoadMs: 1000, loads: 3, slowInputShare: 0, errors: { t: 0, x: 0, l: 0 }, build: 'src' },
-      { day: '2026-10-21', opens: 1, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, slowInputShare: null, errors: { t: 1, x: 0, l: 0 }, build: '5c18c6d2d1c052ad' }
+      { day: '2026-10-20', opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300, avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, slowInputShare: 0, errors: { t: 0, x: 0, l: 0 }, build: 'src' },
+      { day: '2026-10-21', opens: 1, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, slowInputShare: null, errors: { t: 1, x: 0, l: 0 }, build: '5c18c6d2d1c052ad' }
     ],
     games: [
       {
@@ -1001,7 +1010,8 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
         completionRate: 0.6, winRate: 0.75, dropOffRate: 0.2, avgTier: 1.25, hits: 27, misses: 12, accuracy: 0.6923,
         rt: [10, 11, 9, 5, 2, 1], il: [70, 20, 7, 5, 0, 0],
         frames: { counts: [1400, 280, 105, 15], smoothShare: 0.7778, stallShare: 0.0083 },
-        loads: 3, avgLoadMs: 1000, errors: { t: 0, x: 0, l: 0 }, sources: { featured: 2, recent: 1 },
+        loads: 3, avgLoadMs: 1000, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388,
+        errors: { t: 0, x: 0, l: 0 }, errorSubs: noSubs, sources: { featured: 2, recent: 1 },
         replay: { replayIndex: [4, 1, 0, 0, 0, 0], playsBefore: [1, 1, 1, 0, 0], pcRepeatOpens: 0 },
         ...NO_EXTRAS, avgScore: 112.5,
         organic: { opens: 3, engagedMinutes: 2.3, avgSec: 46.7, bounce25Rate: 0, stay2mRate: 0 }, trend: null
@@ -1012,7 +1022,8 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
         rounds: { starts: 0, ends: 0, codes: { w: 0, l: 0, d: 0, e: 0, q: 0 } },
         completionRate: null, winRate: null, dropOffRate: null, avgTier: null, hits: 0, misses: 0, accuracy: null,
         rt: z6, il: [10, 0, 0, 0, 0, 0], frames: { counts: [500, 0, 0, 0], smoothShare: 1, stallShare: 0 },
-        loads: 0, avgLoadMs: null, errors: { t: 1, x: 0, l: 0 }, sources: { featured: 1, catalog: 1 },
+        loads: 0, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null,
+        errors: { t: 1, x: 0, l: 0 }, errorSubs: noSubs, sources: { featured: 1, catalog: 1 },
         replay: { replayIndex: z6, playsBefore: [1, 0, 0, 0, 1], pcRepeatOpens: 0 }, ...NO_EXTRAS, avgScore: null,
         organic: { opens: 2, engagedMinutes: 0.5, avgSec: 15, bounce25Rate: 0.5, stay2mRate: 0 }, trend: null
       }
@@ -1031,18 +1042,18 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
     devices: {
       cores: [
         { value: 4, sessions: 3, frames: { counts: [1900, 280, 105, 15], smoothShare: 0.8261, stallShare: 0.0065 },
-          il: [80, 20, 7, 5, 0, 0], avgLoadMs: 1000 },
-        { value: 8, sessions: 1, frames: empty, il: z6, avgLoadMs: null }
+          il: [80, 20, 7, 5, 0, 0], avgLoadMs: 1000, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388 },
+        { value: 8, sessions: 1, frames: empty, il: z6, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null }
       ],
       memory: [
-        { value: 2, sessions: 1, frames: { counts: [400, 200, 90, 10], smoothShare: 0.5714, stallShare: 0.0143 }, il: [20, 10, 5, 5, 0, 0], avgLoadMs: 1200 },
-        { value: 4, sessions: 2, frames: { counts: [1500, 80, 15, 5], smoothShare: 0.9375, stallShare: 0.0031 }, il: [60, 10, 2, 0, 0, 0], avgLoadMs: 900 },
-        { value: 8, sessions: 1, frames: empty, il: z6, avgLoadMs: null }
+        { value: 2, sessions: 1, frames: { counts: [400, 200, 90, 10], smoothShare: 0.5714, stallShare: 0.0143 }, il: [20, 10, 5, 5, 0, 0], avgLoadMs: 1200, loadBuckets: [0, 0, 0, 1, 0], p95LoadMs: 2425 },
+        { value: 4, sessions: 2, frames: { counts: [1500, 80, 15, 5], smoothShare: 0.9375, stallShare: 0.0031 }, il: [60, 10, 2, 0, 0, 0], avgLoadMs: 900, loadBuckets: [0, 0, 1, 1, 0], p95LoadMs: 2350 },
+        { value: 8, sessions: 1, frames: empty, il: z6, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null }
       ],
       screen: [
-        { value: 1366, sessions: 1, frames: { counts: [400, 200, 90, 10], smoothShare: 0.5714, stallShare: 0.0143 }, il: [20, 10, 5, 5, 0, 0], avgLoadMs: 1200 },
-        { value: 1920, sessions: 2, frames: { counts: [1500, 80, 15, 5], smoothShare: 0.9375, stallShare: 0.0031 }, il: [60, 10, 2, 0, 0, 0], avgLoadMs: 900 },
-        { value: 2560, sessions: 1, frames: empty, il: z6, avgLoadMs: null }
+        { value: 1366, sessions: 1, frames: { counts: [400, 200, 90, 10], smoothShare: 0.5714, stallShare: 0.0143 }, il: [20, 10, 5, 5, 0, 0], avgLoadMs: 1200, loadBuckets: [0, 0, 0, 1, 0], p95LoadMs: 2425 },
+        { value: 1920, sessions: 2, frames: { counts: [1500, 80, 15, 5], smoothShare: 0.9375, stallShare: 0.0031 }, il: [60, 10, 2, 0, 0, 0], avgLoadMs: 900, loadBuckets: [0, 0, 1, 1, 0], p95LoadMs: 2350 },
+        { value: 2560, sessions: 1, frames: empty, il: z6, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null }
       ]
     },
     modes: [{ mode: 'web', sessions: 3 }, { mode: 'app', sessions: 1 }],
@@ -1282,15 +1293,16 @@ async function studentDays(t) {
 const RANGE = { from: '2026-10-19', to: '2026-10-20', days: 2 };
 const GAME = {
   v: 1, slug: 'road-hopper', range: RANGE,
+  loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, errorSubs: { webgl: 0, script: 0, boot: 0 },
   daily: [{ day: '2026-10-19', minutes: 3, opens: 1 }, { day: '2026-10-20', minutes: 6.8, opens: 4 }],
   perfDaily: [
-    { day: '2026-10-19', opens: 1, smoothShare: 1, stallShare: 0, frames: 100, avgLoadMs: null, loads: 0, errors: { t: 0, x: 0, l: 0 } },
-    { day: '2026-10-20', opens: 4, smoothShare: 1, stallShare: 0, frames: 300, avgLoadMs: null, loads: 0, errors: { t: 0, x: 0, l: 0 } }
+    { day: '2026-10-19', opens: 1, smoothShare: 1, stallShare: 0, frames: 100, avgLoadMs: null, loads: 0, loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } },
+    { day: '2026-10-20', opens: 4, smoothShare: 1, stallShare: 0, frames: 300, avgLoadMs: null, loads: 0, loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } }
   ]
 };
 const STAT_COLUMNS = ['n', 'w', 'l', 'q', 'ms', 'win_ms', 'hits', 'misses', 'rt_sum', 'rt_n', 'inputs', 'gap_sum', 'gap_n'];
 const pcRow = (p, fields) => ({ p, label: p.slice(0, 4).toUpperCase(), firstDay: '2026-10-19', lastDay: '2026-10-20', days: 2, smoothShare: 1, stallShare: 0,
-  avgLoadMs: null, slowInputShare: 0, errors: 0, z: '', build: 'src', flags: [], ...fields });
+  avgLoadMs: null, loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, slowInputShare: 0, errors: 0, z: '', build: 'src', flags: [], ...fields });
 const PCS_ANSWER = { v: 1, range: RANGE, pcs: [pcRow(P2, { sessions: 3, minutes: 7.5 }), pcRow(P, { sessions: 4, minutes: 6.5 })] };
 
 test('a game, the r_stat metrics and the PCs are exact for a hand-built school, from the facts and from the rollups alike', async t => {
@@ -1838,7 +1850,7 @@ test('live schema 5 -> schema 6 upgrade is additive (zero row rewrites), preserv
   const beforeSessions = (await db.prepare('SELECT COUNT(*) AS n FROM st_sessions').first()).n;
   const beforeVisits = (await db.prepare('SELECT COUNT(*) AS n FROM st_visits').first()).n;
 
-  // Upgrade schema 5 -> schema 6 in one fast, low-write step.
+  // Upgrade schema 5 -> schema 6 -> schema 7 in two fast, low-write steps (each inside D1 limits).
   let prepared = 0, written = 0;
   const origPrepare = db.prepare.bind(db), origBatch = db.batch.bind(db);
   db.prepare = text => { prepared++; return origPrepare(text); };
@@ -1847,6 +1859,10 @@ test('live schema 5 -> schema 6 upgrade is additive (zero row rewrites), preserv
   assert.equal(await upgraded.setup(night + 600000), 'migrated');
   assert.ok(prepared <= 20, `schema 5->6 took ${prepared} statements`);
   assert.ok(written < 50, `schema 5->6 wrote ${written} rows (metadata-only ALTERs, zero table rewrite)`);
+  prepared = 0; written = 0;
+  assert.equal(await upgraded.setup(night + 600000), 'migrated');
+  assert.ok(prepared <= 50, `schema 6->7 took ${prepared} statements`);
+  assert.ok(written < 50, `schema 6->7 wrote ${written} rows`);
   assert.equal(await upgraded.setup(night + 600000), 'ready');
   db.prepare = origPrepare;
   db.batch = origBatch;
@@ -2071,4 +2087,287 @@ test('telemetry accuracy: avgEngagedSecPerOpen divides by opens (not closes) and
   await checkKpis('after rollup');
   db.close();
 });
+
+// Helper: strip all Schema-7 additive columns from a DB and set meta.schema = 6 so migration
+// tests exercise the real production Schema-6 -> Schema-7 path.
+async function rewindToSchema6(db) {
+  const s6Sessions = COLUMNS.st_sessions.filter(c => !['lcp_ms', 'inp_ms', 'cls_x1000', 'fcp_ms', 'gfx_light'].includes(c));
+  const s6Visits = COLUMNS.st_visits.filter(c => c !== 'err_sub');
+  const s6Day = COLUMNS.r_day.filter(c => !['cwv_n', 'lcp_sum', 'lcp_good', 'lcp_poor', 'inp_n', 'inp_sum', 'inp_good', 'inp_poor',
+    'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_sum', 'light_sessions'].includes(c));
+  const s6Game = COLUMNS.r_game_day.filter(c => !['ld0', 'ld1', 'ld2', 'ld3', 'ld4', 'err_webgl', 'err_script', 'err_boot'].includes(c));
+  const s6Dev = COLUMNS.r_device_day.filter(c => !['ld0', 'ld1', 'ld2', 'ld3', 'ld4'].includes(c));
+  const s6Pc = COLUMNS.r_pc_day.filter(c => !['ld0', 'ld1', 'ld2', 'ld3', 'ld4'].includes(c));
+  const rebuildTable = (table, cols, ddl) => [
+    db.prepare(`CREATE TABLE ${table}_6 AS SELECT ${cols.join(', ')} FROM ${table}`),
+    db.prepare(`DROP TABLE ${table}`),
+    db.prepare(ddl),
+    db.prepare(`INSERT INTO ${table} SELECT ${cols.join(', ')} FROM ${table}_6`),
+    db.prepare(`DROP TABLE ${table}_6`)
+  ];
+  await db.batch([
+    ...rebuildTable('st_sessions', s6Sessions,
+      'CREATE TABLE st_sessions (id INTEGER PRIMARY KEY, s TEXT NOT NULL UNIQUE, u TEXT NOT NULL DEFAULT \'\', p TEXT NOT NULL DEFAULT \'\', ' +
+      'wire INTEGER NOT NULL, a TEXT NOT NULL DEFAULT \'\', k TEXT NOT NULL, m TEXT NOT NULL, cores INTEGER NOT NULL, mem INTEGER NOT NULL, ' +
+      'screen INTEGER NOT NULL, start_s INTEGER NOT NULL, clock TEXT NOT NULL, z TEXT NOT NULL DEFAULT \'\', is_new INTEGER, age_days INTEGER, ' +
+      'since_days INTEGER, age_b INTEGER, since_b INTEGER, level0 INTEGER, np INTEGER, cls INTEGER, se_t INTEGER, se_ms INTEGER, why TEXT, ' +
+      'vn INTEGER NOT NULL DEFAULT 0, open_n INTEGER, open_slug TEXT, open_k INTEGER, last_k INTEGER NOT NULL DEFAULT 0) STRICT'),
+    db.prepare('CREATE INDEX st_sessions_start ON st_sessions (start_s)'),
+    db.prepare('CREATE INDEX st_sessions_pc ON st_sessions (p, start_s) WHERE p <> \'\''),
+    ...rebuildTable('st_visits', s6Visits,
+      'CREATE TABLE st_visits (sid INTEGER NOT NULL, n INTEGER NOT NULL, slug TEXT NOT NULL, t_open INTEGER, t_close INTEGER, src TEXT, ' +
+      'plays INTEGER, plays_b INTEGER, fav INTEGER, load_ms INTEGER, err TEXT, engaged_ms INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, ' +
+      list('il', 6).map(c => c + ' INTEGER').join(', ') + ', ' + list('f', 4).map(c => c + ' INTEGER').join(', ') +
+      ', PRIMARY KEY (sid, n)) STRICT, WITHOUT ROWID'),
+    ...rebuildTable('r_day', s6Day,
+      `CREATE TABLE r_day (day TEXT NOT NULL, a TEXT NOT NULL, ${s6Day.slice(2).map(c => c + ' INTEGER NOT NULL DEFAULT 0').join(', ')}, PRIMARY KEY (day, a)) STRICT, WITHOUT ROWID`),
+    ...rebuildTable('r_game_day', s6Game,
+      `CREATE TABLE r_game_day (day TEXT NOT NULL, a TEXT NOT NULL, slug TEXT NOT NULL, ${s6Game.slice(3).map(c => c + ' INTEGER NOT NULL DEFAULT 0').join(', ')}, PRIMARY KEY (day, a, slug)) STRICT, WITHOUT ROWID`),
+    ...rebuildTable('r_device_day', s6Dev,
+      `CREATE TABLE r_device_day (day TEXT NOT NULL, a TEXT NOT NULL, cores INTEGER NOT NULL, mem INTEGER NOT NULL, screen INTEGER NOT NULL, ${s6Dev.slice(5).map(c => c + ' INTEGER NOT NULL DEFAULT 0').join(', ')}, PRIMARY KEY (day, a, cores, mem, screen)) STRICT, WITHOUT ROWID`),
+    ...rebuildTable('r_pc_day', s6Pc,
+      `CREATE TABLE r_pc_day (day TEXT NOT NULL, p TEXT NOT NULL, k TEXT NOT NULL DEFAULT '', ${s6Pc.slice(3).map(c => c + ' INTEGER NOT NULL DEFAULT 0').join(', ')}, PRIMARY KEY (day, p)) STRICT, WITHOUT ROWID`),
+    db.prepare("UPDATE meta SET value = 6 WHERE key = 'schema'")
+  ]);
+}
+
+test('P0 + P1b: live schema 6 -> schema 7 migration is additive (<50 statements, zero row rewrites), unlocks legacy UTC/pcs lock, self-heals to Asia/Kuwait (sun) on next rollupStep, and backfills ld0..ld4', async () => {
+  const db = openDatabase(':memory:');
+  const seed = openStore(db);
+  const d1 = Date.parse('2026-10-19T06:00:00Z'), d2 = Date.parse('2026-10-20T06:00:00Z');
+  // Seed 4 PCs in Asia/Kuwait + 1 in Asia/Riyadh across 2 days, with load_ms covering all 5 load buckets.
+  const loads = [180, 350, 720, 1400, 3100];
+  for (let i = 0; i < 5; i++) {
+    const pc = `aa112233440${i}`, z = i < 4 ? 'Asia/Kuwait' : 'Asia/Riyadh';
+    await seed.ingest(validateBatch(envelope3(`60000000000${i}`, [
+      ['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 2, 1, 'road-hopper', loads[i]],
+      ['gx', 60, 1, 'road-hopper', 55000, z6, [500, 10, 0, 0]]
+    ], { p: pc, z, w: 62 })), (i < 3 ? d1 : d2) + i * 60000);
+  }
+  // Roll both days, then simulate the real live D1 legacy bug: locked at tz='UTC', tz_source='pcs', week_start='mon', week_source='auto'.
+  const night = Date.parse('2026-10-21T02:00:00Z');
+  assert.equal((await seed.rollupStep(night)).rolled, '2026-10-19');
+  assert.equal((await seed.rollupStep(night + 300000)).rolled, '2026-10-20');
+  await db.batch([
+    db.prepare("UPDATE settings SET value = 'UTC' WHERE key = 'tz'"),
+    db.prepare("UPDATE settings SET value = 'pcs' WHERE key = 'tz_source'"),
+    db.prepare("UPDATE settings SET value = 'mon' WHERE key = 'week_start'"),
+    db.prepare("UPDATE settings SET value = 'auto' WHERE key = 'week_source'")
+  ]);
+  await rewindToSchema6(db);
+  const beforeSessions = (await db.prepare('SELECT COUNT(*) AS n FROM st_sessions').first()).n;
+  const beforeVisits = (await db.prepare('SELECT COUNT(*) AS n FROM st_visits').first()).n;
+
+  // Upgrade schema 6 -> schema 7 in ONE step strictly under D1's 50-statement free-plan limit.
+  let prepared = 0, written = 0;
+  const origPrepare = db.prepare.bind(db), origBatch = db.batch.bind(db);
+  db.prepare = text => { prepared++; return origPrepare(text); };
+  db.batch = async list => { const res = await origBatch(list); written += res.reduce((n, r) => n + r.meta.rows_written, 0); return res; };
+  const upgraded = openStore(db);
+  const midDay = Date.parse('2026-10-21T10:00:00Z');
+  assert.equal(await upgraded.setup(midDay), 'migrated');
+  assert.ok(prepared <= 50, `schema 6->7 took ${prepared} statements (must be <= 50 for D1 free plan)`);
+  assert.ok(written < 100, `schema 6->7 wrote ${written} rows (metadata-only ALTERs, zero row rewrites)`);
+  assert.equal(await upgraded.setup(midDay), 'ready');
+  db.prepare = origPrepare;
+  db.batch = origBatch;
+
+  // 100% rows preserved, legacy UTC/pcs unlocked to 'pc', rolled days marked dirty=3 for backfill.
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM st_sessions').first()).n, beforeSessions);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM st_visits').first()).n, beforeVisits);
+  const sAfterMig = await upgraded.settings(midDay + 1000);
+  assert.deepEqual([sAfterMig.clock.tz, sAfterMig.clock.source], ['UTC', 'pc'], 'legacy UTC/pcs lock unlocked to pc');
+  assert.deepEqual((await db.prepare('SELECT day, dirty FROM roll_days ORDER BY day').all()).results, [
+    { day: '2026-10-19', dirty: 3 }, { day: '2026-10-20', dirty: 3 }
+  ]);
+
+  // Next 5-minute cron run (even mid-day!) self-heals immediately to Asia/Kuwait + week_start='sun', marking rolled days dirty=2.
+  const heal = await upgraded.rollupStep(midDay + 300000);
+  assert.deepEqual(heal.voted, { tz: 'Asia/Kuwait', pcs: 4 });
+  const sHealed = await upgraded.settings(midDay + 305000);
+  assert.deepEqual([sHealed.clock.tz, sHealed.clock.source, sHealed.clock.weekStart, sHealed.clock.weekSource],
+    ['Asia/Kuwait', 'pcs', 'sun', 'auto']);
+  assert.deepEqual((await db.prepare('SELECT day, dirty FROM roll_days ORDER BY day').all()).results, [
+    { day: '2026-10-19', dirty: 2 }, { day: '2026-10-20', dirty: 2 }
+  ]);
+
+  // Subsequent cron ticks rebuild the rolled days, backfilling ld0..ld4 and p95LoadMs from historical st_visits.load_ms!
+  assert.deepEqual(pick(await upgraded.rollupStep(midDay + 600000), ['rolled', 'kind']), { rolled: '2026-10-20', kind: 'full' });
+  assert.deepEqual(pick(await upgraded.rollupStep(midDay + 900000), ['rolled', 'kind']), { rolled: '2026-10-19', kind: 'full' });
+  const kpis = await upgraded.kpis({ from: '2026-10-19', to: '2026-10-20' }, midDay + 960000);
+  assert.deepEqual(kpis.loadBuckets, [1, 1, 1, 1, 1], 'all 5 load buckets backfilled from historical visits');
+  assert.equal(kpis.p95LoadMs, 4375);
+  const rh = kpis.games.find(g => g.slug === 'road-hopper');
+  assert.deepEqual(rh.loadBuckets, [1, 1, 1, 1, 1]);
+  assert.equal(rh.p95LoadMs, 4375);
+  const gameView = await upgraded.game({ slug: 'road-hopper', from: '2026-10-19', to: '2026-10-20' }, midDay + 960000);
+  assert.deepEqual(gameView.loadBuckets, [1, 1, 1, 1, 1]);
+  assert.equal(gameView.p95LoadMs, 4375);
+  const pcsView = await upgraded.pcs({ from: '2026-10-19', to: '2026-10-20' }, midDay + 960000);
+  assert.equal(pcsView.pcs.length, 5);
+  assert.deepEqual(pcsView.pcs.reduce((a, p) => a.map((v, i) => v + p.loadBuckets[i]), [0, 0, 0, 0, 0]), [1, 1, 1, 1, 1]);
+  db.close();
+});
+
+test('P0: explicit owner UTC choice (tz_source="owner") is NEVER unlocked by schema 6->7 migration or rollupStep', async () => {
+  const db = openDatabase(':memory:');
+  const seed = openStore(db);
+  const d1 = Date.parse('2026-10-19T08:00:00Z');
+  await seed.updateSettings({ tz: 'UTC', weekStart: 'mon' }, d1 - 60000);
+  for (let i = 0; i < 5; i++) {
+    await seed.ingest(validateBatch(envelope3(`70000000000${i}`, [
+      ['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['gx', 30, 1, 'road-hopper', 28000, z6, [300, 0, 0, 0]]
+    ], { p: `cc112233440${i}`, z: 'Asia/Kuwait', w: 32 })), d1 + i * 60000);
+  }
+  const night = Date.parse('2026-10-20T02:00:00Z');
+  assert.equal((await seed.rollupStep(night)).rolled, '2026-10-19');
+  await rewindToSchema6(db);
+
+  const upgraded = openStore(db);
+  assert.equal(await upgraded.setup(night + 300000), 'migrated');
+  assert.equal(await upgraded.setup(night + 300000), 'ready');
+  let s = await upgraded.settings(night + 310000);
+  assert.deepEqual([s.clock.tz, s.clock.source, s.clock.weekStart], ['UTC', 'owner', 'mon'], 'owner UTC untouched by migration');
+
+  const step1 = await upgraded.rollupStep(night + 600000);
+  assert.equal(step1.voted, null, 'owner UTC never auto-votes');
+  s = await upgraded.settings(night + 610000);
+  assert.deepEqual([s.clock.tz, s.clock.source, s.clock.weekStart], ['UTC', 'owner', 'mon'], 'owner UTC untouched by rollupStep');
+  db.close();
+});
+
+test('P1b: wire v3 pw event validates bounds, maps -1 -> NULL, merges monotonically without dup writes, and computes portalVitals identically before & after rollup', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T08:00:00Z');
+
+  // Empty state: samples === 0 returns nulls.
+  const emptyKpis = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, t0);
+  assert.deepEqual(emptyKpis.portalVitals, {
+    samples: 0,
+    avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null,
+    avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
+    avgCls: null, clsGoodShare: null, clsPoorShare: null,
+    avgFcpMs: null, lightModeShare: null, lightSessions: 0
+  });
+
+  // Validation: valid pw accepted (including -1), oversized measures clamped (60000/10000), invalid pw (-2, bad light, strings, extra field) dropped.
+  const vCheck = validateBatch(envelope3('800000000001', [
+    ['pw', 2, 1800, 90, 45, 700, 0],
+    ['pw', 3, -1, -1, -1, -1, 1],
+    ['pw', 4, 60001, 90, 45, 700, 0],
+    ['pw', 5, 1800, -2, 45, 700, 0],
+    ['pw', 6, 1800, 90, 10001, 700, 0],
+    ['pw', 7, 1800, 90, 45, 700, 2],
+    ['pw', 8, '1800', 90, 45, 700, 0],
+    ['pw', 9, 1800, 90, 45, 700, 0, 'extra']
+  ], { p: P, z: 'Asia/Riyadh', w: 12 }));
+  assert.equal(vCheck.events.length, 4);
+  assert.equal(vCheck.dropped, 4);
+  assert.equal(vCheck.events[2][2], 60000, 'lcp clamped to 60000');
+  assert.equal(vCheck.events[3][4], 10000, 'clsX1000 clamped to 10000');
+
+  // Session 1: Good LCP (2000), Good INP (120), Good CLS (50 = 0.050), FCP (800), light=0.
+  // Later batch updates INP to 180 (MAX), CLS to 80 (MAX), light to 1 (MAX), but FCP stays first-known (800), and stale lower retry is ignored.
+  await store.ingest(validateBatch(envelope3('800000000001', [
+    ['ss', 0], ['pw', 2, 2000, 120, 50, 800, 0]
+  ], { p: P, z: 'Asia/Riyadh', w: 5 })), t0);
+  await store.ingest(validateBatch(envelope3('800000000001', [
+    ['pw', 20, -1, 180, 80, 950, 1]
+  ], { p: P, z: 'Asia/Riyadh', w: 25 })), t0 + 20000);
+  await store.ingest(validateBatch(envelope3('800000000001', [
+    ['pw', 10, 1500, 90, 30, 500, 0]
+  ], { p: P, z: 'Asia/Riyadh', w: 30 })), t0 + 25000);
+  const s1 = await db.prepare("SELECT lcp_ms, inp_ms, cls_x1000, fcp_ms, gfx_light FROM st_sessions WHERE s = '800000000001'").first();
+  assert.deepEqual(s1, { lcp_ms: 2000, inp_ms: 180, cls_x1000: 80, fcp_ms: 800, gfx_light: 1 });
+
+  // Session 2: Poor LCP (4500), Poor INP (600), Poor CLS (320 = 0.320), FCP (1200), light=0.
+  await store.ingest(validateBatch(envelope3('800000000002', [
+    ['ss', 0], ['pw', 3, 4500, 600, 320, 1200, 0]
+  ], { p: P, z: 'Asia/Riyadh', w: 6 })), t0 + 60000);
+
+  // Session 3: Warn LCP (3100), unavailable INP (-1 -> NULL), unavailable CLS (-1 -> NULL), FCP (1000), light=1.
+  await store.ingest(validateBatch(envelope3('800000000003', [
+    ['ss', 0], ['pw', 3, 3100, -1, -1, 1000, 1]
+  ], { p: P, z: 'Asia/Riyadh', w: 6 })), t0 + 120000);
+  const s3 = await db.prepare("SELECT lcp_ms, inp_ms, cls_x1000, fcp_ms, gfx_light FROM st_sessions WHERE s = '800000000003'").first();
+  assert.deepEqual(s3, { lcp_ms: 3100, inp_ms: null, cls_x1000: null, fcp_ms: 1000, gfx_light: 1 });
+
+  // Verify exact portalVitals before AND after rollup!
+  // samples=3, avgLcpMs=(2000+4500+3100)/3=3200, lcpGood=1/3, lcpPoor=1/3
+  // inpN=2, avgInpMs=(180+600)/2=390, inpGood=1/2, inpPoor=1/2
+  // clsN=2, avgCls=(80+320)/(2*1000)=0.2, clsGood=1/2, clsPoor=1/2
+  // avgFcpMs=(800+1200+1000)/3=1000, lightSessions=2, lightModeShare=2/3
+  const expectedVitals = {
+    samples: 3,
+    avgLcpMs: 3200, lcpGoodShare: 0.3333, lcpPoorShare: 0.3333,
+    avgInpMs: 390, inpGoodShare: 0.5, inpPoorShare: 0.5,
+    avgCls: 0.2, clsGoodShare: 0.5, clsPoorShare: 0.5,
+    avgFcpMs: 1000, lightModeShare: 0.6667, lightSessions: 2
+  };
+  const nextDay = Date.parse('2026-10-20T05:00:00Z');
+  const before = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, nextDay);
+  assert.deepEqual(before.portalVitals, expectedVitals, 'before rollup');
+  assert.equal((await store.rollupStep(nextDay)).rolled, '2026-10-19');
+  const after = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, nextDay + 60000);
+  assert.deepEqual(after.portalVitals, expectedVitals, 'after rollup');
+  db.close();
+});
+
+test('P1b: wire v3 er accepts 5-elem & 6-elem ERROR_SUBS (rejecting raw strings) and exposes errorSubs + loadBuckets/p95LoadMs across kpis, game, and pcs', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T09:00:00Z');
+
+  // Validation: 5-elem er, 6-elem er with valid sub, invalid 6th string dropped!
+  const vEr = validateBatch(envelope3('900000000001', [
+    ['er', 5, 1, 'dino-3d', 'x'],
+    ['er', 6, 2, 'dino-3d', 'x', 'webgl'],
+    ['er', 7, 3, 'dino-3d', 'x', 'reject'],
+    ['er', 8, 4, 'dino-3d', 't', 'boot'],
+    ['er', 9, 5, 'dino-3d', 'x', 'TypeError: raw message']
+  ], { p: P, z: 'Asia/Riyadh', w: 12 }));
+  assert.equal(vEr.events.length, 4);
+  assert.equal(vEr.dropped, 1, 'raw string in er 6th slot is dropped');
+
+  await store.ingest(validateBatch(envelope3('900000000002', [
+    ['ss', 0],
+    ['go', 1, 1, 'dino-3d', 'catalog', 0, 0], ['ld', 2, 1, 'dino-3d', 200], ['er', 3, 1, 'dino-3d', 'x', 'webgl'], ['gx', 10, 1, 'dino-3d', 8000, z6, [200, 0, 0, 0]],
+    ['go', 15, 2, 'dino-3d', 'catalog', 0, 0], ['ld', 16, 2, 'dino-3d', 600], ['er', 17, 2, 'dino-3d', 'x', 'script'], ['gx', 25, 2, 'dino-3d', 8000, z6, [200, 0, 0, 0]],
+    ['go', 30, 3, 'dino-3d', 'catalog', 0, 0], ['ld', 31, 3, 'dino-3d', 1500], ['er', 32, 3, 'dino-3d', 'x', 'reject'], ['gx', 40, 3, 'dino-3d', 8000, z6, [200, 0, 0, 0]],
+    ['go', 45, 4, 'dino-3d', 'catalog', 0, 0], ['ld', 46, 4, 'dino-3d', 3000], ['er', 47, 4, 'dino-3d', 't', 'boot'], ['gx', 55, 4, 'dino-3d', 8000, z6, [200, 0, 0, 0]],
+    ['go', 60, 5, 'dino-3d', 'catalog', 0, 0], ['er', 61, 5, 'dino-3d', 'l'], ['gx', 70, 5, 'dino-3d', 8000, z6, [200, 0, 0, 0]]
+  ], { p: P, z: 'Asia/Riyadh', w: 72 })), t0);
+
+  const checkAll = async label => {
+    const at = Date.parse('2026-10-20T05:00:00Z');
+    const k = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, at);
+    const g = k.games.find(x => x.slug === 'dino-3d');
+    assert.deepEqual(g.errors, { t: 1, x: 3, l: 1 }, label + ': existing errors intact');
+    assert.deepEqual(g.errorSubs, { webgl: 1, script: 2, boot: 1 }, label + ': script+reject summed into err_script');
+    assert.deepEqual(g.loadBuckets, [1, 0, 1, 1, 1], label + ': game loadBuckets');
+    assert.equal(g.p95LoadMs, 4500, label + ': game p95LoadMs');
+    assert.deepEqual(k.loadBuckets, [1, 0, 1, 1, 1], label + ': fleet loadBuckets');
+    assert.equal(k.p95LoadMs, 4500, label + ': fleet p95LoadMs');
+    assert.deepEqual(k.perfDaily[0].loadBuckets, [1, 0, 1, 1, 1], label + ': perfDaily loadBuckets');
+    assert.equal(k.perfDaily[0].p95LoadMs, 4500, label + ': perfDaily p95LoadMs');
+    assert.deepEqual(k.devices.cores[0].loadBuckets, [1, 0, 1, 1, 1], label + ': device loadBuckets');
+    assert.equal(k.devices.cores[0].p95LoadMs, 4500, label + ': device p95LoadMs');
+
+    const gv = await store.game({ slug: 'dino-3d', from: '2026-10-19', to: '2026-10-19' }, at);
+    assert.deepEqual(gv.loadBuckets, [1, 0, 1, 1, 1], label + ': /game loadBuckets');
+    assert.equal(gv.p95LoadMs, 4500, label + ': /game p95LoadMs');
+    assert.deepEqual(gv.errorSubs, { webgl: 1, script: 2, boot: 1 }, label + ': /game errorSubs');
+    assert.deepEqual(gv.perfDaily[0].errorSubs, { webgl: 1, script: 2, boot: 1 }, label + ': /game perfDaily errorSubs');
+
+    const pv = await store.pcs({ from: '2026-10-19', to: '2026-10-19' }, at);
+    assert.deepEqual(pv.pcs[0].loadBuckets, [1, 0, 1, 1, 1], label + ': /pcs loadBuckets');
+    assert.equal(pv.pcs[0].p95LoadMs, 4500, label + ': /pcs p95LoadMs');
+  };
+  await checkAll('before rollup');
+  assert.equal((await store.rollupStep(Date.parse('2026-10-20T05:00:00Z'))).rolled, '2026-10-19');
+  await checkAll('after rollup');
+  db.close();
+});
+
 

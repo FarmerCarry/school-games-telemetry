@@ -22,6 +22,7 @@ export const SOURCES = ['featured', 'catalog', 'recent', 'favorites', 'category'
   'related', 'surprise', 'reload', 'history', 'direct', 'starter'];
 export const CODES = ['w', 'l', 'd', 'e', 'q'];
 export const ERRORS = ['t', 'x', 'l'];
+export const ERROR_SUBS = ['webgl', 'script', 'reject', 'boot', 'timeout', 'load', 'other'];
 export const CORES = [1, 2, 4, 8, 16];
 export const MEMORY = [0, 1, 2, 4, 8];
 export const SCREENS = [1366, 1600, 1920, 2560];
@@ -81,6 +82,7 @@ const slug = v => isSlug(v) && isGameSlug(v) ? v : undefined;
 const id = v => isId(v) ? v : undefined;
 const tier = whole(0, 9);
 const score = v => v === -1 ? -1 : measure(LIMITS.score)(v);
+const optMeasure = max => v => v === -1 ? -1 : measure(max)(v);
 const count = measure(LIMITS.count);
 // v3: the visit number in the session and the round number in the visit.
 const visit = whole(1, 9999);
@@ -122,14 +124,19 @@ export const EVENTS_V3 = {
   tu: [time, visit, slug, oneOf(['s', 'd'])],
   fv: [time, visit, slug, whole(0, 1)],
   ct: [time, oneOf(['s', 'c', 'e']), measure(120)],
+  pw: [time, optMeasure(60000), optMeasure(60000), optMeasure(10000), optMeasure(60000), whole(0, 1)],
   se: [time, measure(LIMITS.sessionMs), oneOf(['u', 'p', 'h', 'i'])]
 };
 // The kinds whose fields after the declared ones are read past (the declared ones must
 // be there and valid).
 const OPEN_ENDED = new Set(['ss']);
 // Optional trailing fields accepted on wire version 3 events (e.g. gp may append cumulative
-// [il[6], f[4]] in the same order as gx so unclosed visits retain smoothness & input latency).
-const OPTIONAL_V3 = { gp: [histogram(6, LIMITS.count), histogram(4, LIMITS.frames)] };
+// [il[6], f[4]] in the same order as gx so unclosed visits retain smoothness & input latency;
+// er may append a normalized error subcategory from ERROR_SUBS).
+const OPTIONAL_V3 = {
+  gp: [histogram(6, LIMITS.count), histogram(4, LIMITS.frames)],
+  er: [oneOf(ERROR_SUBS)]
+};
 
 // The cleaned event as a new array, or null when it is unknown or malformed.
 export function cleanEvent(event, kinds = EVENTS) {

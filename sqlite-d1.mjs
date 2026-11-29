@@ -250,10 +250,10 @@ class Database {
     try { this.sqlite.exec(sql); } catch (error) { throw d1Error(error); }
     return { count: sql.split(';').filter(part => part.trim()).length, duration: performance.now() - started };
   }
-  // Not part of D1: write deleted pages back and empty the write-ahead log, so purged
-  // rows leave the files (secure_delete has already overwritten them).
+  // Not part of D1: rebuild pages and empty the write-ahead log, so purged or scrubbed
+  // rows leave zero residual bytes (even in unallocated page slack after defragmentation).
   compact() {
-    this.sqlite.exec('PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE)');
+    this.sqlite.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE)');
   }
   close() {
     this.compiled.clear();

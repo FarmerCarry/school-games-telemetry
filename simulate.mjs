@@ -110,7 +110,7 @@ function gameTraits(slug) {
     dda: starter || r.chance(0.5),
     winRate: starter ? 0.9 : 0.35 + r.next() * 0.4,
     roundSec: r.int(20, 90),
-    loadMs: r.int(400, 1600),
+    loadMs: r.int(180, 1600),
     heavy: r.chance(0.25) // a 3D or busy game that strains slow PCs
   };
 }
@@ -133,6 +133,7 @@ function spread(r, total, weights) {
 
 /* --------------------------------------------------------- the v3 school */
 const DDA_GAMES = new Set(['bubble-bop', 'dino-3d', 'road-hopper']);
+const WEBGL_GAMES = new Set(['dino-3d', 'neon-slope', 'block-world', 'splat-strike', 'desk-karts', 'toy-castle', 'skybound-golf', 'rail-rush']);
 const DUO_GAMES = new Set(['air-hockey', 'hoop-heads', 'wacky-soccer', 'sumo-bonk', 'pool-party', 'fire-and-ice', 'connect-four', 'tic-tac-toe']);
 const NO_SCORE = new Set(['block-world', 'connect-four', 'critter-mart', 'pizza-clicker', 'tank-splat', 'tic-tac-toe']);
 const NO_FRAMES = new Set(['connect-four', 'tic-tac-toe', 'typing-test']);
@@ -228,6 +229,14 @@ function play(school, r, child, pc, startMs, endMs, timer, day) {
   const age = profile ? Math.max(0, daysApart(profile.made, day)) : -1;
   const since = profile && profile.last && !fresh ? Math.max(0, daysApart(profile.last, day)) : -1;
   events.push({ t: 0, kind: 'ss', isNew: fresh ? 1 : 0, age, since, level, np, cls: 1 });
+  if (!old && r.chance(0.95)) {
+    const lcp = slow ? (r.chance(0.08) ? r.int(4100, 5200) : r.int(1600, 3400)) : r.int(850, 1950);
+    const inp = r.chance(0.85) ? (slow ? r.int(90, 290) : r.int(35, 130)) : -1;
+    const cls = slow ? r.int(10, 115) : r.int(0, 45);
+    const fcp = Math.max(200, Math.min(lcp - 150, slow ? r.int(650, 1450) : r.int(320, 820)));
+    const light = r.chance(slow ? 0.35 : 0.08) ? 1 : 0;
+    events.push({ t: 1, kind: 'pw', lcp, inp, cls, fcp, light });
+  }
   if (profile?.pending) { events.push({ t: 0, kind: 'cd', code: profile.pending }); profile.pending = null; }
   // Rarely, a profile of another child was removed on this PC.
   if (!old && !pc.forgets && r.chance(0.004)) {
@@ -249,7 +258,10 @@ function play(school, r, child, pc, startMs, endMs, timer, day) {
     plays.set(g.slug, before + 1);
     if (r.chance(slow && g.heavy ? 0.05 : 0.01)) {
       t += 15;
-      events.push({ t, kind: 'er', n: v.n, slug: g.slug, err: r.pick(ERRORS) }, { t, kind: 'gx', n: v.n, slug: g.slug, ms: 0, il: [0, 0, 0, 0, 0, 0], f: [0, 0, 0, 0] });
+      const err = r.pick(ERRORS);
+      const sub = err === 't' ? 'timeout' : err === 'l' ? 'load'
+        : (WEBGL_GAMES.has(g.slug) || g.heavy) && r.chance(0.55) ? 'webgl' : r.chance(0.7) ? 'script' : 'boot';
+      events.push({ t, kind: 'er', n: v.n, slug: g.slug, err, sub }, { t, kind: 'gx', n: v.n, slug: g.slug, ms: 0, il: [0, 0, 0, 0, 0, 0], f: [0, 0, 0, 0] });
       continue;
     }
     events.push({ t: t + 1, kind: 'ld', n: v.n, slug: g.slug, ms: Math.round(g.loadMs * (slow ? 1.9 : 1) * (0.7 + r.next() * 0.6)) });
@@ -337,7 +349,7 @@ function render(e, old) {
     case 'ss': return ['ss', e.t];
     case 'go': return ['go', e.t, e.n, e.slug, e.src, e.plays, e.fav];
     case 'ld': return ['ld', e.t, e.n, e.slug, e.ms];
-    case 'er': return ['er', e.t, e.n, e.slug, e.err];
+    case 'er': return e.sub ? ['er', e.t, e.n, e.slug, e.err, e.sub] : ['er', e.t, e.n, e.slug, e.err];
     case 'rs': return ['rs', e.t, e.n, e.k, e.slug, e.id, e.tier, e.replay];
     case 're': return ['re', e.t, e.n, e.k, e.slug, e.code, e.id, e.ms, e.score, e.tier, e.hits, e.misses, e.rt, e.x];
     case 'gp': return ['gp', e.t, e.n, e.slug, e.ms];
@@ -345,6 +357,7 @@ function render(e, old) {
     case 'tu': return ['tu', e.t, e.n, e.slug, e.step];
     case 'fv': return ['fv', e.t, e.n, e.slug, e.on];
     case 'ct': return ['ct', e.t, e.what, e.minutes];
+    case 'pw': return ['pw', e.t, e.lcp, e.inp, e.cls, e.fcp, e.light];
     case 'se': return ['se', e.t, e.ms, e.why];
   }
   return null;
@@ -422,7 +435,7 @@ function schoolDay(school, r, day, dayIndex, sessions) {
     for (const child of kids) {
       // A child with two PCs takes turns: the second one first.
       const pc = school.pcs[child.second !== null && child.sessions++ % 2 === 0 ? child.second : child.home];
-      const startMs = start + r.int(0, 180) * 1000 + r.int(0, 999);
+      const startMs = start + r.int(1, 180) * 1000 + r.int(0, 999);
       const played = play(school, r, child, pc, startMs, end, timer, day);
       out.push(...batchesOf(r, school, child, pc, startMs, played));
     }

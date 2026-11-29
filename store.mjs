@@ -28,8 +28,8 @@
 // time (see `scrub` below); nothing reads those columns any more.
 import { CODES, ERRORS, SOURCES, WIRES } from './schema.mjs';
 import { dayBounds, isAutoZone, localDay, localParts, offsetMin, offsetsBetween, weekStartOf } from './clock.mjs';
-import { A_KEYS, ARGS, DROPPED_ROLLUPS, F, IL, PLAYS, REPLAY, ROLLUPS, ROLLUP_TABLES, RT, TABLES, WIRE_KIND, clearStatements, jsonArray,
-  rollStatements, rollupSelect, spanScope, statK2, unionAll } from './rollups.mjs';
+import { A_KEYS, ARGS, CWV_COLS, DROPPED_ROLLUPS, ERR_SUB_COLS, F, IL, LD, PLAYS, REPLAY, ROLLUPS, ROLLUP_TABLES, RT, TABLES, WIRE_KIND,
+  clearStatements, jsonArray, p95LoadMs, rollStatements, rollupSelect, spanScope, statK2, unionAll } from './rollups.mjs';
 import { JsonText, SENT, adminViews } from './admin.mjs';
 import { exportPage } from './export.mjs';
 
@@ -43,7 +43,7 @@ export const USAGE_DAYS = 60;
 // least ROLLUP_DAYS.
 export const RETENTION_DAYS = 400;
 export const ROLLUP_DAYS = 800;
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 // The free plan's daily limits (rows read and written, reset at 00:00 UTC) and size.
 export const LIMITS = { reads: 5000000, writes: 100000, bytes: 500000000 };
 // The guards (§D.8): above these, exports and then admin reads answer 429, admin actions
@@ -138,12 +138,13 @@ const FACTS = [
     'wire INTEGER NOT NULL, a TEXT NOT NULL, k TEXT NOT NULL, m TEXT NOT NULL, cores INTEGER NOT NULL, mem INTEGER NOT NULL, ' +
     'screen INTEGER NOT NULL, start_s INTEGER NOT NULL, clock TEXT NOT NULL, z TEXT NOT NULL, is_new INTEGER, age_days INTEGER, ' +
     'since_days INTEGER, age_b INTEGER, since_b INTEGER, level0 INTEGER, np INTEGER, cls INTEGER, se_t INTEGER, se_ms INTEGER, ' +
-    'why TEXT, vn INTEGER NOT NULL DEFAULT 0, open_n INTEGER, open_slug TEXT, open_k INTEGER, last_k INTEGER NOT NULL DEFAULT 0) STRICT',
+    'why TEXT, vn INTEGER NOT NULL DEFAULT 0, open_n INTEGER, open_slug TEXT, open_k INTEGER, last_k INTEGER NOT NULL DEFAULT 0, ' +
+    'lcp_ms INTEGER, inp_ms INTEGER, cls_x1000 INTEGER, fcp_ms INTEGER, gfx_light INTEGER) STRICT',
   'CREATE INDEX IF NOT EXISTS st_sessions_time ON st_sessions (start_s, u)',
   'CREATE TABLE IF NOT EXISTS st_visits (sid INTEGER NOT NULL, n INTEGER NOT NULL, slug TEXT NOT NULL, t_open INTEGER, ' +
     't_close INTEGER, src TEXT, plays INTEGER, plays_b INTEGER, fav INTEGER, load_ms INTEGER, err TEXT, ' +
     'engaged_ms INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, ' +
-    [...IL, ...F].map(c => c + ' INTEGER, ').join('') + 'PRIMARY KEY (sid, n)) STRICT, WITHOUT ROWID',
+    [...IL, ...F].map(c => c + ' INTEGER, ').join('') + 'err_sub TEXT, PRIMARY KEY (sid, n)) STRICT, WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS st_rounds (sid INTEGER NOT NULL, n INTEGER NOT NULL, k INTEGER NOT NULL, slug TEXT NOT NULL, ' +
     'id TEXT NOT NULL, t0 INTEGER, tier0 INTEGER, replay INTEGER, t INTEGER, code TEXT, ms INTEGER, score INTEGER, tier INTEGER, ' +
     'hits INTEGER, misses INTEGER, ' + RT.map(c => c + ' INTEGER, ').join('') + 'wall_ms INTEGER, inputs INTEGER, idle INTEGER, ' +
@@ -166,12 +167,29 @@ const SCHEMA_6_COLUMNS = {
   r_game_day: ['org_opens', 'org_engaged_ms', 'org_b25', 'org_s2m'],
   r_source_day: ['engaged_ms', 'bounces_25s']
 };
+// Safe additive schema-7 columns (metadata-only ALTER TABLE ADD COLUMN: nullable on facts, DEFAULT 0 on rollups).
+const INT0 = 'INTEGER NOT NULL DEFAULT 0';
+const SCHEMA_7_COLUMNS = {
+  st_sessions: [['lcp_ms', 'INTEGER'], ['inp_ms', 'INTEGER'], ['cls_x1000', 'INTEGER'], ['fcp_ms', 'INTEGER'], ['gfx_light', 'INTEGER']],
+  st_visits: [['err_sub', 'TEXT']],
+  r_day: CWV_COLS.map(c => [c, INT0]),
+  r_game_day: [...LD, ...ERR_SUB_COLS].map(c => [c, INT0]),
+  r_device_day: LD.map(c => [c, INT0]),
+  r_pc_day: LD.map(c => [c, INT0])
+};
 // Marks rolled days since facts_since (not trimmed) for an incremental diff recount (dirty = 3),
-// so historical days automatically backfill the new schema-6 columns and fixed visitlen stats.
+// so historical days automatically backfill new additive rollup columns in bounded cron steps.
+const MIGRATE_RECOUNT = "UPDATE roll_days SET dirty = 3 WHERE day >= (SELECT MAX(value) FROM settings WHERE key IN ('facts_since', 'trimmed_before')) AND dirty < 2";
 const MIGRATE_6_MARK = [
-  "UPDATE roll_days SET dirty = 3 WHERE day >= (SELECT MAX(value) FROM settings WHERE key IN ('facts_since', 'trimmed_before')) AND dirty < 2",
+  MIGRATE_RECOUNT,
   "INSERT INTO settings (key, value) VALUES ('rebuild', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value"
 ];
+// Schema 6 -> 7: safely unlock legacy UTC 'pcs' lock (never touching 'owner'), bump rv, and enable rebuild when columns were added.
+const MIGRATE_7_SETTINGS = withRebuild =>
+  "UPDATE settings SET value = CASE key WHEN 'tz_source' THEN 'pc' WHEN 'rv' THEN CAST(CAST(value AS INTEGER) + 1 AS TEXT) " +
+  (withRebuild ? "WHEN 'rebuild' THEN '1' " : '') +
+  `END WHERE key IN (${withRebuild ? "'rv', 'rebuild'" : "'rv'"}) ` +
+  "OR (key = 'tz_source' AND value = 'pcs' AND (SELECT value FROM settings WHERE key = 'tz') = 'UTC')";
 // The settings of a new schema 5 (TEXT values): the school's zone is unknown until a PC or
 // the dashboard reports one; facts_since is the first day of the facts and legacy_until
 // the last day of the frozen aggregates ('' when there are none). The other keys are the
@@ -280,10 +298,11 @@ function legacyUpgrade() {
 const playsBucket = n => n < 2 ? n : n < 5 ? 2 : n < 10 ? 3 : 4;
 // The columns a batch writes; u and a are always '' (and the profile fields NULL).
 const SESSION = ['s', 'p', 'wire', 'k', 'm', 'cores', 'mem', 'screen', 'start_s', 'clock', 'z', 'se_t', 'se_ms', 'why',
-  'vn', 'open_n', 'open_slug', 'open_k', 'last_k'];
-const FIRST_KNOWN = ['se_t', 'se_ms', 'why'];
+  'vn', 'open_n', 'open_slug', 'open_k', 'last_k', 'lcp_ms', 'inp_ms', 'cls_x1000', 'fcp_ms', 'gfx_light'];
+const FIRST_KNOWN = ['se_t', 'se_ms', 'why', 'fcp_ms'];
+const PW_MAX = ['lcp_ms', 'inp_ms', 'cls_x1000', 'gfx_light'];
 const NUMBERING = ['vn', 'open_n', 'open_slug', 'open_k', 'last_k'];
-const VISIT = ['n', 'slug', 't_open', 't_close', 'src', 'plays', 'plays_b', 'fav', 'load_ms', 'err', 'engaged_ms', 'closed', ...IL, ...F];
+const VISIT = ['n', 'slug', 't_open', 't_close', 'src', 'plays', 'plays_b', 'fav', 'load_ms', 'err', 'engaged_ms', 'closed', ...IL, ...F, 'err_sub'];
 const ROUND = ['n', 'k', 'slug', 'id', 't0', 'tier0', 'replay', 't', 'code', 'ms', 'score', 'tier', 'hits', 'misses', ...RT,
   'wall_ms', 'inputs', 'idle', 'pauses', 'rt_sum', 'rt_n', 'dda', 'duo'];
 const EXTRA = ['wall_ms', 'inputs', 'idle', 'pauses', 'rt_sum', 'rt_n', 'dda'];
@@ -295,11 +314,11 @@ const most = c => [c, `MAX(${c}, excluded.${c})`];
 // Monotonic NULL-safe max: preserves known values if either side is NULL, takes larger when both known.
 const maxOrKnown = c => [c, `CASE WHEN ${c} IS NULL THEN excluded.${c} WHEN excluded.${c} IS NULL THEN ${c} ELSE MAX(${c}, excluded.${c}) END`];
 
-// W2: the session, first. se fields keep their first known value; a v2 batch also writes
-// the server's numbering state. ?20 is 0 for a v3 batch without se, so that a later batch
-// of the session writes no session row.
+// W2: the session, first. se/fcp fields keep their first known value and CWV/light fields merge
+// monotonically via maxOrKnown; a v2 batch also writes the server's numbering state. The trailing
+// flag is 0 for a v3 batch without se or pw, so a later batch writes no session row.
 function sessionUpsert(v2) {
-  const set = [...FIRST_KNOWN.map(first), ...(v2 ? NUMBERING.map(c => [c, `excluded.${c}`]) : [])];
+  const set = [...FIRST_KNOWN.map(first), ...PW_MAX.map(maxOrKnown), ...(v2 ? NUMBERING.map(c => [c, `excluded.${c}`]) : [])];
   return `INSERT INTO st_sessions (u, a, ${SESSION.join(', ')}) VALUES ('', '', ${SESSION.map((_, i) => '?' + (i + 1)).join(', ')}) ` +
     `ON CONFLICT (s) DO UPDATE SET ${assign(set)} WHERE ?${SESSION.length + 1} AND ${unchanged(set)}`;
 }
@@ -379,9 +398,9 @@ const STATE = 'SELECT s.id, s.start_s, s.vn, s.open_n, s.open_slug, s.open_k, s.
 // is round ++last_k; gx closes the visit.
 function fold(wire, events, state) {
   const visits = new Map(), rounds = new Map(), marks = new Map();
-  let ss = null, se = null, maxT = 0;
+  let ss = null, se = null, pw = null, maxT = 0;
   const visitRow = (n, slug) => visits.get(n) || visits.set(n, {
-    n, slug, t_open: null, t_close: null, src: null, plays: null, plays_b: null, fav: null, load_ms: null, err: null,
+    n, slug, t_open: null, t_close: null, src: null, plays: null, plays_b: null, fav: null, load_ms: null, err: null, err_sub: null,
     engaged_ms: 0, closed: 0, il: null, f: null
   }).get(n);
   const roundRow = (n, k, slug, id) => {
@@ -421,7 +440,12 @@ function fold(wire, events, state) {
           break;
         }
         case 'ld': set(visitRow(ev[2], ev[3]), 'load_ms', ev[4]); break;
-        case 'er': set(visitRow(ev[2], ev[3]), 'err', ev[4]); break;
+        case 'er': {
+          const v = visitRow(ev[2], ev[3]);
+          set(v, 'err', ev[4]);
+          if (ev.length >= 6) set(v, 'err_sub', ev[5]);
+          break;
+        }
         case 'rs': visitRow(ev[2], ev[4]); start(roundRow(ev[2], ev[3], ev[4], ev[5]), ev[1], ev[6], ev[7]); break;
         case 're': visitRow(ev[2], ev[4]);
           end(roundRow(ev[2], ev[3], ev[4], ev[6]), ev[1], ev[5], ev[7], ev[8], ev[9], ev[10], ev[11], ev[12], ev[13], order); break;
@@ -435,6 +459,17 @@ function fold(wire, events, state) {
         case 'tu': visitRow(ev[2], ev[3]); mark('tu', ev[1], ev[2], ev[4]); break;
         case 'fv': visitRow(ev[2], ev[3]); mark('fv', ev[1], ev[2], String(ev[4])); break;
         case 'ct': mark('ct', ev[1], 0, ev[2] + ':' + ev[3]); break;
+        case 'pw': {
+          pw ||= { lcp_ms: null, inp_ms: null, cls_x1000: null, fcp_ms: null, gfx_light: null };
+          const opt = x => x === -1 ? null : x;
+          const hi = (cur, next) => next === null ? cur : cur === null ? next : Math.max(cur, next);
+          pw.lcp_ms = hi(pw.lcp_ms, opt(ev[2]));
+          pw.inp_ms = hi(pw.inp_ms, opt(ev[3]));
+          pw.cls_x1000 = hi(pw.cls_x1000, opt(ev[4]));
+          if (pw.fcp_ms === null) pw.fcp_ms = opt(ev[5]);
+          pw.gfx_light = hi(pw.gfx_light, ev[6]);
+          break;
+        }
         case 'se': se ||= { se_t: ev[1], se_ms: ev[2], why: ev[3] }; break;
       }
       return;
@@ -471,7 +506,7 @@ function fold(wire, events, state) {
       case 'se': se ||= { se_t: ev[1], se_ms: ev[2], why: null }; break;
     }
   });
-  return { visits: [...visits.values()], rounds: [...rounds.values()], marks: [...marks.values()], ss, se, maxT, state: st };
+  return { visits: [...visits.values()], rounds: [...rounds.values()], marks: [...marks.values()], ss, se, pw, maxT, state: st };
 }
 
 // The session's start in seconds and how it is known (§C.2): from the PC's elapsed
@@ -629,18 +664,19 @@ const KEEP_DAYS = "UPDATE settings SET value = ?1 WHERE key = 'keep_days'";
 // (part: 0 the frozen aggregates, 1 the facts), because the data-quality shares read the
 // facts only. Rows are arrays: the key fields, then the sums, whose indexes are AT[group][column].
 const KPI = {
-  days: { table: 'agg_days', rollup: 'r_day', keys: ['day', 'part'], sums: [...TABLES.agg_days.sums, 'v2_sessions', 'clock_r', 'unclosed', 'why_i'] },
+  days: { table: 'agg_days', rollup: 'r_day', keys: ['day', 'part'], sums: [...TABLES.agg_days.sums, 'v2_sessions', 'clock_r', 'unclosed', 'why_i', ...CWV_COLS] },
   games: { table: 'agg_games', rollup: 'r_game_day', keys: ['slug'],
     sums: [...TABLES.agg_games.sums, 'hearts_on', 'hearts_off', 'tu_start', 'tu_done', 'wall_s', 'inputs', 'score_sum', 'score_n', 'unended', 'duo',
-      'org_opens', 'org_engaged_ms', 'org_b25', 'org_s2m'] },
+      'org_opens', 'org_engaged_ms', 'org_b25', 'org_s2m', ...LD, ...ERR_SUB_COLS] },
   levels: { table: 'agg_levels', rollup: 'r_level_day', keys: ['slug', 'id'], sums: [...TABLES.agg_levels.sums, 'score_sum', 'score_n', 'unended'] },
   sources: { table: 'agg_sources', rollup: 'r_source_day', keys: ['src'], sums: [...TABLES.agg_sources.sums, 'engaged_ms', 'bounces_25s'] },
-  devices: { table: 'agg_devices', rollup: 'r_device_day', keys: ['cores', 'mem', 'screen'], sums: TABLES.agg_devices.sums }
+  devices: { table: 'agg_devices', rollup: 'r_device_day', keys: ['cores', 'mem', 'screen'], sums: [...TABLES.agg_devices.sums, ...LD] }
 };
 const GROUPS = Object.keys(KPI);
 const AT = Object.fromEntries(GROUPS.map(name => [name, Object.fromEntries(KPI[name].sums.map((c, i) => [c, i]))]));
 const D = AT.days, G = AT.games, L = AT.levels, S = AT.sources, V = AT.devices;
 const G_RT = RT.map(c => G[c]), G_IL = IL.map(c => G[c]), G_REPLAY = REPLAY.map(c => G[c]), G_PLAYS = PLAYS.map(c => G[c]);
+const G_LD = LD.map(c => G[c]), V_LD = LD.map(c => V[c]);
 const G_ERRORS = ERRORS.map(kind => G['error_' + kind]), G_SOURCES = SOURCES.map(src => G['src_' + src]);
 // A statement's rows as one JSON text of arrays, in the order of `columns`: the Worker then
 // parses one string instead of making an object of every row (CPU it is billed for). A row
@@ -690,7 +726,7 @@ function mergedPcRepeats(scope) {
 const extras = (kinds, pcs, windows, perfDays, builds) => `SELECT (SELECT json_group_array(json_array(day, k2, ms)) FROM (${kinds})) AS kinds, ` +
   `(SELECT json_group_array(p) FROM (${pcs})) AS pcs, ` +
   `(SELECT json_group_array(json_array(slug, rec, opens, ms, b25, all_opens, f0, f_all, loads, load_ms, errs)) FROM (${windows})) AS windows, ` +
-  `(SELECT json_group_array(json_array(day, opens, f0, f_all, f3, loads, load_ms, il_slow, il_all, et, ex, el)) FROM (${perfDays})) AS perfDays, ` +
+  `(SELECT json_group_array(json_array(day, opens, f0, f_all, f3, loads, load_ms, il_slow, il_all, et, ex, el, ld0, ld1, ld2, ld3, ld4)) FROM (${perfDays})) AS perfDays, ` +
   `(SELECT json_group_array(json_array(day, k, n)) FROM (${builds})) AS builds`;
 const EXTRAS = ['kinds', 'pcs', 'windows', 'perfDays', 'builds'];
 // Over the rolled days ?3..?4 (and ?7..?9 split at ?8 for the 7d-vs-21d trend windows).
@@ -708,8 +744,9 @@ const CLOSED_EXTRAS = extras(
     'CAST(TOTAL(f0 + f1 + f2 + f3) AS INTEGER) AS f_all, CAST(TOTAL(f3) AS INTEGER) AS f3, ' +
     'CAST(TOTAL(loads) AS INTEGER) AS loads, CAST(TOTAL(load_ms) AS INTEGER) AS load_ms, ' +
     'CAST(TOTAL(il4 + il5) AS INTEGER) AS il_slow, CAST(TOTAL(il0 + il1 + il2 + il3 + il4 + il5) AS INTEGER) AS il_all, ' +
-    'CAST(TOTAL(error_t) AS INTEGER) AS et, CAST(TOTAL(error_x) AS INTEGER) AS ex, CAST(TOTAL(error_l) AS INTEGER) AS el ' +
-    'FROM r_game_day WHERE day BETWEEN ?3 AND ?4 GROUP BY 1',
+    'CAST(TOTAL(error_t) AS INTEGER) AS et, CAST(TOTAL(error_x) AS INTEGER) AS ex, CAST(TOTAL(error_l) AS INTEGER) AS el, ' +
+    LD.map(c => `CAST(TOTAL(${c}) AS INTEGER) AS ${c}`).join(', ') +
+    ' FROM r_game_day WHERE day BETWEEN ?3 AND ?4 GROUP BY 1',
   "SELECT day, k, CAST(TOTAL(sessions) AS INTEGER) AS n FROM r_pc_day WHERE day BETWEEN ?3 AND ?4 AND k <> '' GROUP BY 1, 2");
 const openExtras = scope => extras(
   `SELECT ${scope.day} AS day, ${WIRE_KIND} AS k2, TOTAL(v.engaged_ms) AS ms FROM st_sessions s LEFT JOIN st_visits v ON v.sid = s.id ` +
@@ -730,7 +767,10 @@ const openExtras = scope => extras(
   'CAST(TOTAL(v.load_ms IS NOT NULL) AS INTEGER) AS loads, CAST(TOTAL(v.load_ms) AS INTEGER) AS load_ms, ' +
   'CAST(TOTAL(IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_slow, ' +
   'CAST(TOTAL(IFNULL(v.il0, 0) + IFNULL(v.il1, 0) + IFNULL(v.il2, 0) + IFNULL(v.il3, 0) + IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_all, ' +
-  "CAST(TOTAL(v.err = 't') AS INTEGER) AS et, CAST(TOTAL(v.err = 'x') AS INTEGER) AS ex, CAST(TOTAL(v.err = 'l') AS INTEGER) AS el " +
+  "CAST(TOTAL(v.err = 't') AS INTEGER) AS et, CAST(TOTAL(v.err = 'x') AS INTEGER) AS ex, CAST(TOTAL(v.err = 'l') AS INTEGER) AS el, " +
+  'CAST(TOTAL(v.load_ms < 250) AS INTEGER) AS ld0, CAST(TOTAL(v.load_ms >= 250 AND v.load_ms < 500) AS INTEGER) AS ld1, ' +
+  'CAST(TOTAL(v.load_ms >= 500 AND v.load_ms < 1000) AS INTEGER) AS ld2, CAST(TOTAL(v.load_ms >= 1000 AND v.load_ms < 2500) AS INTEGER) AS ld3, ' +
+  'CAST(TOTAL(v.load_ms >= 2500) AS INTEGER) AS ld4 ' +
   'FROM st_sessions s JOIN st_visits v ON v.sid = s.id WHERE s.start_s >= ?1 AND s.start_s < ?2 GROUP BY 1',
   `SELECT day, k, CAST(TOTAL(sessions) AS INTEGER) AS n FROM (SELECT ${scope.day} AS day, s.p AS p, ` +
   "substr(MAX(printf('%011d %011d %s', s.start_s, s.id, s.k)), 25) AS k, COUNT(*) AS sessions " +
@@ -923,40 +963,53 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
   async function init(now) {
     // Before the settings are known, so these batches are metered here.
     const batch = async statements => { const results = await db.batch(statements); meter(results, now); return results; };
+    let probed = null;
     try {
       const [probe] = await batch([sql(PROBE).bind(utcDay(now))]);
       const row = probe.results[0];
       if (row.schema === SCHEMA_VERSION) { remember(row, now); return 'ready'; }
+      if (row.schema != null) probed = row.schema;
     } catch { /* before schema 4: the full check follows */ }
-    const [, meta] = await batch([sql(META), sql("SELECT value FROM meta WHERE key = 'schema'")]);
-    const version = meta.results[0]?.value ?? 0;
+    let version = probed;
+    if (version === null) {
+      const [, meta] = await batch([sql(META), sql("SELECT value FROM meta WHERE key = 'schema'")]);
+      version = meta.results[0]?.value ?? 0;
+    }
     if (version > SCHEMA_VERSION) throw new Error(`database schema ${version} is newer than this server (${SCHEMA_VERSION})`);
     if (version === SCHEMA_VERSION) {
       const [probe] = await batch([sql(PROBE).bind(utcDay(now))]);
       remember(probe.results[0], now);
       return 'ready';
     }
-    async function schema6Add() {
-      const checks = Object.keys(SCHEMA_6_COLUMNS).map(table => sql(`PRAGMA table_info(${table})`));
+    async function missingColumns(spec) {
+      const checks = Object.keys(spec).map(table => sql(`PRAGMA table_info(${table})`));
       const results = await batch(checks);
       const add = [];
-      Object.entries(SCHEMA_6_COLUMNS).forEach(([table, cols], i) => {
+      Object.entries(spec).forEach(([table, cols], i) => {
         const have = new Set(results[i].results.map(r => r.name));
-        for (const col of cols) if (!have.has(col)) add.push(`ALTER TABLE ${table} ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
+        for (const item of cols) {
+          const [col, def] = Array.isArray(item) ? item : [item, INT0];
+          if (!have.has(col)) add.push(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+        }
       });
       return add;
     }
     let steps;
-    if (version === 5) {
-      // Safe additive upgrade from schema 5: O(1) metadata-only ALTER TABLE ADD COLUMN DEFAULT 0
-      // plus r_pc_game_day, cache invalidation, and incremental recount of rolled days.
-      const add = await schema6Add();
+    if (version === 6) {
+      // Safe additive upgrade from schema 6: metadata-only ALTER TABLE ADD COLUMN, unlock legacy
+      // UTC 'pcs' lock (never touching 'owner'), cache invalidation, and incremental recount.
+      const add = await missingColumns(SCHEMA_7_COLUMNS);
+      steps = [...add, 'DELETE FROM kpi_cache', MIGRATE_7_SETTINGS(add.length > 0),
+        ...(add.length ? [MIGRATE_RECOUNT] : []), setVersion(SCHEMA_VERSION)];
+    } else if (version === 5) {
+      // Safe additive upgrade from schema 5 -> 6 (next call upgrades 6 -> 7 inside D1 statement limits).
+      const add = await missingColumns(SCHEMA_6_COLUMNS);
       steps = [...add, ROLLUP_DDL.r_pc_game_day, 'DELETE FROM kpi_cache',
         "UPDATE settings SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rv'",
-        ...(add.length ? MIGRATE_6_MARK : []), setVersion(SCHEMA_VERSION)];
+        ...(add.length ? MIGRATE_6_MARK : []), setVersion(6)];
     } else if (version === 4) {
-      const add = await schema6Add();
-      steps = [...MIGRATE_5, ...add, ROLLUP_DDL.r_pc_game_day, ...(add.length ? MIGRATE_6_MARK : []), setVersion(SCHEMA_VERSION)];
+      const add = await missingColumns(SCHEMA_6_COLUMNS);
+      steps = [...MIGRATE_5, ...add, ROLLUP_DDL.r_pc_game_day, ...(add.length ? MIGRATE_6_MARK : []), setVersion(6)];
     } else if (version === 3) {
       // Milestone 2: the facts and rollups next to the frozen aggregates; seen goes, live is
       // made again; the frozen aggregates' age bands wait to be cleared.
@@ -1007,19 +1060,20 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     // the deploy would otherwise date its play after the deploy to a day never rolled.
     const start = state?.start ?? (conf.factsSince ? Math.max(estimate, dayBounds(conf.tz, conf.factsSince).lo) : estimate);
 
-    const se = f.se || {}, st = f.state;
+    const se = f.se || {}, pw = f.pw || {}, st = f.state;
     const v2 = wire === 2, sessionRow = [s, p, wire, envelope.k, envelope.m, d[0], d[1], d[2], start, clock, z,
-      ...FIRST_KNOWN.map(c => se[c] ?? null),
-      v2 ? st.vn : 0, v2 ? st.open_n : null, v2 ? st.open_slug : null, v2 ? st.open_k : null, v2 ? st.last_k : 0];
+      se.se_t ?? null, se.se_ms ?? null, se.why ?? null,
+      v2 ? st.vn : 0, v2 ? st.open_n : null, v2 ? st.open_slug : null, v2 ? st.open_k : null, v2 ? st.last_k : 0,
+      pw.lcp_ms ?? null, pw.inp_ms ?? null, pw.cls_x1000 ?? null, pw.fcp_ms ?? null, pw.gfx_light ?? null];
     const statements = [], factIdx = [];
     if (v2) statements.push(sql(ADD_BATCH).bind(b, utcDay(now)));
     factIdx.push(statements.length);
-    statements.push(sql(v2 ? SESSION_V2 : SESSION_V3).bind(...sessionRow, v2 || f.se ? 1 : 0));
+    statements.push(sql(v2 ? SESSION_V2 : SESSION_V3).bind(...sessionRow, v2 || f.se || f.pw ? 1 : 0));
     if (f.ss && p) statements.push(sql(PC).bind(s, p, z, d[0], d[1], d[2], envelope.k));
     if (f.visits.length) {
       factIdx.push(statements.length);
       statements.push(sql(VISITS).bind(s, JSON.stringify(f.visits.map(v => [v.n, v.slug, v.t_open, v.t_close, v.src, v.plays, v.plays_b,
-        v.fav, v.load_ms, v.err, v.engaged_ms, v.closed, ...(v.il || IL.map(() => null)), ...(v.f || F.map(() => null))]))));
+        v.fav, v.load_ms, v.err, v.engaged_ms, v.closed, ...(v.il || IL.map(() => null)), ...(v.f || F.map(() => null)), v.err_sub]))));
     }
     if (f.rounds.length) {
       factIdx.push(statements.length);
@@ -1128,7 +1182,14 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       used.writes + cost + limits.reserveWrites <= limits.rollWrites;
     const next = rolledThrough && addDays(rolledThrough, 1) > factsSince ? addDays(rolledThrough, 1) : factsSince;
     const done = { rolled: null, kind: null, voted: null, purged: null, deleted: null, cleared: null }, statements = [], inserts = [];
-    if (row.taken) {
+    const vote = row.vote ? JSON.parse(row.vote) : null;
+    // Self-heal provisional/unlocked UTC immediately when >= LOCK_PCS PCs report a real school zone.
+    const utcRecover = tz === 'UTC' && conf.tzSource === 'pc' && vote && isAutoZone(vote[0]) && vote[1] >= LOCK_PCS;
+    if (utcRecover) {
+      const change = [vote[0], 'pcs', weekStartOf(vote[0]), BY_VOTE, ''];
+      statements.push(bound(ZONE_DIRTY, change), bound(ZONE, change), sql(KEPT_CLEAN));
+      done.voted = { tz: vote[0], pcs: vote[1] };
+    } else if (row.taken) {
       // Another instance rolled that day and moved rolled_through on; this instance's copy was old.
       statements.push(sql(ROLLED).bind(next), sql(KEPT_CLEAN));
     } else if (next && next < local && (next < yesterday || localParts(tz, now).hour >= 1)) {
@@ -1157,14 +1218,13 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       statements.push(sql(ROLL_DAY).bind(done.rolled, R), sql(ROLLED).bind(done.kind === 'first' ? done.rolled : ''));
       // The vote, once a day: the zone most PCs report, locked once LOCK_PCS of them report it
       // (UTC never locks tz_source = 'pcs' so real school timezones always win).
-      const vote = row.vote ? JSON.parse(row.vote) : null;
       if (done.kind === 'first' && done.rolled === yesterday && vote && isAutoZone(vote[0]) && BY_VOTE.includes(',' + conf.tzSource + ',')) {
         const change = [vote[0], vote[1] >= LOCK_PCS ? 'pcs' : 'pc', weekStartOf(vote[0]), BY_VOTE, ''];
         statements.push(bound(ZONE_DIRTY, change), bound(ZONE, change));
         done.voted = { tz: vote[0], pcs: vote[1] };
       }
       statements.push(sql(KEPT_CLEAN));
-    } else if (!row.taken) {
+    } else if (!row.taken && !utcRecover) {
       const keep = keepDays(), rollupCutoff = localDay(tz, now - Math.max(ROLLUP_DAYS, keep) * DAY_MS);
       const cutoff = localDay(tz, now - keep * DAY_MS), lo = dayBounds(tz, cutoff).lo;
       const scrub = conf.scrub !== '', [scrubFrom, scrubTo, scrubRows] = row.scrub_days ? JSON.parse(row.scrub_days) : [];
@@ -1426,10 +1486,12 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
         b.opens += opens; b.ms += ms; b.b25 += b25;
         b.allOpens += allOpens; b.f0 += f0; b.fAll += fAll; b.loads += loads; b.loadMs += loadMs; b.errs += errs;
       }
-      for (const [day, opens, f0, fAll, f3, loads, loadMs, ilSlow, ilAll, et, ex, el] of extras.perfDays || []) {
-        const d = perfByDay.get(day) || perfByDay.set(day, { opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, ilSlow: 0, ilAll: 0, et: 0, ex: 0, el: 0 }).get(day);
+      for (const [day, opens, f0, fAll, f3, loads, loadMs, ilSlow, ilAll, et, ex, el, ld0 = 0, ld1 = 0, ld2 = 0, ld3 = 0, ld4 = 0] of extras.perfDays || []) {
+        const d = perfByDay.get(day) || perfByDay.set(day, { opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, ilSlow: 0, ilAll: 0,
+          et: 0, ex: 0, el: 0, ld: [0, 0, 0, 0, 0] }).get(day);
         d.opens += opens; d.f0 += f0; d.fAll += fAll; d.f3 += f3; d.loads += loads; d.loadMs += loadMs;
         d.ilSlow += ilSlow; d.ilAll += ilAll; d.et += et; d.ex += ex; d.el += el;
+        d.ld[0] += ld0; d.ld[1] += ld1; d.ld[2] += ld2; d.ld[3] += ld3; d.ld[4] += ld4;
       }
       for (const [day, k, n] of extras.builds || []) {
         if (!k) continue;
@@ -1449,16 +1511,41 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       engagedMinutes: minutes(total[D.engaged_ms]), avgEngagedMinutesPerSession: mean(total[D.engaged_ms] / 60000, sessions, 2),
       gameOpens: total[D.opens], roundsStarted: total[D.starts], roundsEnded: total[D.ends], errors: total[D.errors]
     }));
+    const cwvN = facts[D.cwv_n], inpN = facts[D.inp_n], clsN = facts[D.cls_n], lightSessions = facts[D.light_sessions];
+    const portalVitals = cwvN > 0 ? {
+      samples: cwvN,
+      avgLcpMs: Math.round(facts[D.lcp_sum] / cwvN),
+      lcpGoodShare: ratio(facts[D.lcp_good], cwvN),
+      lcpPoorShare: ratio(facts[D.lcp_poor], cwvN),
+      avgInpMs: inpN ? Math.round(facts[D.inp_sum] / inpN) : null,
+      inpGoodShare: ratio(facts[D.inp_good], inpN),
+      inpPoorShare: ratio(facts[D.inp_poor], inpN),
+      avgCls: clsN ? round(facts[D.cls_sum] / (clsN * 1000), 3) : null,
+      clsGoodShare: ratio(facts[D.cls_good], clsN),
+      clsPoorShare: ratio(facts[D.cls_poor], clsN),
+      avgFcpMs: facts[D.fcp_sum] > 0 ? Math.round(facts[D.fcp_sum] / cwvN) : null,
+      lightModeShare: ratio(lightSessions, Math.max(cwvN, lightSessions)),
+      lightSessions
+    } : {
+      samples: 0,
+      avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null,
+      avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
+      avgCls: null, clsGoodShare: null, clsPoorShare: null,
+      avgFcpMs: null, lightModeShare: null, lightSessions
+    };
     const daily = [], perfDaily = [];
     for (let t = Date.parse(from + 'T00:00:00Z'), end = Date.parse(to + 'T00:00:00Z'); t <= end; t += DAY_MS) {
       const day = utcDay(t), v = byDay.get(day), p = perfByDay.get(day);
       daily.push(group({ day }, v ? v[D.sessions] : 0, () => ({ engagedMinutes: minutes(v ? v[D.engaged_ms] : 0), opens: v ? v[D.opens] : 0 })));
       perfDaily.push(p ? {
         day, opens: p.opens, smoothShare: ratio(p.f0, p.fAll), stallShare: ratio(p.f3, p.fAll), frames: p.fAll,
-        avgLoadMs: p.loads ? Math.round(p.loadMs / p.loads) : null, loads: p.loads, slowInputShare: ratio(p.ilSlow, p.ilAll),
+        avgLoadMs: p.loads ? Math.round(p.loadMs / p.loads) : null, loads: p.loads,
+        loadBuckets: p.ld, p95LoadMs: p95LoadMs(p.ld),
+        slowInputShare: ratio(p.ilSlow, p.ilAll),
         errors: { t: p.et, x: p.ex, l: p.el }, build: topBuild(buildsByDay.get(day))
       } : {
-        day, opens: 0, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, slowInputShare: null,
+        day, opens: 0, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0,
+        loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, slowInputShare: null,
         errors: { t: 0, x: 0, l: 0 }, build: topBuild(buildsByDay.get(day))
       });
     }
@@ -1472,10 +1559,12 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       loads: b.loads, avgLoadMs: b.loads ? Math.round(b.loadMs / b.loads) : null,
       errors: b.errs, failRate: ratio(b.errs, b.allOpens)
     });
-    const bySlug = sumRows(gameRows, 1);
+    const bySlug = sumRows(gameRows, 1), fleetLoadBuckets = [0, 0, 0, 0, 0];
     const games = [...bySlug.keys()].sort(natural).map(slug => {
       const g = bySlug.get(slug).v, c = codes(g, G), starts = g[G.starts], closes = g[G.closes];
       const hits = g[G.hits], misses = g[G.misses], loads = g[G.loads], errors = {}, sources = {};
+      const loadBuckets = pick(g, G_LD);
+      for (let i = 0; i < 5; i++) fleetLoadBuckets[i] += loadBuckets[i];
       const orgOpens = g[G.org_opens], w = hasTrend ? winBySlug.get(slug) : null;
       for (let i = 0; i < ERRORS.length; i++) errors[ERRORS[i]] = g[G_ERRORS[i]];
       for (let i = 0; i < SOURCES.length; i++) if (g[G_SOURCES[i]]) sources[SOURCES[i]] = g[G_SOURCES[i]];
@@ -1487,7 +1576,8 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
         avgTier: mean(g[G.tier_sum], g[G.tier_n], 2),
         hits, misses, accuracy: ratio(hits, hits + misses),
         rt: pick(g, G_RT), il: pick(g, G_IL), frames: frames(g, G),
-        loads, avgLoadMs: loads ? Math.round(g[G.load_ms] / loads) : null, errors, sources,
+        loads, avgLoadMs: loads ? Math.round(g[G.load_ms] / loads) : null, loadBuckets, p95LoadMs: p95LoadMs(loadBuckets),
+        errors, errorSubs: { webgl: g[G.err_webgl], script: g[G.err_script], boot: g[G.err_boot] }, sources,
         replay: { replayIndex: pick(g, G_REPLAY), playsBefore: pick(g, G_PLAYS), pcRepeatOpens: pcRepeats.get(slug) || 0 },
         hearts: { on: g[G.hearts_on], off: g[G.hearts_off] },
         tutorials: { start: g[G.tu_start], done: g[G.tu_done] }, wallMinutes: minutes(g[G.wall_s] * 1000),
@@ -1531,9 +1621,10 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       const byValue = new Map();
       for (const row of deviceRows) sumInto(byValue, row[i], row.slice(3));
       devices[name] = [...byValue.keys()].sort((x, y) => x - y).map(value => {
-        const v = byValue.get(value), loads = v[V.loads];
+        const v = byValue.get(value), loads = v[V.loads], loadBuckets = pick(v, V_LD);
         return group({ value }, v[V.sessions], () => ({
-          frames: frames(v, V), il: vector(v, V, IL), avgLoadMs: loads ? Math.round(v[V.load_ms] / loads) : null
+          frames: frames(v, V), il: vector(v, V, IL), avgLoadMs: loads ? Math.round(v[V.load_ms] / loads) : null,
+          loadBuckets, p95LoadMs: p95LoadMs(loadBuckets)
         }));
       });
     });
@@ -1548,7 +1639,8 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     // The clock goes last, when the answer is sent (withClock).
     return {
       v: 1, range: { from, to, days: daily.length, legacyUntil: conf.legacyUntil, factsSince: conf.factsSince },
-      minSessions: MIN_SESSIONS, totals, daily, perfDaily, games, levels, sources, devices, modes, quality
+      minSessions: MIN_SESSIONS, totals, portalVitals, loadBuckets: fleetLoadBuckets, p95LoadMs: p95LoadMs(fleetLoadBuckets),
+      daily, perfDaily, games, levels, sources, devices, modes, quality
     };
   }
 

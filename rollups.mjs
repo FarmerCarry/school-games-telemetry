@@ -18,7 +18,29 @@
 import { CODES, ERRORS, SOURCES } from './schema.mjs';
 
 const series = (prefix, n) => Array.from({ length: n }, (_, i) => prefix + i);
-export const RT = series('rt', 6), IL = series('il', 6), F = series('f', 4);
+export const RT = series('rt', 6), IL = series('il', 6), F = series('f', 4), LD = series('ld', 5);
+export const CWV_COLS = ['cwv_n', 'lcp_sum', 'lcp_good', 'lcp_poor', 'inp_n', 'inp_sum', 'inp_good', 'inp_poor',
+  'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_sum', 'light_sessions'];
+export const ERR_SUB_COLS = ['err_webgl', 'err_script', 'err_boot'];
+export const LOAD_EDGES = [0, 250, 500, 1000, 2500, 5000];
+// Bucket-interpolated p95 load time (ms) from LD = [<250, 250-499, 500-999, 1000-2499, >=2500 ms].
+export function p95LoadMs(buckets) {
+  if (!Array.isArray(buckets) || buckets.length < 5) return null;
+  let total = 0;
+  for (let i = 0; i < 5; i++) total += buckets[i] || 0;
+  if (!total) return null;
+  const target = total * 0.95;
+  let seen = 0;
+  for (let i = 0; i < 5; i++) {
+    const c = buckets[i] || 0;
+    if (seen + c >= target && c > 0) {
+      const lo = LOAD_EDGES[i], hi = LOAD_EDGES[i + 1];
+      return Math.round(lo + (hi - lo) * Math.max(0, Math.min(1, (target - seen) / c)));
+    }
+    seen += c;
+  }
+  return LOAD_EDGES[5];
+}
 export const PROFILE_AGE = series('profile_age', 4), SINCE_LAST = series('since_last', 5);
 export const REPLAY = series('replay', 6), PLAYS = series('plays', 5);
 const ERROR_COLUMNS = ERRORS.map(kind => 'error_' + kind), SOURCE_COLUMNS = SOURCES.map(src => 'src_' + src);
@@ -45,17 +67,18 @@ export const TABLES = {
 const TEXT = 'TEXT', INT = 'INTEGER';
 export const ROLLUPS = {
   r_day: { key: [['day', TEXT], ['a', TEXT]], sums: [...TABLES.agg_days.sums, 'v2_sessions', 'clock_r', 'unclosed', 'unended', 'duo',
-    'hearts_on', 'hearts_off', 'timer_sessions', 'why_u', 'why_p', 'why_h', 'why_i'],
+    'hearts_on', 'hearts_off', 'timer_sessions', 'why_u', 'why_p', 'why_h', 'why_i', ...CWV_COLS],
   cleared: [...TABLES.agg_days.cleared, 'students', 'new_students', 'guest_sessions', 'linked_ms'] },
   r_game_day: { key: [['day', TEXT], ['a', TEXT], ['slug', TEXT]], sums: [...TABLES.agg_games.sums, 'wall_s',
     'inputs', 'idle', 'pauses', 'rt_sum', 'rt_n', 'dda_sum', 'dda_n', 'score_sum', 'score_n', 'score_max', 'unended', 'duo',
-    'hearts_on', 'hearts_off', 'tu_start', 'tu_done', 'fav_opens', 'org_opens', 'org_engaged_ms', 'org_b25', 'org_s2m'], cleared: ['students'] },
+    'hearts_on', 'hearts_off', 'tu_start', 'tu_done', 'fav_opens', 'org_opens', 'org_engaged_ms', 'org_b25', 'org_s2m',
+    ...LD, ...ERR_SUB_COLS], cleared: ['students'] },
   r_level_day: { key: [['day', TEXT], ['a', TEXT], ['slug', TEXT], ['id', TEXT]], sums: [...TABLES.agg_levels.sums,
     'unended', 'hits', 'misses', 'score_sum', 'score_n', 'score_max', 'wall_ms', 'dda_sum', 'dda_n'], cleared: ['students'] },
   r_source_day: { key: [['day', TEXT], ['a', TEXT], ['src', TEXT]], sums: ['sessions', 'opens', 'engaged_ms', 'bounces_25s'] },
-  r_device_day: { key: [['day', TEXT], ['a', TEXT], ['cores', INT], ['mem', INT], ['screen', INT]], sums: TABLES.agg_devices.sums },
+  r_device_day: { key: [['day', TEXT], ['a', TEXT], ['cores', INT], ['mem', INT], ['screen', INT]], sums: [...TABLES.agg_devices.sums, ...LD] },
   r_pc_day: { key: [['day', TEXT], ['p', TEXT]], text: ['k'], sums: ['sessions', 'engaged_ms', 'opens', 'loads',
-    'load_ms', 'load_max', 'errors', 'quits', ...F, ...IL, 'busy_s', 'first_s', 'last_s', 'wire'],
+    'load_ms', 'load_max', 'errors', 'quits', ...F, ...IL, 'busy_s', 'first_s', 'last_s', 'wire', ...LD],
   cleared: ['students', 'guests', 'np_max', 'new_profiles'] },
   // Visits with plays_b = 0 per PC and game, so cross-session returning PC opens can be derived
   // even on historical sessions recorded before client plays_b tracking was restored.
@@ -123,7 +146,14 @@ const dda = { dda_sum: 'TOTAL(CASE WHEN r.dda >= 0 THEN r.dda END)', dda_n: 'TOT
 const scores = { score_sum: 'TOTAL(r.score)', score_n: 'TOTAL(r.score IS NOT NULL)' };
 const accuracy = { hits: 'TOTAL(r.hits)', misses: 'TOTAL(r.misses)' };
 const reaction = { rt_sum: 'TOTAL(r.rt_sum)', rt_n: 'TOTAL(r.rt_n)' };
-const health = { ...each([...F, ...IL], c => `TOTAL(v.${c})`), loads: 'TOTAL(v.load_ms IS NOT NULL)', load_ms: 'TOTAL(v.load_ms)' };
+const loadBuckets = {
+  ld0: 'TOTAL(v.load_ms < 250)',
+  ld1: 'TOTAL(v.load_ms >= 250 AND v.load_ms < 500)',
+  ld2: 'TOTAL(v.load_ms >= 500 AND v.load_ms < 1000)',
+  ld3: 'TOTAL(v.load_ms >= 1000 AND v.load_ms < 2500)',
+  ld4: 'TOTAL(v.load_ms >= 2500)'
+};
+const health = { ...each([...F, ...IL], c => `TOTAL(v.${c})`), loads: 'TOTAL(v.load_ms IS NOT NULL)', load_ms: 'TOTAL(v.load_ms)', ...loadBuckets };
 const visitTime = { engaged_ms: 'TOTAL(v.engaged_ms)', opens: 'TOTAL(v.t_open IS NOT NULL)' };
 const hearts = { hearts_on: "TOTAL(k.kind = 'fv' AND k.x = '1')", hearts_off: "TOTAL(k.kind = 'fv' AND k.x = '0')" };
 const unended = { unended: 'TOTAL(r.code IS NULL)' }, duo = { duo: 'TOTAL(r.duo)' };
@@ -141,7 +171,11 @@ const ROLL_PARTS = {
   r_day: [
     { from: SESSIONS, keys: { a: NO_BAND }, values: {
       sessions: 'COUNT(*)', web: "TOTAL(s.m = 'web')", app: "TOTAL(s.m = 'app')", v2_sessions: 'TOTAL(s.wire = 2)', clock_r: "TOTAL(s.clock = 'r')",
-      ...Object.fromEntries(['u', 'p', 'h', 'i'].map(why => ['why_' + why, `TOTAL(s.why = '${why}')`])) } },
+      ...Object.fromEntries(['u', 'p', 'h', 'i'].map(why => ['why_' + why, `TOTAL(s.why = '${why}')`])),
+      cwv_n: 'TOTAL(s.lcp_ms IS NOT NULL)', lcp_sum: 'TOTAL(s.lcp_ms)', lcp_good: 'TOTAL(s.lcp_ms <= 2500)', lcp_poor: 'TOTAL(s.lcp_ms > 4000)',
+      inp_n: 'TOTAL(s.inp_ms IS NOT NULL)', inp_sum: 'TOTAL(s.inp_ms)', inp_good: 'TOTAL(s.inp_ms <= 200)', inp_poor: 'TOTAL(s.inp_ms > 500)',
+      cls_n: 'TOTAL(s.cls_x1000 IS NOT NULL)', cls_sum: 'TOTAL(s.cls_x1000)', cls_good: 'TOTAL(s.cls_x1000 <= 100)', cls_poor: 'TOTAL(s.cls_x1000 > 250)',
+      fcp_sum: 'TOTAL(CASE WHEN s.lcp_ms IS NOT NULL THEN s.fcp_ms END)', light_sessions: 'TOTAL(s.gfx_light = 1)' } },
     { from: SESSIONS + VISITS, keys: { a: NO_BAND }, values: { ...visitTime, errors: 'TOTAL(v.err IS NOT NULL)', unclosed: 'TOTAL(v.closed = 0)' } },
     { from: SESSIONS + ROUNDS, keys: { a: NO_BAND }, values: { ...startsEnds, ...unended, ...duo } },
     { from: SESSIONS + marks(['fv', 'ct']), keys: { a: NO_BAND }, values: { ...hearts,
@@ -151,6 +185,7 @@ const ROLL_PARTS = {
     { from: SESSIONS + VISITS, keys: { a: NO_BAND, slug: 'v.slug' }, values: {
       sessions: 'COUNT(DISTINCT v.sid)', ...visitTime, closes: 'TOTAL(v.closed)', ...health,
       ...Object.fromEntries(ERRORS.map(kind => ['error_' + kind, `TOTAL(v.err = '${kind}')`])),
+      err_webgl: "TOTAL(v.err_sub = 'webgl')", err_script: "TOTAL(v.err_sub IN ('script', 'reject'))", err_boot: "TOTAL(v.err_sub = 'boot')",
       ...Object.fromEntries(SOURCES.map(src => ['src_' + src, `TOTAL(v.src = '${src}')`])), ...each(PLAYS, (c, i) => `TOTAL(v.plays_b = ${i})`),
       fav_opens: 'TOTAL(v.fav = 1)',
       org_opens: "TOTAL(v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise')",

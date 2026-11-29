@@ -1225,19 +1225,95 @@
   }
   ctx.whenHeatmap = whenHeatmap;
 
-  // Error-cause chips (timeout / script / load) and sample-size confidence badges.
-  function errorChips(parent, errors) {
+  // Error-cause chips (WebGL / JS / boot subcategories when known, plus timeout / load) and sample-size confidence badges.
+  function errorChips(parent, errors, errorSubs) {
     if (!errors) return null;
     var T = t(), parts = [];
-    ['x', 't', 'l'].forEach(function (k) { if (errors[k] > 0) parts.push([k, errors[k]]); });
+    var sub = errorSubs || {};
+    var ew = Number(sub.webgl) || 0, es = Number(sub.script) || 0, eb = Number(sub.boot) || 0;
+    var subTotal = ew + es + eb, xTotal = Number(errors.x) || 0;
+    if (subTotal > 0) {
+      if (ew > 0) parts.push(['webgl', ew, T.errorSubCauses.webgl]);
+      var jsCount = es + Math.max(0, xTotal - subTotal);
+      if (jsCount > 0) parts.push(['x', jsCount, es > 0 ? T.errorSubCauses.script : T.errorCauses.x]);
+      if (eb > 0) parts.push(['boot', eb, T.errorSubCauses.boot]);
+    } else if (xTotal > 0) {
+      parts.push(['x', xTotal, T.errorCauses.x]);
+    }
+    if (errors.t > 0) parts.push(['t', errors.t, T.errorCauses.t]);
+    if (errors.l > 0) parts.push(['l', errors.l, T.errorCauses.l]);
     if (!parts.length) return null;
     var wrap = h('span', { class: 'err-chips' }, parent);
     parts.forEach(function (p) {
       var chip = h('span', { class: 'err-chip is-' + p[0] }, wrap);
       h('span', { dir: 'ltr' }, chip, I.int(p[1]));
-      chip.appendChild(document.createTextNode(' ' + T.errorCauses[p[0]]));
+      chip.appendChild(document.createTextNode(' ' + p[2]));
     });
     return wrap;
+  }
+  var LOAD_COLORS = ['var(--s3)', 'var(--s1)', 'var(--q2)', 'var(--warning)', 'var(--critical)'];
+  // Compact 5-segment load-time distribution bar with interactive bucket tooltip.
+  function loadMiniBar(parent, buckets, p95Ms) {
+    if (!Array.isArray(buckets) || buckets.length < 5) return null;
+    var total = 0;
+    for (var i = 0; i < 5; i++) total += Number(buckets[i]) || 0;
+    if (!total) return null;
+    var T = t();
+    var bar = h('div', { class: 'load-mini-bar mark', role: 'img', 'aria-label': T.loadDistTitle + (p95Ms != null ? ' · ' + T.p95LoadTip(secondsText(p95Ms)) : '') }, parent);
+    buckets.forEach(function (c, idx) {
+      var n = Number(c) || 0;
+      if (!n) return;
+      var seg = h('span', { class: 'load-mini-seg' }, bar);
+      seg.style.flexGrow = String(n);
+      seg.style.background = LOAD_COLORS[idx];
+    });
+    var tipRows = buckets.map(function (c, idx) {
+      var n = Number(c) || 0;
+      return { value: I.pct(n / total), label: T.loadBands[idx] + ' (' + I.int(n) + ')', color: LOAD_COLORS[idx], swatch: 'bar' };
+    });
+    C.interactive(bar, {
+      title: T.loadDistTitle,
+      rows: tipRows,
+      note: p95Ms != null ? T.p95LoadTip(secondsText(p95Ms)) : null
+    });
+    return bar;
+  }
+  // Portal Core Web Vitals compact sub-row (LCP, INP, CLS, FCP + Light Mode % adoption pill).
+  function renderPortalVitals(parent, v) {
+    var T = t();
+    var strip = h('div', { class: 'cwv-strip', id: 'portal-vitals', 'aria-label': T.cwvTitle }, parent);
+    var head = h('div', { class: 'cwv-head' }, strip);
+    var left = h('div', { class: 'cwv-head-left' }, head);
+    h('span', { class: 'cwv-title' }, left, T.cwvTitle);
+    if (!v || !v.samples) {
+      h('span', { class: 'sample-chip is-low' }, left, T.cwvCollecting);
+      var lightEmpty = h('span', { class: 'light-pill is-empty' }, head);
+      h('span', null, lightEmpty, T.lightModeLabel + ': ');
+      h('strong', null, lightEmpty, '—');
+      return strip;
+    }
+    sampleChip(left, T.cwvSamples(v.samples), v.samples < 10);
+    var lightPill = h('span', { class: 'light-pill', title: T.lightModeHint(v.lightSessions) }, head);
+    h('span', { class: 'light-pill-label' }, lightPill, T.lightModeLabel);
+    h('strong', { class: 'light-pill-val', dir: 'ltr' }, lightPill, I.pct(v.lightModeShare));
+    var grid = h('div', { class: 'cwv-grid' }, strip);
+    var items = [
+      ['lcp', v.avgLcpMs == null ? '—' : secondsText(v.avgLcpMs), v.lcpRating, v.lcpGoodShare],
+      ['inp', v.avgInpMs == null ? '—' : T.msValue(v.avgInpMs), v.inpRating, v.inpGoodShare],
+      ['cls', v.avgCls == null ? '—' : I.decimal(v.avgCls, 3), v.clsRating, v.clsGoodShare],
+      ['fcp', v.avgFcpMs == null ? '—' : secondsText(v.avgFcpMs), v.fcpRating, null]
+    ];
+    items.forEach(function (spec) {
+      var key = spec[0], val = spec[1], rating = spec[2], goodShare = spec[3];
+      var cell = h('div', { class: 'cwv-cell', 'data-cwv': key, title: T.cwvHints[key] }, grid);
+      var topRow = h('div', { class: 'cwv-cell-top' }, cell);
+      h('span', { class: 'cwv-label' }, topRow, T.cwvMetrics[key]);
+      if (rating) h('span', { class: 'cwv-badge is-' + rating }, topRow, T.cwvRating[rating]);
+      var valRow = h('div', { class: 'cwv-cell-val' }, cell);
+      h('strong', { class: 'cwv-number', dir: C.isNumeric(val) ? 'ltr' : null }, valRow, val);
+      if (goodShare != null) h('span', { class: 'cwv-good' }, valRow, T.cwvGoodShare(I.pct(goodShare)));
+    });
+    return strip;
   }
   function sampleChip(parent, text, low) {
     return h('span', { class: 'sample-chip' + (low ? ' is-low' : '') }, parent, text);
@@ -1262,7 +1338,7 @@
   // Above-the-fold 1-row Fleet Health Strip + 3D vs 2D comparison + 7d perf regression banner.
   function renderFleetHealth(parent, k) {
     var T = t(), fh = I.fleetHealth(k, INFO), o = fh.overall, dl = fh.deltas;
-    if (o.smooth == null && o.loadMs == null && o.slowInput == null && !o.fails) return;
+    if (o.smooth == null && o.loadMs == null && o.slowInput == null && !o.fails && !(fh.vitals && fh.vitals.samples > 0)) return;
     var sec = h('section', { class: 'section', id: 'fleet-health', 'aria-labelledby': 'fleet-health-h' }, parent);
     var head = h('div', { class: 'section-head' }, sec);
     h('h2', { class: 'section-title', id: 'fleet-health-h' }, head, T.fleetHealthTitle);
@@ -1290,7 +1366,9 @@
     if (o.frames) sampleChip(mSmooth, T.nFrames(o.frames), o.frames < I.PERF_T.MIN_FRAMES);
     deltaBadge(mSmooth, 'smooth', dl.smoothDelta);
 
-    var tLoad = tile(tiles, 'fleet-load', T.loadTime, o.loadMs == null ? '—' : I.seconds(o.loadMs), o.loadMs == null ? '' : T.secondsUnit, T.loadHint, o.loadMs);
+    var loadHint = o.p95LoadMs != null ? T.p95LoadTip(secondsText(o.p95LoadMs)) : T.loadHint;
+    var tLoad = tile(tiles, 'fleet-load', T.loadTime, o.loadMs == null ? '—' : I.seconds(o.loadMs), o.loadMs == null ? '' : T.secondsUnit, loadHint, o.loadMs);
+    loadMiniBar(tLoad.el, o.loadBuckets, o.p95LoadMs);
     var mLoad = h('div', { class: 'tile-meta' }, tLoad.el);
     if (o.loads) sampleChip(mLoad, T.nLoads(o.loads), o.loads < I.PERF_T.MIN_LOADS);
     deltaBadge(mLoad, 'load', dl.loadDeltaMs);
@@ -1303,8 +1381,11 @@
     var failHint = o.failRate != null ? I.int(o.fails) + ' · ' + T.fails : T.fails;
     var tFail = tile(tiles, 'fleet-fails', T.errorRate, failVal, '', failHint, o.failRate);
     var mFail = h('div', { class: 'tile-meta' }, tFail.el);
-    errorChips(mFail, o.errors);
+    errorChips(mFail, o.errors, o.errorSubs);
     deltaBadge(mFail, 'fail', dl.failDelta);
+
+    // Portal Core Web Vitals + Light Mode compact sub-row.
+    renderPortalVitals(sec, fh.vitals);
 
     // 3D WebGL vs 2D engine comparison strip.
     var w = fh.engines.webgl, c2 = fh.engines.canvas2d;
@@ -1326,7 +1407,7 @@
           h('span', { class: 'engine-metric-label' }, cell, m[0]);
           h('strong', { class: 'engine-metric-val', dir: C.isNumeric(m[1]) ? 'ltr' : null }, cell, m[1]);
         });
-        errorChips(cardEl, spec[1].errors);
+        errorChips(cardEl, spec[1].errors, spec[1].errorSubs);
       });
     }
   }
@@ -1400,6 +1481,7 @@
       if (b) notes.push(T.deployNote(b.slice(0, 7)));
       if (partialLast && i === days.length - 1) notes.push(T.partialTodayNote);
       var rows = v == null ? [] : [{ value: secondsText(v), label: T.loadTime, color: 'var(--s1)', swatch: 'line' }];
+      if (d.p95LoadMs != null) rows.push({ value: T.p95LoadShort(secondsText(d.p95LoadMs)) });
       if (d.loads) rows.push({ value: T.nLoads(d.loads) });
       if (errN > 0) {
         var cause = ['x', 't', 'l'].filter(function (k) { return e[k] > 0; }).map(function (k) { return e[k] + ' ' + T.errorCauses[k]; }).join(', ');
@@ -1446,9 +1528,10 @@
       var tr = h('tr', { 'data-slug': r.slug }, body);
       var th = h('th', { scope: 'row' }, tr);
       link(th, '#/game/' + encodeURIComponent(r.slug), gameName(r.slug), 'game-link');
+      var loadTip = [r.p95LoadMs != null ? T.p95LoadTip(secondsText(r.p95LoadMs)) : '', r.loads ? T.nLoads(r.loads) : ''].filter(Boolean).join(' · ');
       var cells = [
         [I.pct(r.smooth), r.flagLevels.choppy || null, r.frames ? T.nFrames(r.frames) : ''],
-        [secondsText(r.loadMs), r.flagLevels.slowLoad || null, r.loads ? T.nLoads(r.loads) : ''],
+        [secondsText(r.loadMs), r.flagLevels.slowLoad || null, loadTip],
         [I.pct(r.slowInput), r.flagLevels.slowInput || null, r.inputs ? T.nInputs(r.inputs) : ''],
         [I.int(r.fails), r.flagLevels.fails || null, '']
       ];
@@ -1461,7 +1544,8 @@
           td.title = T.flag[flagKeys[i]] + (cell[2] ? ' · ' + cell[2] : '');
         } else if (cell[2]) td.title = cell[2];
         h('span', { dir: C.isNumeric(cell[0]) ? 'ltr' : null }, td, cell[0]);
-        if (i === 3 && r.fails > 0) errorChips(td, r.errors);
+        if (i === 1 && r.p95LoadMs != null) h('span', { class: 'cell-sub' }, td, T.p95LoadShort(secondsText(r.p95LoadMs)));
+        if (i === 3 && r.fails > 0) errorChips(td, r.errors, r.errorSubs);
       });
       var flags = h('td', { class: 'flags' }, tr);
       if (!r.flags.length) h('span', { class: 'flag-ok' }, flags, T.noProblem);
@@ -1480,6 +1564,8 @@
   }
   ctx.flagChip = flagChip;
   ctx.errorChips = errorChips;
+  ctx.loadMiniBar = loadMiniBar;
+  ctx.LOAD_COLORS = LOAD_COLORS;
   ctx.sampleChip = sampleChip;
   ctx.perfTrendCharts = perfTrendCharts;
 
