@@ -73,7 +73,7 @@ const BATCH_EVERY = [[60000, 60], [80000, 180], [Infinity, 300]];
 const A_LIST = `(${A_KEYS.map(a => `'${a}'`).join(', ')})`;
 const DEVICES = [['cores', 'cores'], ['mem', 'memory'], ['screen', 'screen']];
 // A local two-player round (the same rule as TWO_PLAYER in the site's former js/teacher.js).
-const DUO = /(?:^|:)(?:duo|local|pvp)$/;
+const DUO = /(?:^|[:_-])(?:duo|local|pvp|duel|2p)(?:$|[:_-])/i;
 // A diff re-roll looks this many local days back: late data reaches no older day (a
 // session is at most 7 days long and a PC keeps a batch at most 7 days).
 const LATE_DAYS = 16;

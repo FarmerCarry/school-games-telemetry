@@ -543,3 +543,18 @@ test('a v2 session open across the deploy starts no earlier than the facts: its 
   assert.deepEqual([k.totals.engagedMinutes, k.games.map(g => g.slug)], [56.3, ['maze-dash', 'road-hopper']]);
   assert.deepEqual(k.daily.filter(hasPlay).map(d => d.day), ['2026-10-28']);
 });
+
+test('st_rounds marks duo === 1 for local/two-player round ids without false-matching substrings', async () => {
+  const s = open();
+  const duoIds = ['duo', 'L1:duo', 'L3-2p', 'duo-1', 'duo-ffa', 'duo-coop', 'duo-endless', 'twist-local', 'sc_duel', 'wave_2p', 'pvp', 'local'];
+  const soloIds = ['L1', 'endless', 'w2P', 'p2', 'solo'];
+  const expected = [...duoIds.map(id => [id, 1]), ...soloIds.map(id => [id, 0])];
+  const events = [
+    ss3(),
+    ['go', 1, 1, 'road-hopper', 'catalog', 0, 0],
+    ...expected.map(([id], i) => re3(10 + i * 20, 1, i + 1, 'road-hopper', id, 'w'))
+  ];
+  assert.equal(await s.ingest(v3('d10000000001', events), T0), true);
+  const rows = await s.rows('st_rounds', 'n, k');
+  assert.deepEqual(rows.map(r => [r.id, r.duo]), expected);
+});
