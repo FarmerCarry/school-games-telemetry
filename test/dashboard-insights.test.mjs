@@ -537,6 +537,7 @@ const SHAPES = {
 // What the research server adds to the milestone-2 KPI answer, all of which the tabs read.
 const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'portalVitals.samples', 'portalVitals.avgLcpMs', 'portalVitals.lightModeShare',
   'loadBuckets[]', 'p95LoadMs', 'perfDaily[].day', 'perfDaily[].build', 'perfDaily[].errors.t', 'perfDaily[].loadBuckets[]', 'perfDaily[].p95LoadMs',
+  'builds[].build', 'builds[].firstDay', 'builds[].lastDay', 'builds[].sessions', 'builds[].opens', 'builds[].smoothShare', 'builds[].avgLoadMs', 'builds[].p95LoadMs',
   'games[].loadBuckets[]', 'games[].p95LoadMs', 'games[].errorSubs.webgl', 'games[].errorSubs.script', 'games[].errorSubs.boot',
   'devices.cores[].loadBuckets[]', 'devices.cores[].p95LoadMs',
   'games[].hearts.on', 'games[].hearts.off',
@@ -821,4 +822,133 @@ test('Schema-7 insights: p95LoadMs, portalVitals ratings + empty state, errorSub
   // 4. Arabic RTL bidi hygiene for new load-band labels and CWV hints (no mirrored < / >= glyphs in AR).
   for (const label of TEXT.ar.loadBands) assert.ok(!/[<>≤≥]/.test(label), 'AR loadBands avoids mirrored </>: ' + label);
   for (const hint of Object.values(TEXT.ar.cwvHints)) assert.ok(!/[<>≤≥]/.test(hint), 'AR cwvHints avoids mirrored </>: ' + hint);
+});
+
+test('p75 share CWV ratings, stuckLevels false-positive filtering, expanded levelLabel, and per-deploy builds', () => {
+  const { SGDashText: TEXT, SG_GAME_INFO: INFO } = loadScripts('insights.js', 'i18n.js', 'names.js');
+  const LRI = '\u2066', PDI = '\u2069';
+
+  // 1. portalVitals rates by Google p75 share rule even with outlier avgInpMs; falls back to avg when shares are absent.
+  const outlier = I.portalVitals({
+    portalVitals: {
+      samples: 240,
+      avgLcpMs: 3100, lcpGoodShare: 0.78, lcpPoorShare: 0.05,
+      avgInpMs: 726, inpGoodShare: 0.909, inpPoorShare: 0.042,
+      avgCls: 0.05, clsGoodShare: 0.60, clsPoorShare: 0.25,
+      avgFcpMs: 1900, lightModeShare: 0.15, lightSessions: 36
+    }
+  });
+  assert.equal(outlier.lcpRating, 'good', '78% good LCP rates good despite high mean');
+  assert.equal(outlier.inpRating, 'good', '90.9% good INP rates good despite 726ms outlier mean');
+  assert.equal(outlier.clsRating, 'poor', '25% poor CLS rates poor even when mean is low');
+  assert.equal(outlier.fcpRating, 'warn');
+
+  const fallback = I.portalVitals({
+    portalVitals: {
+      samples: 50,
+      avgLcpMs: 2200, lcpGoodShare: null, lcpPoorShare: null,
+      avgInpMs: 620, inpGoodShare: null, inpPoorShare: null,
+      avgCls: 0.15, clsGoodShare: null, clsPoorShare: null,
+      avgFcpMs: 3500, lightModeShare: 0, lightSessions: 0
+    }
+  });
+  assert.equal(fallback.lcpRating, 'good');
+  assert.equal(fallback.inpRating, 'poor');
+  assert.equal(fallback.clsRating, 'warn');
+  assert.equal(fallback.fcpRating, 'poor');
+
+  // 2. stuckLevels excludes 2-player shared-PC rounds and zero-win open-ended/sandbox/clicker modes,
+  // while keeping genuinely stuck winnable levels.
+  const stuckKpis = {
+    games: [
+      game('winnable-game', { c: codes(80, 20, 10) }),
+      game('sandbox-game', { c: codes(0, 0, 10, 0, 90) })
+    ],
+    levels: [
+      { slug: 'winnable-game', id: 'vs-easy:duo', sessions: 20, starts: 30, ends: 30, codes: codes(0, 0, 25, 0, 5) },
+      { slug: 'winnable-game', id: 'arena:2p', sessions: 20, starts: 30, ends: 30, codes: codes(5, 5, 20) },
+      { slug: 'winnable-game', id: 'local_match', sessions: 20, starts: 30, ends: 30, codes: codes(10, 0, 20) },
+      { slug: 'winnable-game', id: 'pvp', sessions: 20, starts: 30, ends: 30, codes: codes(10, 0, 20) },
+      { slug: 'winnable-game', id: 'duel-1', sessions: 20, starts: 30, ends: 30, codes: codes(10, 0, 20) },
+      { slug: 'winnable-game', id: 'custom-draw', sessions: 20, starts: 30, ends: 30, codes: codes(0, 0, 20, 10, 0) },
+      { slug: 'winnable-game', id: 'creative', sessions: 20, starts: 30, ends: 30, codes: codes(0, 0, 30) },
+      { slug: 'winnable-game', id: 'place1', sessions: 20, starts: 30, ends: 30, codes: codes(0, 0, 30) },
+      { slug: 'winnable-game', id: 'practice', sessions: 20, starts: 30, ends: 30, codes: codes(0, 0, 30) },
+      { slug: 'sandbox-game', id: 'L1', sessions: 20, starts: 30, ends: 30, codes: codes(0, 0, 30) },
+      // Genuinely stuck levels: kept!
+      { slug: 'winnable-game', id: 'L5', sessions: 20, starts: 30, ends: 30, codes: codes(0, 0, 25) },
+      { slug: 'winnable-game', id: 'w2L3', sessions: 20, starts: 40, ends: 40, codes: codes(10, 10, 20) }
+    ]
+  };
+  assert.deepEqual(I.stuckLevels(stuckKpis).rows.map(l => l.slug + ' ' + l.id), ['winnable-game L5', 'winnable-game w2L3']);
+
+  // 3. Expanded levelLabel patterns in both EN and AR (preserving existing 'cpu-hard' fallback).
+  const labels = [
+    ['w1-2', 'world 1, level 2', 'العالم 1، المرحلة 2'],
+    ['w2L5', 'world 2, level 5', 'العالم 2، المرحلة 5'],
+    ['w3P', 'world 3 playground', 'ملعب العالم 3'],
+    ['vs-easy', 'easy match', 'مباراة سهلة'],
+    ['vs-medium', 'medium match', 'مباراة متوسطة'],
+    ['vs-hard', 'hard match', 'مباراة صعبة'],
+    ['cpu1', 'opponent 1', 'الخصم 1'],
+    ['cpu-hard', 'round “cpu-hard”', 'جولة «cpu-hard»'],
+    ['stage-4', 'stage 4', 'المرحلة 4'],
+    ['heist', 'the heist', 'المهمة الكبرى'],
+    ['solo', 'solo match', 'اللعب الفردي'],
+    ['free', 'free play', 'اللعب الحر']
+  ];
+  for (const [id, en, ar] of labels) {
+    assert.equal(I.levelLabel(id, 'en'), en, 'en ' + id);
+    assert.equal(strip(I.levelLabel(id, 'ar')), ar, 'ar ' + id);
+  }
+
+  // 4. deployBuilds & fleetHealth.builds: never throws when absent/empty, computes deltas & statuses.
+  assert.deepEqual(I.deployBuilds(null), []);
+  assert.deepEqual(I.deployBuilds({}), []);
+  assert.deepEqual(I.deployBuilds({ builds: [] }), []);
+  assert.deepEqual(I.fleetHealth({}, INFO).builds, []);
+
+  const buildKpis = {
+    totals: { sessions: 150, gameOpens: 300, errors: 5 },
+    games: [], levels: [], devices: { cores: [], memory: [], screen: [] },
+    builds: [
+      { build: 'cccc33339999', firstDay: '2026-10-15', lastDay: '2026-10-20', sessions: 60, opens: 120, smoothShare: 0.94, stallShare: 0.002, avgLoadMs: 420, p95LoadMs: 900, errors: 1, failRate: 0.0083, avgLcpMs: 1400, lcpGoodShare: 0.92, inpGoodShare: 0.95 },
+      { build: 'bbbb22228888', firstDay: '2026-10-08', lastDay: '2026-10-14', sessions: 50, opens: 100, smoothShare: 0.84, stallShare: 0.012, avgLoadMs: 950, p95LoadMs: 2100, errors: 3, failRate: 0.03, avgLcpMs: 2300, lcpGoodShare: 0.72, inpGoodShare: 0.80 },
+      { build: 'aaaa11117777', firstDay: '2026-10-01', lastDay: '2026-10-07', sessions: 40, opens: 80, smoothShare: 0.93, stallShare: 0.003, avgLoadMs: 500, p95LoadMs: 1100, errors: 1, failRate: 0.0125, avgLcpMs: 1700, lcpGoodShare: 0.88, inpGoodShare: 0.90 }
+    ]
+  };
+  const fh = I.fleetHealth(buildKpis, INFO);
+  assert.equal(fh.builds.length, 3);
+  assert.equal(fh.builds[0].shortBuild, 'cccc333');
+  assert.equal(fh.builds[0].status, 'improved');
+  assert.equal(fh.builds[0].smoothDelta, 0.1);
+  assert.equal(fh.builds[0].loadDeltaMs, -530);
+  assert.equal(fh.builds[0].lcpDeltaMs, -900);
+  assert.equal(fh.builds[1].shortBuild, 'bbbb222');
+  assert.equal(fh.builds[1].status, 'regressed');
+  assert.equal(fh.builds[1].smoothDelta, -0.09);
+  assert.equal(fh.builds[1].loadDeltaMs, 450);
+  assert.equal(fh.builds[1].lcpDeltaMs, 600);
+  assert.equal(fh.builds[2].status, 'baseline');
+  assert.equal(fh.builds[2].smoothDelta, null);
+
+  // 5. Real server answers (demo) carry builds with non-multiplied CWV sample counts.
+  const k30 = serverKpis[30];
+  assert.ok(Array.isArray(k30.builds) && k30.builds.length > 0 && k30.builds.length <= 8, 'kpis-30 has builds');
+  for (const b of k30.builds) {
+    assert.ok(b.lcpSamples <= b.sessions, b.build + ': session LCP count never multiplied by visits');
+    assert.ok(b.inpSamples <= b.sessions, b.build + ': session INP count never multiplied by visits');
+  }
+
+  // 6. Arabic RTL bidi hygiene for new deploy strings and functions.
+  for (const key of ['deploysTitle', 'deploysSub', 'deploysCwvCol', 'deploysStatusCol']) {
+    assert.ok(!/[<>≤≥]/.test(TEXT.ar[key]), 'AR ' + key + ' avoids mirrored </>');
+  }
+  for (const label of Object.values(TEXT.ar.deployStatus)) {
+    assert.ok(!/[<>≤≥]/.test(label), 'AR deployStatus avoids mirrored </>: ' + label);
+  }
+  assert.ok(TEXT.ar.deployLcpGood('<1%').includes(LRI + '<1%' + PDI), 'deployLcpGood isolates <1%');
+  assert.ok(TEXT.ar.deployInpGood('<1%').includes(LRI + '<1%' + PDI), 'deployInpGood isolates <1%');
+  assert.ok(TEXT.ar.deployDeltaSmooth(5).includes(LRI + '+5' + PDI), 'deployDeltaSmooth isolates signed pp');
+  assert.ok(TEXT.ar.deployDeltaSec(-0.4).includes(LRI + '-0.4' + PDI), 'deployDeltaSec isolates signed seconds');
 });

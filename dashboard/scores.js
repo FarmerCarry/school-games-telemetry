@@ -35,7 +35,7 @@ window.SG_SCORES = {
   'moto-madness': ['نجوم المضمار المنتهي بحسب الوقت', 'the stars of a finished track, by time'],
   'neon-slope': ['مسافة الجولة', 'the distance of the run'],
   'paint-grab': ['أكبر نسبة لُوّنت من الأرض', 'the largest share of the ground painted, in %'],
-  'pool-party': ['نجوم الضربة الخادعة الرابحة (محاولات أقل، نجوم أكثر)', 'the stars of a won trick shot (fewer tries, more stars)'],
+  'pool-party': ['عدد الكرات التي أدخلها الطفل في المباراة، وفي الضربة الخادعة نجوم المرحلة الرابحة (محاولات أقل، نجوم أكثر)', 'the balls the child pocketed in a match; in a won trick shot, the stars earned (fewer tries, more stars)'],
   'rail-rush': ['المسافة المقطوعة بالأمتار', 'the distance run, in metres'],
   'recess-kitchen': ['أهداف الطفل في المباراة الفردية', 'the child’s goals in a solo match'],
   'road-hopper': ['المسافة التي قفزها الطفل', 'how far the child hopped'],

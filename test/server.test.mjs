@@ -1003,6 +1003,12 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
       { day: '2026-10-20', opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300, avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, slowInputShare: 0, errors: { t: 0, x: 0, l: 0 }, build: 'src' },
       { day: '2026-10-21', opens: 1, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, slowInputShare: null, errors: { t: 1, x: 0, l: 0 }, build: '5c18c6d2d1c052ad' }
     ],
+    builds: [
+      { build: '5c18c6d2d1c052ad', firstDay: '2026-10-21', lastDay: '2026-10-21', sessions: 1, opens: 1, smoothShare: null, stallShare: null, frames: 0,
+        avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, errors: 1, failRate: 1, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null },
+      { build: 'src', firstDay: '2026-10-20', lastDay: '2026-10-20', sessions: 3, opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300,
+        avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, errors: 0, failRate: 0, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null }
+    ],
     games: [
       {
         slug: 'road-hopper', sessions: 3, opens: 3, closes: 3, engagedMinutes: 2.3, avgEngagedSecPerOpen: 46.7,

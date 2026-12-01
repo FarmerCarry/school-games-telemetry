@@ -17,9 +17,14 @@
       var pcs = R.pcRows(data.pcs);
       var sec = ctx.section(view, 'pcs-intro', T.tabs.pcs, T.introPcs);
       ctx.note(sec, T.findPc);
-      if (!ctx.failed(data.kpis) && data.kpis && data.kpis.perfDaily && data.kpis.perfDaily.length) {
+      if (!ctx.failed(data.kpis) && data.kpis) {
         var fh = I.fleetHealth(data.kpis);
-        ctx.perfTrendCharts(sec, data.kpis.perfDaily, 'pcs-perf', { deploys: fh.deploys });
+        if (data.kpis.perfDaily && data.kpis.perfDaily.length) {
+          ctx.perfTrendCharts(sec, data.kpis.perfDaily, 'pcs-perf', { deploys: fh.deploys });
+        }
+        if (fh.builds && fh.builds.length) {
+          renderDeploys(ctx, sec, fh.builds);
+        }
       }
       var tsec = ctx.section(view, 'pcs-table', T.pcsTable);
       var box = h('div', { class: 'card', id: 'pcs-card' }, tsec);
@@ -136,5 +141,104 @@
     });
     C.table(c.table, T.byType, [{ label: T.pcType }, { label: '' }, { label: T.playSessions, num: true }, { label: T.smooth, num: true },
       { label: T.loadTime, num: true }, { label: T.inputDelay, num: true }], typeRows);
+  }
+
+  var DEPLOY_ICON = {
+    improved: 'M12 19V5m0 0-5 5m5-5 5 5',
+    steady: 'M5 12h14',
+    regressed: 'M12 5v14m0 0-5-5m5 5 5-5',
+    baseline: 'M7 12h10'
+  };
+  // Compact Recent Deploys Quality Gate card: performance and Portal Web Vitals per build with delta vs prior build.
+  function renderDeploys(ctx, parent, builds) {
+    var T = ctx.t(), h = ctx.h, I = ctx.I, C = ctx.C;
+    var c = ctx.card(parent, 'deploys-card', T.deploysTitle, T.deploysSub, false);
+    c.root.classList.add('deploys-card');
+    var wrap = h('div', { class: 'table-wrap' }, c.chart);
+    var table = h('table', { class: 'data deploys' }, wrap);
+    h('caption', { class: 'sr-only' }, table, T.deploysTitle);
+    var cols = [T.buildCol, T.playSessions, T.smooth, T.loadTime, T.errorRate, T.deploysCwvCol, T.deploysStatusCol];
+    var hr = h('tr', null, h('thead', null, table));
+    cols.forEach(function (label, i) { h('th', { scope: 'col', class: i >= 1 && i <= 5 ? 'num' : null }, hr, label); });
+    var body = h('tbody', null, table);
+    var addDelta = function (parentEl, text, cls) {
+      h('span', { class: 'deploy-delta ' + cls }, parentEl, text);
+    };
+    builds.forEach(function (b) {
+      var tr = h('tr', { 'data-build': b.build, 'data-status': b.status }, body);
+      var th = h('th', { scope: 'row' }, tr);
+      h('span', { dir: 'ltr', class: 'build-hash', title: b.build }, th, b.shortBuild);
+      if (b.sessions < 5) { th.appendChild(document.createTextNode(' ')); ctx.sampleChip(th, T.lowSample, true); }
+      if (b.firstDay) {
+        var spanText = b.lastDay && b.lastDay !== b.firstDay
+          ? T.range(ctx.shortDay(b.firstDay), ctx.shortDay(b.lastDay))
+          : ctx.shortDay(b.firstDay);
+        h('span', { class: 'cell-sub' }, th, spanText);
+      }
+
+      // Play sessions + opens.
+      var tdSess = h('td', { class: 'num', 'data-label': cols[1] }, tr);
+      h('span', { dir: 'ltr' }, tdSess, I.int(b.sessions));
+      h('span', { class: 'cell-sub' }, tdSess, T.nOpens(b.opens));
+
+      // Smooth motion + delta vs prior build.
+      var smoothLvl = b.smoothShare != null && b.smoothShare < I.T.CHOPPY_SMOOTH
+        ? (b.smoothShare < I.PERF_T.CRIT_SMOOTH ? 'crit' : 'warn') : null;
+      var tdSmooth = h('td', { class: 'num' + (smoothLvl ? ' is-flagged is-' + (smoothLvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': cols[2] }, tr);
+      if (smoothLvl) h('span', { class: 'flag-dot is-' + (smoothLvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, tdSmooth);
+      var smoothText = I.pct(b.smoothShare);
+      h('span', { dir: C.isNumeric(smoothText) ? 'ltr' : null }, tdSmooth, smoothText);
+      if (b.smoothDelta != null) {
+        var spp = Math.round(b.smoothDelta * 100);
+        if (Math.abs(spp) >= 1) {
+          addDelta(tdSmooth, T.deployDeltaSmooth(spp), spp > 0 ? 'is-good' : spp <= -5 ? 'is-crit' : 'is-warn');
+        }
+      }
+
+      // Load time + p95 + delta vs prior build.
+      var loadLvl = b.avgLoadMs != null && b.avgLoadMs >= I.T.SLOW_LOAD_MS
+        ? (b.avgLoadMs >= I.PERF_T.CRIT_LOAD_MS ? 'crit' : 'warn') : null;
+      var tdLoad = h('td', { class: 'num' + (loadLvl ? ' is-flagged is-' + (loadLvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': cols[3] }, tr);
+      if (loadLvl) h('span', { class: 'flag-dot is-' + (loadLvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, tdLoad);
+      if (b.p95LoadMs != null) tdLoad.title = T.p95LoadTip(ctx.secondsText(b.p95LoadMs));
+      var loadText = ctx.secondsText(b.avgLoadMs);
+      h('span', { dir: C.isNumeric(loadText) ? 'ltr' : null }, tdLoad, loadText);
+      if (b.loadDeltaMs != null && Math.abs(b.loadDeltaMs) >= 100) {
+        addDelta(tdLoad, T.deployDeltaSec(b.loadDeltaMs / 1000), b.loadDeltaMs < 0 ? 'is-good' : b.loadDeltaMs >= 400 ? 'is-crit' : 'is-warn');
+      }
+      if (b.p95LoadMs != null) h('span', { class: 'cell-sub' }, tdLoad, T.p95LoadShort(ctx.secondsText(b.p95LoadMs)));
+
+      // Error rate + count.
+      var failLvl = b.opens >= I.T.FAIL_MIN_OPENS && b.failRate != null && b.failRate >= I.T.FAIL_RATE
+        ? (b.failRate >= I.PERF_T.CRIT_FAIL_RATE ? 'crit' : 'warn') : null;
+      var tdFail = h('td', { class: 'num' + (failLvl ? ' is-flagged is-' + (failLvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': cols[4] }, tr);
+      if (failLvl) h('span', { class: 'flag-dot is-' + (failLvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, tdFail);
+      var failText = I.pct(b.failRate);
+      h('span', { dir: C.isNumeric(failText) ? 'ltr' : null }, tdFail, failText);
+      if (b.errors > 0) h('span', { class: 'cell-sub' }, tdFail, I.int(b.errors));
+
+      // Portal LCP / INP + delta vs prior build.
+      var tdCwv = h('td', { class: 'num', 'data-label': cols[5] }, tr);
+      if (b.avgLcpMs != null || b.inpGoodShare != null) {
+        var lcpText = ctx.secondsText(b.avgLcpMs);
+        h('span', { dir: C.isNumeric(lcpText) ? 'ltr' : null }, tdCwv, lcpText);
+        if (b.lcpDeltaMs != null && Math.abs(b.lcpDeltaMs) >= 100) {
+          addDelta(tdCwv, T.deployDeltaSec(b.lcpDeltaMs / 1000), b.lcpDeltaMs < 0 ? 'is-good' : b.lcpDeltaMs >= 500 ? 'is-crit' : 'is-warn');
+        }
+        var cwvParts = [];
+        if (b.lcpGoodShare != null) cwvParts.push(T.deployLcpGood(I.pct(b.lcpGoodShare)));
+        if (b.inpGoodShare != null) cwvParts.push(T.deployInpGood(I.pct(b.inpGoodShare)));
+        if (cwvParts.length) h('span', { class: 'cell-sub' }, tdCwv, cwvParts.join(' · '));
+      } else {
+        h('span', { class: 'muted' }, tdCwv, '—');
+      }
+
+      // Status pill (icon + label, never colour alone).
+      var tdStatus = h('td', { class: 'deploy-status-cell', 'data-label': cols[6] }, tr);
+      var pill = h('span', { class: 'deploy-status is-' + b.status }, tdStatus);
+      var svg = C.s('svg', { viewBox: '0 0 24 24', class: 'deploy-status-icon', 'aria-hidden': 'true' }, pill);
+      C.s('path', { d: DEPLOY_ICON[b.status] || DEPLOY_ICON.baseline }, svg);
+      h('span', null, pill, T.deployStatus[b.status] || T.deployStatus.baseline);
+    });
   }
 }());

@@ -196,7 +196,12 @@
     }
     return out.join(' ');
   }
-  // Round ids are the games' own (Kit.stats.round): L3, w1-2, arena2, s4, endless, ...
+  // Round ids are the games' own (Kit.stats.round): L3, w1-2, w1L2, w1P, arena2, s4, vs-easy, cpu1, endless, ...
+  const VS_DIFF = {
+    easy: { en: 'easy match', ar: 'مباراة سهلة' },
+    medium: { en: 'medium match', ar: 'مباراة متوسطة' },
+    hard: { en: 'hard match', ar: 'مباراة صعبة' }
+  };
   function levelLabel(id, lang) {
     const ar = lang === 'ar';
     const raw = String(id);
@@ -206,11 +211,18 @@
     let m;
     if ((m = /^L(\d+)$/.exec(base))) return (ar ? 'المرحلة ' : 'level ') + m[1] + extra;
     if ((m = /^w(\d+)-(\d+)$/.exec(base))) return (ar ? 'العالم ' + m[1] + '، المرحلة ' + m[2] : 'world ' + m[1] + ', level ' + m[2]) + extra;
-    if ((m = /^stage-?(\d+)$/.exec(base))) return (ar ? 'المرحلة ' : 'stage ') + m[1] + extra;
+    if ((m = /^w(\d+)L(\d+)$/i.exec(base))) return (ar ? 'العالم ' + m[1] + '، المرحلة ' + m[2] : 'world ' + m[1] + ', level ' + m[2]) + extra;
+    if ((m = /^w(\d+)P$/i.exec(base))) return (ar ? 'ملعب العالم ' + m[1] : 'world ' + m[1] + ' playground') + extra;
+    if ((m = /^stage-?(\d+)$/i.exec(base))) return (ar ? 'المرحلة ' : 'stage ') + m[1] + extra;
     if ((m = /^arena-?(\d+)$/.exec(base))) return (ar ? 'الساحة ' : 'arena ') + m[1] + extra;
     if ((m = /^trick-?(\d+)$/.exec(base))) return (ar ? 'الخدعة ' : 'trick shot ') + m[1] + extra;
     if ((m = /^s(\d+)$/.exec(base))) return (ar ? 'اللوحة ' + iso(m[1] + '×' + m[1]) : m[1] + '×' + m[1] + ' board') + extra;
+    if ((m = /^vs-(easy|medium|hard)$/i.exec(base))) return VS_DIFF[m[1].toLowerCase()][ar ? 'ar' : 'en'] + extra;
+    if ((m = /^cpu(\d+)$/i.exec(base))) return (ar ? 'الخصم ' : 'opponent ') + m[1] + extra;
     if (base === 'endless') return (ar ? 'اللعب المتواصل' : 'endless mode') + extra;
+    if (base === 'heist') return (ar ? 'المهمة الكبرى' : 'the heist') + extra;
+    if (base === 'solo') return (ar ? 'اللعب الفردي' : 'solo match') + extra;
+    if (base === 'free') return (ar ? 'اللعب الحر' : 'free play') + extra;
     return ar ? 'جولة «' + FSI + raw + PDI + '»' : 'round “' + raw + '”';
   }
   // Processor, memory and screen buckets are "the largest bucket at or below the
@@ -262,9 +274,29 @@
   }
 
   // Levels most often left unfinished; a level's small-sample chip rests on its tries.
+  // Excludes local 2-player shared-PC rounds and open-ended/sandbox/clicker modes that never emit win/loss.
+  const DUO_ROUND_RE = /(?:^|[:_-])(?:duo|local|pvp|duel|2p)(?:$|[:_-])/i;
+  const OPEN_ENDED_ROUND_RE = /^(?:endless|free|creative|sandbox|main|place\d+|practice)$/i;
   function stuckLevels(kpis, minTries) {
     const min = minTries == null ? T.STUCK_MIN_TRIES : minTries;
-    const rows = list(kpis && kpis.levels).filter(shown).map(l => {
+    const openEndedGames = new Set();
+    for (const g of list(kpis && kpis.games).filter(shown)) {
+      const gc = (g.rounds && g.rounds.codes) || {};
+      if (((num(gc.w) || 0) + (num(gc.l) || 0)) === 0 && ((num(gc.d) || 0) + (num(gc.e) || 0)) > 0) {
+        openEndedGames.add(g.slug);
+      }
+    }
+    const rows = list(kpis && kpis.levels).filter(shown).filter(l => {
+      const idStr = String(l.id || '');
+      if (DUO_ROUND_RE.test(idStr)) return false;
+      const lc = l.codes || {};
+      const wl = (num(lc.w) || 0) + (num(lc.l) || 0);
+      if (wl === 0) {
+        const de = (num(lc.d) || 0) + (num(lc.e) || 0);
+        if (de > 0 || OPEN_ENDED_ROUND_RE.test(idStr) || openEndedGames.has(l.slug)) return false;
+      }
+      return true;
+    }).map(l => {
       const starts = num(l.starts) || 0, quits = num(l.codes && l.codes.q) || 0;
       return { slug: l.slug, id: l.id, starts, quits, rate: starts ? quits / starts : null, sessions: num(l.sessions) || 0,
         small: small(starts) };
@@ -468,11 +500,17 @@
     return LOAD_EDGES[5];
   }
 
-  // Portal Core Web Vitals + Light Mode adoption summary with Google CWV status ratings.
+  // Portal Core Web Vitals + Light Mode adoption summary with Google CWV 75th-percentile share ratings.
   function portalVitals(kpis) {
     const pv = kpis && kpis.portalVitals && typeof kpis.portalVitals === 'object' ? kpis.portalVitals : null;
     const samples = pv ? num(pv.samples) || 0 : 0;
     const rate = (v, good, poor) => v === null ? null : v <= good ? 'good' : v <= poor ? 'warn' : 'poor';
+    const shareRating = (goodShare, poorShare, avgVal, goodMax, warnMax) => {
+      if (typeof goodShare === 'number' && typeof poorShare === 'number') {
+        return goodShare >= 0.75 ? 'good' : poorShare >= 0.25 ? 'poor' : 'warn';
+      }
+      return rate(avgVal, goodMax, warnMax);
+    };
     if (!pv || samples <= 0) {
       return {
         samples: 0,
@@ -484,14 +522,63 @@
       };
     }
     const avgLcpMs = num(pv.avgLcpMs), avgInpMs = num(pv.avgInpMs), avgCls = num(pv.avgCls), avgFcpMs = num(pv.avgFcpMs);
+    const lcpGoodShare = num(pv.lcpGoodShare), lcpPoorShare = num(pv.lcpPoorShare);
+    const inpGoodShare = num(pv.inpGoodShare), inpPoorShare = num(pv.inpPoorShare);
+    const clsGoodShare = num(pv.clsGoodShare), clsPoorShare = num(pv.clsPoorShare);
     return {
       samples,
-      avgLcpMs, lcpRating: rate(avgLcpMs, 2500, 4000), lcpGoodShare: num(pv.lcpGoodShare), lcpPoorShare: num(pv.lcpPoorShare),
-      avgInpMs, inpRating: rate(avgInpMs, 200, 500), inpGoodShare: num(pv.inpGoodShare), inpPoorShare: num(pv.inpPoorShare),
-      avgCls, clsRating: rate(avgCls, 0.1, 0.25), clsGoodShare: num(pv.clsGoodShare), clsPoorShare: num(pv.clsPoorShare),
+      avgLcpMs, lcpRating: shareRating(lcpGoodShare, lcpPoorShare, avgLcpMs, 2500, 4000), lcpGoodShare, lcpPoorShare,
+      avgInpMs, inpRating: shareRating(inpGoodShare, inpPoorShare, avgInpMs, 200, 500), inpGoodShare, inpPoorShare,
+      avgCls, clsRating: shareRating(clsGoodShare, clsPoorShare, avgCls, 0.1, 0.25), clsGoodShare, clsPoorShare,
       avgFcpMs, fcpRating: rate(avgFcpMs, 1800, 3000),
       lightModeShare: num(pv.lightModeShare), lightSessions: num(pv.lightSessions) || 0
     };
+  }
+
+  // Per-deploy build quality summary with delta vs prior build (newest-first).
+  function deployBuilds(kpis) {
+    const raw = list(kpis && kpis.builds).filter(b => b && typeof b === 'object' && typeof b.build === 'string' && b.build);
+    return raw.map((b, i) => {
+      const prev = raw[i + 1] || null;
+      const sessions = num(b.sessions) || 0, opens = num(b.opens) || 0;
+      const smoothShare = num(b.smoothShare), stallShare = num(b.stallShare);
+      const avgLoadMs = num(b.avgLoadMs);
+      const rawLb = list(b.loadBuckets);
+      const loadBuckets = rawLb.length >= 5 ? [0, 1, 2, 3, 4].map(j => num(rawLb[j]) || 0) : [0, 0, 0, 0, 0];
+      const p95 = num(b.p95LoadMs) ?? p95LoadMs(loadBuckets);
+      const errors = num(b.errors) || 0;
+      const failRate = num(b.failRate) ?? (opens ? errors / opens : null);
+      const avgLcpMs = num(b.avgLcpMs), lcpGoodShare = num(b.lcpGoodShare), inpGoodShare = num(b.inpGoodShare);
+      const prevSmooth = prev ? num(prev.smoothShare) : null;
+      const prevLoad = prev ? num(prev.avgLoadMs) : null;
+      const prevLcp = prev ? num(prev.avgLcpMs) : null;
+      const smoothDelta = prev && smoothShare !== null && prevSmooth !== null
+        ? Math.round((smoothShare - prevSmooth) * 10000) / 10000 : null;
+      const loadDeltaMs = prev && avgLoadMs !== null && prevLoad !== null ? Math.round(avgLoadMs - prevLoad) : null;
+      const lcpDeltaMs = prev && avgLcpMs !== null && prevLcp !== null ? Math.round(avgLcpMs - prevLcp) : null;
+      let status = 'baseline';
+      if (prev) {
+        const regressed = (smoothDelta !== null && Math.round(smoothDelta * 100) <= -5) ||
+          (loadDeltaMs !== null && loadDeltaMs >= 400) ||
+          (lcpDeltaMs !== null && lcpDeltaMs >= 500);
+        const improved = (smoothDelta !== null && Math.round(smoothDelta * 100) >= 3) ||
+          (loadDeltaMs !== null && loadDeltaMs <= -250) ||
+          (lcpDeltaMs !== null && lcpDeltaMs <= -300);
+        status = regressed ? 'regressed' : improved ? 'improved' : 'steady';
+      }
+      return {
+        build: b.build,
+        shortBuild: b.build.slice(0, 7),
+        firstDay: typeof b.firstDay === 'string' ? b.firstDay : '',
+        lastDay: typeof b.lastDay === 'string' ? b.lastDay : '',
+        sessions, opens,
+        smoothShare, stallShare,
+        avgLoadMs, p95LoadMs: p95,
+        errors, failRate,
+        avgLcpMs, lcpGoodShare, inpGoodShare,
+        smoothDelta, loadDeltaMs, lcpDeltaMs, status
+      };
+    });
   }
 
   // Quality scorecard per game: organic (non-Surprise) avg time, bounce <25s, stay >=2m,
@@ -663,7 +750,8 @@
       engines: { webgl: finish(webgl), canvas2d: finish(canvas2d) },
       deltas: pr.fleet,
       regressions: pr.rows,
-      deploys
+      deploys,
+      builds: deployBuilds(kpis)
     };
   }
 
@@ -963,7 +1051,7 @@
   return Object.freeze({
     T, PERF_T, KIND_ORDER, shown, small, researchInsights,
     int, decimal, short, pct, duration, seconds, arWord, arTimes, enTimes,
-    catalogName, levelLabel, deviceLabel, p95LoadMs, portalVitals,
+    catalogName, levelLabel, deviceLabel, p95LoadMs, portalVitals, deployBuilds,
     favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, perfRegressions, scorecard, pcHealth, fleetHealth, insights
   });
 }));
