@@ -1,7 +1,7 @@
 // What the score means in each game that passes one to Kit.stats.end(result, score):
 // [Arabic, English], each completing «النتيجة هنا هي …» / "The score here is …".
 // Written by hand from the games' own code; a score is only comparable within one game.
-// All 53 single-player score-reporting games are listed (all 58 except critter-mart,
+// All 58 single-player score-reporting games are listed (all 63 except critter-mart,
 // pizza-clicker, tank-splat, connect-four and tic-tac-toe).
 window.SG_SCORES = {
   'air-hockey': ['أهداف الطفل في المباراة', 'the child’s goals in the match'],
@@ -15,8 +15,10 @@ window.SG_SCORES = {
   'bubble-bop': ['نجوم المرحلة المنتهية (من 1 إلى 3)، وفي جولات الحفلة النقاط', 'the stars of a finished level (1 to 3); in the party rounds, the points'],
   'cake-guards': ['نجوم المرحلة الرابحة (من 1 إلى 3)، وإلا فعدد الموجات التي صُدّت', 'the stars of a won level (1 to 3); otherwise the waves held back'],
   'candy-rope': ['النجوم التي جُمعت في المرحلة المنتهية (من 0 إلى 3)', 'the stars collected in a finished level (0 to 3)'],
+  'cannon-buckets': ['نجوم المرحلة المنتهية (من 1 إلى 3)، وفي التحدي المتواصل النقاط', 'the stars of a finished stage (1 to 3); in endless mode, the points'],
   'chaos-island': ['نجوم الجولة الفردية (من 0 إلى 3)، وفي اللعب المتواصل عدد الجولات التي صمد فيها', 'the stars of a solo match (0 to 3); in endless mode, the rounds survived'],
   'cloud-hop': ['نجوم المرحلة الفائزة (من 1 إلى 3)، وعند الخسارة أو في اللعب المتواصل الارتفاع بالأمتار', 'the stars of a won level (1 to 3); on a loss or in endless mode, the height in metres'],
+  'crab-volley': ['أهداف الطفل في المباراة الفردية', 'the child’s points in a solo match'],
   'desk-karts': ['نقاط السباق الفردي', 'the points of a solo race'],
   'dino-3d': ['نجوم المرحلة الفائزة (من 1 إلى 3) أو البيض المجموع عند الخسارة، وفي اللعب المتواصل المسافة بالأمتار', 'the stars of a won level (1 to 3) or eggs collected on a loss; in endless mode, the distance in metres'],
   'drift-king': ['المسافة المقطوعة مع مكافأة الانزلاق', 'the distance driven plus the drift bonus'],
@@ -29,12 +31,15 @@ window.SG_SCORES = {
   'keyboard-obby': ['نجوم المرحلة المنتهية (من 1 إلى 3)', 'the stars of a finished stage (1 to 3)'],
   'lucky-lake': ['عدد الأسماك التي اصطادها الطفل في الرحلة', 'the fish caught on the trip'],
   'magic-crayon': ['نجوم المرحلة المنتهية (من 0 إلى 3)', 'the stars of a finished level (0 to 3)'],
+  'magnet-mayhem': ['نقاط الساحة الفردية', 'the points of a solo arena match'],
   'math-gates': ['حجم الفريق عند خط النهاية (أو عند التوقف)', 'the crowd size at the finish (or when stopped)'],
   'maze-dash': ['نجوم المرحلة المنتهية (من 0 إلى 3)، وفي التسلق المتواصل الارتفاع والنقاط', 'the stars of a finished level (0 to 3); in the endless climb, the height and the dots'],
   'merge-2048': ['نقاط اللعبة', 'the points of the game'],
   'moto-madness': ['نجوم المضمار المنتهي بحسب الوقت', 'the stars of a finished track, by time'],
   'neon-slope': ['مسافة الجولة', 'the distance of the run'],
   'paint-grab': ['أكبر نسبة لُوّنت من الأرض', 'the largest share of the ground painted, in %'],
+  'pancake-flip': ['نقاط الطلبية أو ارتفاع البرج', 'the points of the order or sky-stack run'],
+  'paper-glider': ['المسافة المقطوعة بالأمتار', 'the flight distance, in metres'],
   'pool-party': ['عدد الكرات التي أدخلها الطفل في المباراة، وفي الضربة الخادعة نجوم المرحلة الرابحة (محاولات أقل، نجوم أكثر)', 'the balls the child pocketed in a match; in a won trick shot, the stars earned (fewer tries, more stars)'],
   'rail-rush': ['المسافة المقطوعة بالأمتار', 'the distance run, in metres'],
   'recess-kitchen': ['أهداف الطفل في المباراة الفردية', 'the child’s goals in a solo match'],

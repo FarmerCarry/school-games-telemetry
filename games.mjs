@@ -6,7 +6,7 @@
 // When a game is added to the site, add its slug here too, in alphabetical order,
 // and run `node dashboard/make-names.mjs` so `dashboard/names.js` stays in sync.
 // Until you do, that game's events are ignored and the rest of the batch is kept.
-// The list is all 58 games in js/catalog.js.
+// The list is all 63 games in js/catalog.js.
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 export const GAME_SLUGS = [
@@ -21,9 +21,11 @@ export const GAME_SLUGS = [
   'bubble-bop',
   'cake-guards',
   'candy-rope',
+  'cannon-buckets',
   'chaos-island',
   'cloud-hop',
   'connect-four',
+  'crab-volley',
   'critter-mart',
   'desk-karts',
   'dino-3d',
@@ -37,12 +39,15 @@ export const GAME_SLUGS = [
   'keyboard-obby',
   'lucky-lake',
   'magic-crayon',
+  'magnet-mayhem',
   'math-gates',
   'maze-dash',
   'merge-2048',
   'moto-madness',
   'neon-slope',
   'paint-grab',
+  'pancake-flip',
+  'paper-glider',
   'pizza-clicker',
   'pool-party',
   'rail-rush',
