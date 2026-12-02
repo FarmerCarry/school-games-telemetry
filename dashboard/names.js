@@ -95,7 +95,7 @@ window.SG_GAME_INFO = {
   "merge-2048": {"cats":["puzzle"],"players":1,"input":"keyboard","dda":0,"track":0,"tutorial":0,"webgl":0},
   "moto-madness": {"cats":["racing"],"players":1,"input":"keyboard","dda":0,"track":0,"tutorial":1,"webgl":0},
   "neon-slope": {"cats":["running","arcade"],"players":1,"input":"keyboard","dda":0,"track":0,"tutorial":1,"webgl":1},
-  "paint-grab": {"cats":["battle"],"players":1,"input":"mixed","dda":0,"track":0,"tutorial":1,"webgl":0},
+  "paint-grab": {"cats":["battle"],"players":1,"input":"mixed","dda":1,"track":0,"tutorial":1,"webgl":0},
   "pizza-clicker": {"cats":["idle"],"players":1,"input":"one-button","dda":0,"track":0,"tutorial":1,"webgl":0},
   "pool-party": {"cats":["sports","two-player"],"players":2,"input":"pointer","dda":1,"track":1,"tutorial":1,"webgl":0},
   "rail-rush": {"cats":["running"],"players":1,"input":"keyboard","dda":0,"track":0,"tutorial":1,"webgl":1},

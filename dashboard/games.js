@@ -29,6 +29,7 @@
       ctx.sentences(box, I.researchInsights(gameFacts(ctx, rows), { lang: ctx.lang(), name: ctx.gameName, weekday: ctx.weekdayName }));
       // Quality scorecard sits ABOVE the 58-game grid so regressions and slow games jump out first.
       scorecard(ctx, view, k);
+      duoSection(ctx, view, k);
       var sec = ctx.section(view, 'games-list', T.backToGames);
       var tools = h('div', { class: 'list-tools' }, sec);
       var by = ctx.choice(tools, 'gamesBy', [{ value: 'minutes', text: T.byMinutes }, { value: 'opens', text: T.byOpens }, { value: 'name', text: T.byName }], 'minutes', T.sortBy);
@@ -133,6 +134,43 @@
     ctx.moreButton(foot, 'scorecard', rows.length, null, 15);
   }
 
+  // Two-player shared-PC play split: local 2-player rounds, share of rounds, rounds per open, and organic play length.
+  function duoSection(ctx, parent, k) {
+    var T = ctx.t(), h = ctx.h, I = ctx.I, C = ctx.C;
+    var duo = I.duoSummary(k);
+    if (!duo.rows.length) return;
+    var sec = ctx.section(parent, 'games-duo', T.duoTitle, T.duoSub);
+    var box = h('div', { class: 'card duo-card', id: 'duo-card' }, sec);
+    h('p', { class: 'note duo-summary' }, box, T.duoSummaryNote(duo.totalDuoRounds, duo.gamesWithDuo));
+    var wrap = h('div', { class: 'table-wrap' }, box);
+    var table = h('table', { class: 'data duo-table' }, wrap);
+    h('caption', { class: 'sr-only' }, table, T.duoTitle);
+    var labels = [T.game, T.duoRoundsCol, T.duoShareCol, T.duoPerOpenCol, T.orgAvgCol, T.stay2mCol];
+    var hr = h('tr', null, h('thead', null, table));
+    labels.forEach(function (label, i) { h('th', { scope: 'col', class: i ? 'num' : null }, hr, label); });
+    var body = h('tbody', null, table);
+    ctx.top('duo', duo.rows, 10).forEach(function (r) {
+      var tr = h('tr', { 'data-slug': r.slug }, body);
+      var th = h('th', { scope: 'row' }, tr);
+      ctx.link(th, '#/game/' + encodeURIComponent(r.slug), ctx.gameName(r.slug), 'game-link');
+      var cells = [
+        I.int(r.duoRounds),
+        I.pct(r.duoShare),
+        r.duoPerOpen == null ? '—' : I.short(r.duoPerOpen),
+        r.orgAvgSec == null ? '—' : T.secondsValue(I.short(r.orgAvgSec)),
+        I.pct(r.stay2m)
+      ];
+      cells.forEach(function (val, i) {
+        var td = h('td', { class: 'num', 'data-label': labels[i + 1] }, tr);
+        h('span', { dir: C.isNumeric(val) ? 'ltr' : null }, td, val);
+      });
+    });
+    if (duo.rows.length > 10) {
+      var foot = h('div', { class: 'card-foot' }, box);
+      ctx.moreButton(foot, 'duo', duo.rows.length, null, 10);
+    }
+  }
+
   // The facts the Games sentences are built from (insights.js researchInsights).
   function gameFacts(ctx, rows) {
     var R = ctx.R;
@@ -229,6 +267,11 @@
     }
     if (g.organic && has(g.organic.stay2mRate)) {
       ctx.tile(box, 'stay2m', T.stay2mCol, I.pct(g.organic.stay2mRate), '', T.stay2mHint, g.organic.stay2mRate);
+    }
+    if ((g.duoRounds || 0) > 0) {
+      var duoStarts = g.rounds && g.rounds.starts ? g.rounds.starts : 0;
+      var duoShare = duoStarts ? g.duoRounds / duoStarts : null;
+      ctx.tile(box, 'duoRounds', T.duoTileTitle, I.int(g.duoRounds), '', duoShare == null ? T.duoTileHintFallback : T.duoTileHint(I.pct(duoShare)), g.duoRounds);
     }
     // Opened before: the opens on a browser that had opened the game before.
     var back = I.returning({ games: [g] }, 1).rows[0];

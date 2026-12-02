@@ -620,6 +620,28 @@
     return { rows };
   }
 
+  // Two-player shared-PC play summary across games that recorded local 2-player rounds.
+  function duoSummary(kpis) {
+    let totalDuoRounds = 0;
+    const rows = list(kpis && kpis.games).filter(shown).map(g => {
+      const duoRounds = num(g.duoRounds) || 0;
+      if (duoRounds <= 0) return null;
+      const starts = num(g.rounds && g.rounds.starts) || 0;
+      const opens = opensOf(g);
+      const org = g.organic || {};
+      totalDuoRounds += duoRounds;
+      return {
+        slug: g.slug, duoRounds, starts, opens,
+        duoShare: starts ? duoRounds / starts : null,
+        duoPerOpen: opens ? duoRounds / opens : null,
+        orgAvgSec: num(org.avgSec),
+        stay2m: num(org.stay2mRate)
+      };
+    }).filter(Boolean)
+      .sort((a, b) => b.duoRounds - a.duoRounds || b.opens - a.opens || cmp(a.slug, b.slug));
+    return { totalDuoRounds, gamesWithDuo: rows.length, rows };
+  }
+
   // Input delay: clicks and key presses answered in 50 ms or more (il buckets 4 and 5).
   const slowInput = il => { const total = sum(il); return total ? ((num(il[4]) || 0) + (num(il[5]) || 0)) / total : null; };
 
@@ -1052,6 +1074,6 @@
     T, PERF_T, KIND_ORDER, shown, small, researchInsights,
     int, decimal, short, pct, duration, seconds, arWord, arTimes, enTimes,
     catalogName, levelLabel, deviceLabel, p95LoadMs, portalVitals, deployBuilds,
-    favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, perfRegressions, scorecard, pcHealth, fleetHealth, insights
+    favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, perfRegressions, scorecard, duoSummary, pcHealth, fleetHealth, insights
   });
 }));

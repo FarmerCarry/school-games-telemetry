@@ -952,3 +952,60 @@ test('p75 share CWV ratings, stuckLevels false-positive filtering, expanded leve
   assert.ok(TEXT.ar.deployDeltaSmooth(5).includes(LRI + '+5' + PDI), 'deployDeltaSmooth isolates signed pp');
   assert.ok(TEXT.ar.deployDeltaSec(-0.4).includes(LRI + '-0.4' + PDI), 'deployDeltaSec isolates signed seconds');
 });
+
+test('duoSummary: 2-player shared-PC split sorting, metrics, null safety, demo parity, and Arabic RTL hygiene', () => {
+  const LRI = '\u2066', PDI = '\u2069';
+
+  // 1. Null / empty / missing / suppressed inputs never throw.
+  assert.deepEqual(I.duoSummary(null), { totalDuoRounds: 0, gamesWithDuo: 0, rows: [] });
+  assert.deepEqual(I.duoSummary({}), { totalDuoRounds: 0, gamesWithDuo: 0, rows: [] });
+  assert.deepEqual(I.duoSummary({ games: [{ slug: 'x', duoRounds: 0 }, { slug: 'y', suppressed: true, duoRounds: 10 }] }),
+    { totalDuoRounds: 0, gamesWithDuo: 0, rows: [] });
+
+  // 2. Deterministic sorting: duoRounds DESC, opens DESC, slug ASC; exact field calculations.
+  const kpis = {
+    games: [
+      { ...game('zeta', { opens: 50, starts: 100, organic: { opens: 45, avgSec: 210, bounce25Rate: 0.05, stay2mRate: 0.72 } }), duoRounds: 40 },
+      { ...game('alpha', { opens: 50, starts: 80, organic: { opens: 48, avgSec: 185, bounce25Rate: 0.08, stay2mRate: 0.65 } }), duoRounds: 40 },
+      { ...game('beta', { opens: 75, starts: 100, organic: { opens: 70, avgSec: 260, bounce25Rate: 0.02, stay2mRate: 0.84 } }), duoRounds: 40 },
+      { ...game('gamma', { opens: 30, starts: 0, organic: null }), duoRounds: 90 },
+      { ...game('solo-only', { opens: 90, starts: 200 }), duoRounds: 0 },
+      { slug: 'missing-opens', opens: 0, rounds: { starts: 10 }, duoRounds: 5 }
+    ]
+  };
+  const d = I.duoSummary(kpis);
+  assert.equal(d.totalDuoRounds, 215);
+  assert.equal(d.gamesWithDuo, 5);
+  assert.deepEqual(d.rows.map(r => r.slug), ['gamma', 'beta', 'alpha', 'zeta', 'missing-opens']);
+  assert.deepEqual(d.rows[1], {
+    slug: 'beta', duoRounds: 40, starts: 100, opens: 75,
+    duoShare: 0.4, duoPerOpen: 40 / 75, orgAvgSec: 260, stay2m: 0.84
+  });
+  assert.equal(d.rows[0].duoShare, null, '0 starts -> null duoShare');
+  assert.equal(d.rows[0].duoPerOpen, 3);
+  assert.equal(d.rows[4].duoPerOpen, null, '0 opens -> null duoPerOpen');
+  assert.equal(d.rows[4].orgAvgSec, null);
+  assert.equal(d.rows[4].stay2m, null);
+  // Reverse input order yields identical result.
+  assert.deepEqual(I.duoSummary({ games: kpis.games.slice().reverse() }), d);
+
+  // 3. Real server demo data (kpis-30.json) populates duoSummary cleanly.
+  const demoDuo = I.duoSummary(serverKpis[30]);
+  assert.ok(demoDuo.gamesWithDuo >= 3, 'demo kpis-30 has 2-player games');
+  assert.ok(demoDuo.totalDuoRounds > 0);
+  for (const r of demoDuo.rows) {
+    assert.ok(r.duoRounds > 0 && r.starts >= r.duoRounds && r.duoShare > 0 && r.duoShare <= 1);
+  }
+
+  // 4. Arabic RTL bidi hygiene & number agreement for duo strings.
+  for (const key of ['duoTitle', 'duoSub', 'duoRoundsCol', 'duoShareCol', 'duoPerOpenCol', 'duoTileTitle', 'duoTileHintFallback']) {
+    assert.ok(!/[<>≤≥]/.test(TEXT.ar[key]), 'AR ' + key + ' avoids mirrored </>');
+    assert.ok(!ARABIC_INDIC_DIGITS.test(TEXT.ar[key]), 'AR ' + key + ' uses Western digits');
+  }
+  assert.ok(TEXT.ar.duoTileHint('<1%').includes(LRI + '<1%' + PDI), 'duoTileHint isolates <1%');
+  assert.equal(TEXT.en.duoSummaryNote(1, 1), '1 two-player round across 1 game.');
+  assert.equal(TEXT.en.duoSummaryNote(669, 3), '669 two-player rounds across 3 games.');
+  assert.equal(TEXT.ar.duoSummaryNote(1, 1), 'جولة ثنائية واحدة عبر لعبة واحدة.');
+  assert.equal(TEXT.ar.duoSummaryNote(2, 2), 'جولتان ثنائيتان عبر لعبتين.');
+  assert.equal(TEXT.ar.duoSummaryNote(669, 3), '669 جولة ثنائية عبر 3 ألعاب.');
+});
