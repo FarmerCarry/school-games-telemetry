@@ -1,7 +1,7 @@
 // What the score means in each game that passes one to Kit.stats.end(result, score):
 // [Arabic, English], each completing «النتيجة هنا هي …» / "The score here is …".
 // Written by hand from the games' own code; a score is only comparable within one game.
-// All 59 single-player score-reporting games are listed (all 64 except critter-mart,
+// All 60 single-player score-reporting games are listed (all 65 except critter-mart,
 // pizza-clicker, tank-splat, connect-four and tic-tac-toe).
 window.SG_SCORES = {
   'air-hockey': ['أهداف الطفل في المباراة', 'the child’s goals in the match'],
@@ -41,6 +41,7 @@ window.SG_SCORES = {
   'paint-grab': ['أكبر نسبة لُوّنت من الأرض', 'the largest share of the ground painted, in %'],
   'pancake-flip': ['نقاط الطلبية أو ارتفاع البرج', 'the points of the order or sky-stack run'],
   'paper-glider': ['المسافة المقطوعة بالأمتار', 'the flight distance, in metres'],
+  'penalty-cup': ['نقاط مباراة الترجيح أو تحدّي الصمود', 'the points of the shootout match or survival run'],
   'pool-party': ['عدد الكرات التي أدخلها الطفل في المباراة، وفي الضربة الخادعة نجوم المرحلة الرابحة (محاولات أقل، نجوم أكثر)', 'the balls the child pocketed in a match; in a won trick shot, the stars earned (fewer tries, more stars)'],
   'rail-rush': ['المسافة المقطوعة بالأمتار', 'the distance run, in metres'],
   'recess-kitchen': ['أهداف الطفل في المباراة الفردية', 'the child’s goals in a solo match'],
