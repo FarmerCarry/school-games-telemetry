@@ -1,7 +1,7 @@
 // What the score means in each game that passes one to Kit.stats.end(result, score):
 // [Arabic, English], each completing «النتيجة هنا هي …» / "The score here is …".
 // Written by hand from the games' own code; a score is only comparable within one game.
-// All 58 single-player score-reporting games are listed (all 63 except critter-mart,
+// All 59 single-player score-reporting games are listed (all 64 except critter-mart,
 // pizza-clicker, tank-splat, connect-four and tic-tac-toe).
 window.SG_SCORES = {
   'air-hockey': ['أهداف الطفل في المباراة', 'the child’s goals in the match'],
@@ -24,6 +24,7 @@ window.SG_SCORES = {
   'drift-king': ['المسافة المقطوعة مع مكافأة الانزلاق', 'the distance driven plus the drift bonus'],
   'egg-rush': ['نجوم السباق الفردي المنتهي (من 1 إلى 3)', 'the stars of a finished solo race (1 to 3)'],
   'fire-and-ice': ['نجوم المرحلة المنتهية', 'the stars of a finished level'],
+  'free-kick': ['نقاط مرحلة البطولة أو تحدّي السلسلة', 'the points of the Cup stage or streak run'],
   'frog-pinball': ['نقاط الجولة', 'the points of the round'],
   'hoop-heads': ['نقاط الطفل في المباراة', 'the child’s points in the match'],
   'juicy-drop': ['نقاط دمج الفواكه في الجولة', 'the fruit-merge points of the round'],
