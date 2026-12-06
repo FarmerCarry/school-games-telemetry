@@ -394,10 +394,11 @@ test('every write, pre-read, roll, admin read and purge finds its rows by key: n
 // The research files' columns, in the order §F.6 of the spec pins (the dashboard's dictionary.js lists the same).
 const SPEC_COLUMNS = {
   sessions: 'session, pc, wire_version, day, weekday, start_time, minute_of_day, start_utc, clock_source, mode, build, ' +
-    'cores, memory_gb, screen, games_opened, rounds, engaged_s, end_t_s, end_reason, timer_minutes, timer_ended',
+    'cores, memory_gb, screen, games_opened, rounds, engaged_s, end_t_s, end_reason, timer_minutes, timer_ended, ' +
+    'lcp_ms, inp_ms, cls_x1000, fcp_ms, gfx_light',
   visits: 'session, visit, day, open_time, open_s, close_s, open_seconds, engaged_s, game, source, plays_before, ' +
     'plays_before_bucket, favourite_at_open, load_ms, error, rounds_started, rounds_ended, tutorial, hearts_on, hearts_off, il_lt8, il_lt16, il_lt33, ' +
-    'il_lt50, il_lt100, il_ge100, frames_smooth, frames_ok, frames_choppy, frames_stall, closed, previous_game, next_game',
+    'il_lt50, il_lt100, il_ge100, frames_smooth, frames_ok, frames_choppy, frames_stall, closed, previous_game, next_game, err_sub',
   rounds: 'session, visit, round, pc, day, weekday, time, start_s, minutes_into_session, game, level, outcome, ' +
     'previous_outcome, two_player, replay_in_session, engaged_ms, wall_ms, score, tier_start, tier_end, dda_level, hits, misses, accuracy, ' +
     'rt_lt300, rt_lt500, rt_lt800, rt_lt1200, rt_lt2000, rt_ge2000, rt_mean_ms, rt_n, inputs, inputs_per_min, idle_lapses, pauses',
@@ -405,7 +406,7 @@ const SPEC_COLUMNS = {
   daily_games: 'day, clock, game, sessions, opens, minutes, starts, ends, wins, losses, draws, ends_neutral, quits, hearts_on, hearts_off, ' +
     'avg_tier, accuracy',
   pcs: 'pc, pc_label, first_day, last_day, days, time_zone, build, cores, memory_gb, screen, sessions, minutes, smooth_share, ' +
-    'stall_share, avg_load_ms, slow_input_share, failures'
+    'stall_share, avg_load_ms, slow_input_share, failures, ld_lt250, ld_lt500, ld_lt1000, ld_lt2500, ld_ge2500, p95_load_ms'
 };
 
 test('the research files have exactly the columns the spec pins, in its order', async () => {
@@ -448,7 +449,7 @@ test('no value of a research file can hold a comma, a quote or a line break: eve
 });
 
 test('simulate.mjs: one school in Riyadh at the sink\'s cadence, on the current portal (no accounts) and a few old PCs, with late batches', async () => {
-  const { history } = await import('../simulate.mjs');
+  const { history, DDA_GAMES } = await import('../simulate.mjs');
   const now = Date.parse('2026-10-22T12:00:00Z'), options = { days: 21, sessions: 200, seed: 2, now };
   const list = [...history(options)];
   assert.equal(JSON.stringify([...history(options)].slice(0, 50)), JSON.stringify(list.slice(0, 50)), 'the same seed, the same batches');
@@ -472,8 +473,8 @@ test('simulate.mjs: one school in Riyadh at the sink\'s cadence, on the current 
     }
     for (const e of batch.ev) {
       kinds.add(batch.v + e[0] + (e[0] === 're' && e[batch.v === 3 ? 6 : 4] === 'local' ? ':duo' : ''));
-      // Only the three DDA games report a DDA level.
-      if (batch.v === 3 && e[0] === 're' && e[13]) assert.equal(e[13][6] >= 0, ['bubble-bop', 'dino-3d', 'road-hopper'].includes(e[4]), e[4]);
+      // Only DDA games report a DDA level.
+      if (batch.v === 3 && e[0] === 're' && e[13]) assert.equal(e[13][6] >= 0, DDA_GAMES.has(e[4]), e[4]);
     }
   }
   const all = [...sessions.values()], v3 = all.filter(s => s.v === 3);

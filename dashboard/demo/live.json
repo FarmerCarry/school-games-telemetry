@@ -1,1 +1,1 @@
-{"v":1,"windowSec":300,"minSessions":0,"total":{"sessions":8},"pcs":8,"games":[{"slug":"maze-dash","sessions":1},{"slug":"merge-2048","sessions":1},{"slug":"tic-tac-toe","sessions":2}],"clock":{"tz":"Asia/Riyadh","source":"pcs","offsetMin":180,"today":"2026-10-27"}}
+{"v":1,"windowSec":300,"minSessions":0,"total":{"sessions":7},"pcs":7,"games":[{"slug":"cannon-buckets","sessions":1},{"slug":"pizza-clicker","sessions":1},{"slug":"seek-zoom","sessions":1}],"clock":{"tz":"Asia/Riyadh","source":"pcs","offsetMin":180,"today":"2026-10-27"}}

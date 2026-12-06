@@ -33,9 +33,22 @@ const OUTCOME = c => `CASE ${c} WHEN 'w' THEN 'win' WHEN 'l' THEN 'loss' WHEN 'd
 const RT = ['rt_lt300', 'rt_lt500', 'rt_lt800', 'rt_lt1200', 'rt_lt2000', 'rt_ge2000'];
 const IL = ['il_lt8', 'il_lt16', 'il_lt33', 'il_lt50', 'il_lt100', 'il_ge100'];
 const FRAMES = ['frames_smooth', 'frames_ok', 'frames_choppy', 'frames_stall'];
+const LD = ['ld_lt250', 'ld_lt500', 'ld_lt1000', 'ld_lt2500', 'ld_ge2500'];
 const mark = (alias, kind, x) => `EXISTS (SELECT 1 FROM st_marks m WHERE m.sid = ${alias}.sid AND m.kind = '${kind}' AND m.n = ${alias}.n AND m.x = '${x}')`;
 const countMarks = (alias, kind, x) => `(SELECT COUNT(*) FROM st_marks m WHERE m.sid = ${alias}.sid AND m.kind = '${kind}' AND m.n = ${alias}.n AND m.x = '${x}')`;
 const timer = like => `EXISTS (SELECT 1 FROM st_marks m WHERE m.sid = s.id AND m.kind = 'ct' AND m.x LIKE '${like}')`;
+// Bucket-interpolated p95 load time (ms) in SQL, matching rollups.mjs p95Load():
+// honest 2500 ms lower bound when p95 falls into open-ended ld4 (>=2500 ms).
+const p95LoadSql = a => {
+  const n = `(${a}.ld0 + ${a}.ld1 + ${a}.ld2 + ${a}.ld3 + ${a}.ld4)`;
+  const t = `(${n} * 0.95)`;
+  return `CASE WHEN ${n} <= 0 THEN NULL ` +
+    `WHEN ${a}.ld0 >= ${t} THEN ${whole(`round(250.0 * ${t} / ${a}.ld0)`)} ` +
+    `WHEN ${a}.ld0 + ${a}.ld1 >= ${t} THEN ${whole(`round(250 + 250.0 * (${t} - ${a}.ld0) / ${a}.ld1)`)} ` +
+    `WHEN ${a}.ld0 + ${a}.ld1 + ${a}.ld2 >= ${t} THEN ${whole(`round(500 + 500.0 * (${t} - ${a}.ld0 - ${a}.ld1) / ${a}.ld2)`)} ` +
+    `WHEN ${a}.ld0 + ${a}.ld1 + ${a}.ld2 + ${a}.ld3 >= ${t} THEN ${whole(`round(1000 + 1500.0 * (${t} - ${a}.ld0 - ${a}.ld1 - ${a}.ld2) / ${a}.ld3)`)} ` +
+    'ELSE 2500 END';
+};
 
 // Each file's columns in their pinned order, with the SQL of each value (L: the clock).
 const FIELDS = {
@@ -50,7 +63,8 @@ const FIELDS = {
     ['engaged_s', '(SELECT round(TOTAL(v.engaged_ms) / 1000.0, 1) FROM st_visits v WHERE v.sid = s.id)'], ['end_t_s', 's.se_t'],
     ['end_reason', "CASE s.why WHEN 'u' THEN 'unload' WHEN 'p' THEN 'switch' WHEN 'h' THEN 'handover' WHEN 'i' THEN 'idle' END"],
     ['timer_minutes', "(SELECT CAST(substr(m.x, 3) AS INTEGER) FROM st_marks m WHERE m.sid = s.id AND m.kind = 'ct' AND m.x LIKE 's:%' ORDER BY m.t LIMIT 1)"],
-    ['timer_ended', `CASE WHEN ${timer('s:%')} THEN ${timer('e:%')} END`]
+    ['timer_ended', `CASE WHEN ${timer('s:%')} THEN ${timer('e:%')} END`],
+    ['lcp_ms', 's.lcp_ms'], ['inp_ms', 's.inp_ms'], ['cls_x1000', 's.cls_x1000'], ['fcp_ms', 's.fcp_ms'], ['gfx_light', 's.gfx_light']
   ],
   visits: L => {
     const at = 's.start_s + COALESCE(v.t_open, v.t_close, 0)';
@@ -66,7 +80,8 @@ const FIELDS = {
       ['hearts_on', countMarks('v', 'fv', '1')], ['hearts_off', countMarks('v', 'fv', '0')],
       ...IL.map((c, i) => [c, 'v.il' + i]), ...FRAMES.map((c, i) => [c, 'v.f' + i]), ['closed', 'v.closed'],
       ['previous_game', '(SELECT p.slug FROM st_visits p WHERE p.sid = v.sid AND p.n = v.n - 1)'],
-      ['next_game', '(SELECT p.slug FROM st_visits p WHERE p.sid = v.sid AND p.n = v.n + 1)']
+      ['next_game', '(SELECT p.slug FROM st_visits p WHERE p.sid = v.sid AND p.n = v.n + 1)'],
+      ['err_sub', 'v.err_sub']
     ];
   },
   rounds: L => {
@@ -105,7 +120,8 @@ const FIELDS = {
       ['days', 'x.days'], ['time_zone', 'c.z'], ['build', 'c.k'], ['cores', 'c.cores'], ['memory_gb', 'c.mem'], ['screen', 'c.screen'],
       ['sessions', whole('x.sessions')], ['minutes', 'round(x.engaged_ms / 60000.0, 1)'], ['smooth_share', share('x.f0', frames)],
       ['stall_share', share('x.f3', frames)], ['avg_load_ms', `CASE WHEN x.loads > 0 THEN ${whole('round(x.load_ms * 1.0 / x.loads)')} END`],
-      ['slow_input_share', share('x.il4 + x.il5', il)], ['failures', whole('x.errors')]
+      ['slow_input_share', share('x.il4 + x.il5', il)], ['failures', whole('x.errors')],
+      ...LD.map((c, i) => [c, whole('x.ld' + i)]), ['p95_load_ms', p95LoadSql('x')]
     ];
   }
 };
@@ -164,7 +180,8 @@ const DAILY_GAMES_PAGE = (scope, legacy) => `SELECT ${line('daily_games')} AS l,
   `${rolledAndOpen('r_game_day', GAME_DAY_COLUMNS('school', false), scope)}) GROUP BY day, clock, slug) x ` +
   'WHERE (x.day, x.clock, x.slug) > (?5, ?6, ?9) ORDER BY x.day, x.clock, x.slug LIMIT ?10';
 // PCs with a code and play in the period, by code after ?5, with their own row.
-const PC_DAY_SUMS = ['sessions', 'engaged_ms', 'loads', 'load_ms', 'errors', 'f0', 'f1', 'f2', 'f3', 'il0', 'il1', 'il2', 'il3', 'il4', 'il5'];
+const PC_DAY_SUMS = ['sessions', 'engaged_ms', 'loads', 'load_ms', 'errors', 'f0', 'f1', 'f2', 'f3', 'il0', 'il1', 'il2', 'il3', 'il4', 'il5',
+  'ld0', 'ld1', 'ld2', 'ld3', 'ld4'];
 const PCS_PAGE = (L, scope) => `WITH d AS (${rolledAndOpen('r_pc_day', ['p', ...PC_DAY_SUMS].join(', '), scope)}), ` +
   `x AS (SELECT p, COUNT(*) AS days, ${PC_DAY_SUMS.map(c => `TOTAL(${c}) AS ${c}`).join(', ')} FROM d ` +
   "WHERE p <> '' AND p > ?5 GROUP BY p) " +

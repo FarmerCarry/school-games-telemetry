@@ -22,6 +22,7 @@ export const MAX_RANGE_DAYS = 366;
 // not be able to outrun that lab). 0 turns that limiter off.
 export const DEFAULT_RATE_PER_MIN = 1200;
 export const DEFAULT_BATCH_PER_MIN = 120;
+export const DEFAULT_AUTH_FAIL_PER_MIN = 20;
 const DAY_MS = 86400000;
 const BUCKET_CAP = 100000;
 const encoder = new TextEncoder();
@@ -86,6 +87,44 @@ function rateLimiter(perMin, now) {
     if (bucket.tokens < 1) return Math.max(1, Math.ceil((1 - bucket.tokens) * 60 / perMin));
     bucket.tokens -= 1;
     return 0;
+  };
+}
+
+// Separate token bucket for failed admin auth attempts: valid admin requests never consume
+// tokens, while repeated 401 failures lock out that clientKey with 429 until refilled.
+function failLimiter(perMin, now) {
+  const buckets = new Map();
+  let swept = now();
+  const refill = (bucket, t) => Math.min(perMin, bucket.tokens + Math.max(0, t - bucket.at) * perMin / 60000);
+  const sweep = t => {
+    if (t - swept >= 60000 || buckets.size >= BUCKET_CAP) {
+      for (const [k, bucket] of buckets) if (refill(bucket, t) >= perMin) buckets.delete(k);
+      if (buckets.size >= BUCKET_CAP) buckets.clear();
+      swept = t;
+    }
+  };
+  return {
+    blocked(key) {
+      if (!perMin) return 0;
+      const t = now();
+      sweep(t);
+      const bucket = buckets.get(key);
+      if (!bucket) return 0;
+      const tokens = refill(bucket, t);
+      return tokens < 1 ? Math.max(1, Math.ceil((1 - tokens) * 60 / perMin)) : 0;
+    },
+    fail(key) {
+      if (!perMin) return 0;
+      const t = now();
+      sweep(t);
+      const bucket = buckets.get(key) || { tokens: perMin, at: t };
+      bucket.tokens = refill(bucket, t);
+      bucket.at = t;
+      buckets.set(key, bucket);
+      if (bucket.tokens < 1) return Math.max(1, Math.ceil((1 - bucket.tokens) * 60 / perMin));
+      bucket.tokens -= 1;
+      return 0;
+    }
   };
 }
 
@@ -181,17 +220,19 @@ export function serialize(body) {
 }
 
 // Options: store (store.mjs), allowedOrigins, adminToken ('' turns the admin endpoints
-// off), ratePerMin, batchPerMin (POST /v1/batch only), batchLimit (optional
-// (clientKey) => Promise<seconds to wait>, the cross-instance limiter; 0 means go
-// ahead), now, log (internal errors only), assets (request => Response for paths
-// outside /v1/, or null). Returns handle(request, clientKey) => Promise<Response>.
+// off), ratePerMin, batchPerMin (POST /v1/batch only), authFailPerMin (failed admin auth
+// per minute), batchLimit (optional (clientKey) => Promise<seconds to wait>, the
+// cross-instance limiter; 0 means go ahead), now, log (internal errors only), assets
+// (request => Response for paths outside /v1/, or null). Returns handle(request, clientKey) => Promise<Response>.
 export function createHandler(options) {
   const { store, allowedOrigins = [], adminToken = '', ratePerMin = DEFAULT_RATE_PER_MIN,
-    batchPerMin = DEFAULT_BATCH_PER_MIN, batchLimit = null, now = Date.now, log = () => {}, assets = null } = options;
+    batchPerMin = DEFAULT_BATCH_PER_MIN, authFailPerMin = DEFAULT_AUTH_FAIL_PER_MIN,
+    batchLimit = null, now = Date.now, log = () => {}, assets = null } = options;
   const origins = new Set(allowedOrigins);
   const token = adminToken ? sha256(adminToken) : null;
   const limit = rateLimiter(ratePerMin, now);
   const batches = rateLimiter(batchPerMin, now);
+  const authFails = failLimiter(authFailPerMin, now);
 
   async function authorized(request) {
     const match = /^Bearer (\S+)$/i.exec(request.headers.get('authorization') || '');
@@ -266,7 +307,7 @@ export function createHandler(options) {
     }
   }
 
-  async function admin(request, name, query) {
+  async function admin(request, name, query, clientKey) {
     const route = ADMIN[name];
     if (!token) throw new HttpError(404, 'admin password not set');
     const method = request.method === 'HEAD' ? 'GET' : request.method;
@@ -274,7 +315,13 @@ export function createHandler(options) {
       const allow = [...Object.keys(route), ...(Object.hasOwn(route, 'GET') ? ['HEAD'] : []), 'OPTIONS'];
       throw new HttpError(405, 'method', { Allow: allow.join(', ') });
     }
-    if (!(await authorized(request))) throw new HttpError(401, 'unauthorized', { 'WWW-Authenticate': 'Bearer realm="telemetry"' });
+    const authWait = authFails.blocked(clientKey);
+    if (authWait) throw new HttpError(429, 'rate limited', { 'Retry-After': String(authWait) });
+    if (!(await authorized(request))) {
+      const failWait = authFails.fail(clientKey);
+      if (failWait) throw new HttpError(429, 'rate limited', { 'Retry-After': String(failWait) });
+      throw new HttpError(401, 'unauthorized', { 'WWW-Authenticate': 'Bearer realm="telemetry"' });
+    }
     // POST takes a JSON body.
     let body = null;
     if (method === 'POST') body = await jsonBody(request);
@@ -303,6 +350,9 @@ export function createHandler(options) {
       const wait = limit(clientKey);
       if (wait) throw new HttpError(429, 'rate limited', { 'Retry-After': String(wait) });
       const url = new URL(request.url), { pathname } = url, method = request.method;
+      if (pathname.startsWith('/v1/admin/') && headers['Access-Control-Expose-Headers']) {
+        headers['Access-Control-Expose-Headers'] = 'Retry-After, X-Batch-Every, X-Next, X-Rows';
+      }
       if (method === 'OPTIONS') {
         const preflight = headers['Access-Control-Allow-Origin'] ? { 'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Max-Age': '86400' } : {};
@@ -319,7 +369,7 @@ export function createHandler(options) {
         return send(200, { ok: true, accepts: WIRES, schema: SCHEMA_VERSION });
       }
       if (pathname.startsWith('/v1/admin/') && Object.hasOwn(ADMIN, pathname.slice(10))) {
-        const answer = await admin(request, pathname.slice(10), url.searchParams);
+        const answer = await admin(request, pathname.slice(10), url.searchParams, clientKey);
         if (!(answer instanceof CsvPage)) return send(200, answer);
         // An export page: lines without a header, how many, and the next page's cursor.
         return new Response(encoder.encode(answer.text), { status: 200, headers: { ...headers, 'Content-Type': 'text/csv; charset=utf-8',

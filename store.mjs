@@ -29,7 +29,7 @@
 import { CODES, ERRORS, SOURCES, WIRES } from './schema.mjs';
 import { dayBounds, isAutoZone, localDay, localParts, offsetMin, offsetsBetween, weekStartOf } from './clock.mjs';
 import { A_KEYS, ARGS, CWV_COLS, DROPPED_ROLLUPS, ERR_SUB_COLS, F, IL, LD, PLAYS, REPLAY, ROLLUPS, ROLLUP_TABLES, RT, TABLES, WIRE_KIND,
-  clearStatements, jsonArray, p95LoadMs, rollStatements, rollupSelect, spanScope, statK2, unionAll } from './rollups.mjs';
+  clearStatements, jsonArray, p95Load, rollStatements, rollupSelect, spanScope, statK2, unionAll } from './rollups.mjs';
 import { JsonText, SENT, adminViews } from './admin.mjs';
 import { exportPage } from './export.mjs';
 
@@ -126,6 +126,8 @@ const SCHEMA_3 = [
 // session start's profile fields (is_new to cls, NULL since schema 5), st_rounds attempt
 // (NULL), so that a schema 4 database keeps its rows as they are and a new one has the
 // same columns.
+const PCS_INDEX = 'CREATE INDEX IF NOT EXISTS st_pcs_last ON st_pcs (last_s)';
+const SESSIONS_K_INDEX = 'CREATE INDEX IF NOT EXISTS st_sessions_k ON st_sessions (k, start_s)';
 const FACTS = [
   'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT, WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS usage (day TEXT PRIMARY KEY, reads INTEGER NOT NULL DEFAULT 0, writes INTEGER NOT NULL DEFAULT 0, ' +
@@ -134,6 +136,7 @@ const FACTS = [
   'CREATE TABLE IF NOT EXISTS roll_days (day TEXT PRIMARY KEY, dirty INTEGER NOT NULL, rolled_s INTEGER NOT NULL, rows INTEGER NOT NULL DEFAULT 0) STRICT, WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS st_pcs (p TEXT PRIMARY KEY, first_s INTEGER NOT NULL, last_s INTEGER NOT NULL, z TEXT NOT NULL, ' +
     'cores INTEGER NOT NULL, mem INTEGER NOT NULL, screen INTEGER NOT NULL, k TEXT NOT NULL) STRICT, WITHOUT ROWID',
+  PCS_INDEX,
   'CREATE TABLE IF NOT EXISTS st_sessions (id INTEGER PRIMARY KEY, s TEXT NOT NULL UNIQUE, u TEXT NOT NULL, p TEXT NOT NULL, ' +
     'wire INTEGER NOT NULL, a TEXT NOT NULL, k TEXT NOT NULL, m TEXT NOT NULL, cores INTEGER NOT NULL, mem INTEGER NOT NULL, ' +
     'screen INTEGER NOT NULL, start_s INTEGER NOT NULL, clock TEXT NOT NULL, z TEXT NOT NULL, is_new INTEGER, age_days INTEGER, ' +
@@ -141,6 +144,7 @@ const FACTS = [
     'why TEXT, vn INTEGER NOT NULL DEFAULT 0, open_n INTEGER, open_slug TEXT, open_k INTEGER, last_k INTEGER NOT NULL DEFAULT 0, ' +
     'lcp_ms INTEGER, inp_ms INTEGER, cls_x1000 INTEGER, fcp_ms INTEGER, gfx_light INTEGER) STRICT',
   'CREATE INDEX IF NOT EXISTS st_sessions_time ON st_sessions (start_s, u)',
+  SESSIONS_K_INDEX,
   'CREATE TABLE IF NOT EXISTS st_visits (sid INTEGER NOT NULL, n INTEGER NOT NULL, slug TEXT NOT NULL, t_open INTEGER, ' +
     't_close INTEGER, src TEXT, plays INTEGER, plays_b INTEGER, fav INTEGER, load_ms INTEGER, err TEXT, ' +
     'engaged_ms INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, ' +
@@ -226,10 +230,12 @@ const META = 'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEG
 const setVersion = version => `INSERT INTO meta (key, value) VALUES ('schema', ${version}) ` +
   'ON CONFLICT (key) DO UPDATE SET value = excluded.value';
 // The first statement of an instance, and the settings refresh: the schema version with
-// the settings and today's usage. Before schema 4 it fails (there is no settings table).
+// the settings, today's usage, and whether the st_pcs_last & st_sessions_k indexes are present.
+// Before schema 4 it fails (there is no settings table).
 const PROBE = "SELECT (SELECT value FROM meta WHERE key = 'schema') AS schema, " +
   '(SELECT json_group_object(key, value) FROM settings) AS settings, ' +
-  '(SELECT json_array(reads, writes, rebuild_reads, export_reads, size) FROM usage WHERE day = ?1) AS usage';
+  '(SELECT json_array(reads, writes, rebuild_reads, export_reads, size) FROM usage WHERE day = ?1) AS usage, ' +
+  "(SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('st_pcs_last', 'st_sessions_k')) AS idx_n";
 
 // The first schema (one table per event kind) is folded into the aggregates on upgrade.
 // For each aggregate: [FROM clause, its day/band/key expressions, the sums it adds].
@@ -344,7 +350,7 @@ const MARKS = `INSERT OR IGNORE INTO st_marks (sid, kind, t, n, x) SELECT ${SID}
 const newer = c => [c, `CASE WHEN excluded.last_s >= last_s THEN excluded.${c} ELSE ${c} END`];
 const PC_SET = [['first_s', 'MIN(first_s, excluded.first_s)'], ['last_s', 'MAX(last_s, excluded.last_s)'],
   ['z', "CASE WHEN excluded.last_s >= last_s AND excluded.z <> '' THEN excluded.z ELSE z END"], ...['cores', 'mem', 'screen', 'k'].map(newer)];
-const PC = `INSERT INTO st_pcs (p, first_s, last_s, z, cores, mem, screen, k) SELECT ?2, start_s, start_s, ?3, ?4, ?5, ?6, ?7 ` +
+const PC = `INSERT INTO st_pcs (p, first_s, last_s, z, cores, mem, screen, k) SELECT p, start_s, start_s, z, cores, mem, screen, k ` +
   `FROM st_sessions WHERE s = ?1 ON CONFLICT (p) DO UPDATE SET ${assign(PC_SET)} WHERE ${unchanged(PC_SET)}`;
 // W11: a rolled day that late data reaches is rolled again.
 const LATE = 'UPDATE roll_days SET dirty = 1 WHERE day IN (SELECT value FROM json_each(?1)) AND dirty = 0';
@@ -730,7 +736,7 @@ const extras = (kinds, pcs, windows, perfDays, builds, buildPerf) => `SELECT (SE
   `(SELECT json_group_array(json_array(slug, rec, opens, ms, b25, all_opens, f0, f_all, loads, load_ms, errs)) FROM (${windows})) AS windows, ` +
   `(SELECT json_group_array(json_array(day, opens, f0, f_all, f3, loads, load_ms, il_slow, il_all, et, ex, el, ld0, ld1, ld2, ld3, ld4)) FROM (${perfDays})) AS perfDays, ` +
   `(SELECT json_group_array(json_array(day, k, n)) FROM (${builds})) AS builds, ` +
-  `(SELECT json_group_array(json_array(k, min_day, max_day, sessions, lcp_n, lcp_sum, lcp_good, inp_n, inp_good, opens, f0, f_all, f3, loads, load_ms, errs, ld0, ld1, ld2, ld3, ld4, max_start_s)) FROM (${buildPerf})) AS buildPerf`;
+  `(SELECT json_group_array(json_array(k, min_day, max_day, sessions, lcp_n, lcp_sum, lcp_good, inp_n, inp_good, opens, f0, f_all, f3, loads, load_ms, errs, ld0, ld1, ld2, ld3, ld4, wire, first_start_s, max_start_s)) FROM (${buildPerf})) AS buildPerf`;
 const EXTRAS = ['kinds', 'pcs', 'windows', 'perfDays', 'builds', 'buildPerf'];
 const buildPerfSql = (dayExpr, lo, hi) =>
   `SELECT s.k AS k, MIN(${dayExpr}) AS min_day, MAX(${dayExpr}) AS max_day, COUNT(*) AS sessions, ` +
@@ -740,7 +746,8 @@ const buildPerfSql = (dayExpr, lo, hi) =>
   'CAST(TOTAL(v.f0) AS INTEGER) AS f0, CAST(TOTAL(v.f_all) AS INTEGER) AS f_all, CAST(TOTAL(v.f3) AS INTEGER) AS f3, ' +
   'CAST(TOTAL(v.loads) AS INTEGER) AS loads, CAST(TOTAL(v.load_ms) AS INTEGER) AS load_ms, CAST(TOTAL(v.errs) AS INTEGER) AS errs, ' +
   'CAST(TOTAL(v.ld0) AS INTEGER) AS ld0, CAST(TOTAL(v.ld1) AS INTEGER) AS ld1, CAST(TOTAL(v.ld2) AS INTEGER) AS ld2, ' +
-  'CAST(TOTAL(v.ld3) AS INTEGER) AS ld3, CAST(TOTAL(v.ld4) AS INTEGER) AS ld4, MAX(s.start_s) AS max_start_s ' +
+  'CAST(TOTAL(v.ld3) AS INTEGER) AS ld3, CAST(TOTAL(v.ld4) AS INTEGER) AS ld4, MAX(s.wire) AS wire, ' +
+  '(SELECT MIN(s2.start_s) FROM st_sessions s2 WHERE s2.k = s.k) AS first_start_s, MAX(s.start_s) AS max_start_s ' +
   'FROM st_sessions s LEFT JOIN (' +
   'SELECT v.sid AS sid, CAST(TOTAL(v.t_open IS NOT NULL) AS INTEGER) AS opens, CAST(TOTAL(v.f0) AS INTEGER) AS f0, ' +
   'CAST(TOTAL(IFNULL(v.f0, 0) + IFNULL(v.f1, 0) + IFNULL(v.f2, 0) + IFNULL(v.f3, 0)) AS INTEGER) AS f_all, CAST(TOTAL(v.f3) AS INTEGER) AS f3, ' +
@@ -749,8 +756,8 @@ const buildPerfSql = (dayExpr, lo, hi) =>
   'CAST(TOTAL(v.load_ms < 250) AS INTEGER) AS ld0, CAST(TOTAL(v.load_ms >= 250 AND v.load_ms < 500) AS INTEGER) AS ld1, ' +
   'CAST(TOTAL(v.load_ms >= 500 AND v.load_ms < 1000) AS INTEGER) AS ld2, CAST(TOTAL(v.load_ms >= 1000 AND v.load_ms < 2500) AS INTEGER) AS ld3, ' +
   'CAST(TOTAL(v.load_ms >= 2500) AS INTEGER) AS ld4 ' +
-  `FROM st_visits v WHERE v.sid IN (SELECT id FROM st_sessions WHERE start_s >= ${lo} AND start_s < ${hi} AND k <> '') GROUP BY v.sid` +
-  `) v ON v.sid = s.id WHERE s.start_s >= ${lo} AND s.start_s < ${hi} AND s.k <> '' GROUP BY s.k`;
+  `FROM st_visits v WHERE v.sid IN (SELECT id FROM st_sessions WHERE start_s >= ${lo} AND start_s < ${hi} AND +k <> '') GROUP BY v.sid` +
+  `) v ON v.sid = s.id WHERE s.start_s >= ${lo} AND s.start_s < ${hi} AND +s.k <> '' GROUP BY +s.k`;
 // Over the rolled days ?3..?4 (and ?7..?9 split at ?8 for the 7d-vs-21d trend windows, ?10..?11 UTC bounds for buildPerf).
 const closedExtras = scope => extras(
   `SELECT x.day AS day, ${statK2('x')} AS k2, TOTAL(x.ms) AS ms FROM r_stat x WHERE x.day IN (SELECT day FROM roll_days WHERE day BETWEEN ?3 AND ?4) ` +
@@ -992,7 +999,11 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     try {
       const [probe] = await batch([sql(PROBE).bind(utcDay(now))]);
       const row = probe.results[0];
-      if (row.schema === SCHEMA_VERSION) { remember(row, now); return 'ready'; }
+      if (row.schema === SCHEMA_VERSION) {
+        if (row.idx_n < 2) await batch([sql(PCS_INDEX), sql(SESSIONS_K_INDEX)]);
+        remember(row, now);
+        return 'ready';
+      }
       if (row.schema != null) probed = row.schema;
     } catch { /* before schema 4: the full check follows */ }
     let version = probed;
@@ -1003,7 +1014,9 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     if (version > SCHEMA_VERSION) throw new Error(`database schema ${version} is newer than this server (${SCHEMA_VERSION})`);
     if (version === SCHEMA_VERSION) {
       const [probe] = await batch([sql(PROBE).bind(utcDay(now))]);
-      remember(probe.results[0], now);
+      const row = probe.results[0];
+      if (row.idx_n < 2) await batch([sql(PCS_INDEX), sql(SESSIONS_K_INDEX)]);
+      remember(row, now);
       return 'ready';
     }
     async function missingColumns(spec) {
@@ -1094,7 +1107,7 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     if (v2) statements.push(sql(ADD_BATCH).bind(b, utcDay(now)));
     factIdx.push(statements.length);
     statements.push(sql(v2 ? SESSION_V2 : SESSION_V3).bind(...sessionRow, v2 || f.se || f.pw ? 1 : 0));
-    if (f.ss && p) statements.push(sql(PC).bind(s, p, z, d[0], d[1], d[2], envelope.k));
+    if (p) statements.push(sql(PC).bind(s));
     if (f.visits.length) {
       factIdx.push(statements.length);
       statements.push(sql(VISITS).bind(s, JSON.stringify(f.visits.map(v => [v.n, v.slug, v.t_open, v.t_close, v.src, v.plays, v.plays_b,
@@ -1355,7 +1368,8 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     const start = [from, factsSince, rolledThrough ? addDays(rolledThrough, 1) : ''].reduce((x, y) => x > y ? x : y);
     if (start > to) return { rolled, open: null, bounds: null, scope: null };
     const bounds = [dayBounds(tz, start).lo, dayBounds(tz, to).hi];
-    return { rolled, open: [start, to], bounds, scope: spanScope(offsetsBetween(tz, ...bounds)) };
+    const w = wide(now);
+    return { rolled, open: [start, to], bounds, scope: w.fixed ? w : spanScope(offsetsBetween(tz, ...bounds)) };
   }
   // The school's clock over every second the database can hold (the rollups' retention back
   // and a week ahead), for SQL that dates stored times: read once a week, kept for the day.
@@ -1364,7 +1378,8 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     const key = [conf.tz, keepDays(), utcDay(now)].join(' ');
     if (wideScope?.key !== key) {
       const hi = Math.floor(now / 1000) + 8 * DAY_S, lo = hi - (Math.max(ROLLUP_DAYS, keepDays()) + 60) * DAY_S;
-      wideScope = { key, scope: spanScope(offsetsBetween(conf.tz, lo, hi, 7)) };
+      const offs = offsetsBetween(conf.tz, lo, hi, 7);
+      wideScope = { key, scope: { ...spanScope(offs), fixed: offs.length === 1 } };
     }
     return wideScope.scope;
   }
@@ -1453,7 +1468,8 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     const closedWinFrom = hasTrend && rolled ? (priFrom > rolled[0] ? priFrom : rolled[0]) : '1';
     const closedWinTo = hasTrend && rolled ? rolled[1] : '0';
     const closedBounds = rolled ? [dayBounds(conf.tz, rolled[0]).lo, dayBounds(conf.tz, rolled[1]).hi] : [0, 0];
-    const closedScope = rolled ? spanScope(offsetsBetween(conf.tz, ...closedBounds)) : null;
+    const w = rolled ? wide(now) : null;
+    const closedScope = rolled ? (w.fixed ? w : spanScope(offsetsBetween(conf.tz, ...closedBounds))) : null;
     const none = ['1', '0'], closedKey = legacy || rolled ? JSON.stringify(['kpis', from, to, legacy, rolled, rv]) : '', work = [];
     if (closedKey) work.push(bound(closedPartSql(!!legacyUntil, closedScope), [...(legacy || none), ...(rolled || none), closedKey, rv, closedWinFrom, recFrom, closedWinTo, ...closedBounds]));
     const merged = mergedStatements(scope), at = work.length;
@@ -1466,11 +1482,16 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     if (row.kept) extras.push(JSON.parse(row.kept));
     if (scope) extras.push(extrasOf(row));
     const answer = assemble(from, to, groups, extras, pcRepeats, hasTrend);
-    const text = JSON.stringify(answer);
-    if (answerKey) await keepParts([[answerKey, text]], now);
-    // The answer, and the text the handler sends for it (so it is not written again).
-    answer.clock = clock(now);
-    Object.defineProperty(answer, SENT, { value: withClock(text, now) });
+    if (answerKey) {
+      const text = JSON.stringify(answer);
+      await keepParts([[answerKey, text]], now);
+      // The answer, and the text the handler sends for it (so it is not written again).
+      answer.clock = clock(now);
+      Object.defineProperty(answer, SENT, { value: withClock(text, now) });
+    } else {
+      answer.clock = clock(now);
+      Object.defineProperty(answer, SENT, { value: JSON.stringify(answer) });
+    }
     return answer;
   }
   // The SQL of the closed part (per legacy flag & rolled scope) and merged groups/extras (per open scope).
@@ -1495,25 +1516,49 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     return texts;
   }
 
-  // The answer from its groups (one row per key), its extras (the closed part's and the
-  // open part's), and cross-session PC repeat opens per game.
+  // Flattens chunked SQL json_array rows (NESTED groups > 32 columns) without [].concat(...row) spread churn.
+  function flattenRows(rows) {
+    const out = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i], flat = [];
+      for (let j = 0; j < row.length; j++) {
+        const item = row[j];
+        if (Array.isArray(item)) for (let k = 0; k < item.length; k++) flat.push(item[k]);
+        else flat.push(item);
+      }
+      out[i] = flat;
+    }
+    return out;
+  }
+
+  // The answer from its groups (one row per key from SQL GROUP BY), its extras (the closed
+  // part's and the open part's), and cross-session PC repeat opens per game.
   function assemble(from, to, groups, parts, pcRepeats, hasTrend) {
-    const [dayRows, gameRows, levelRows, sourceRows, deviceRows] = GROUPS.map(name => NESTED[name] ? groups[name].map(row => [].concat(...row)) : groups[name]);
+    const dayRows = NESTED.days ? flattenRows(groups.days) : groups.days;
+    const gameRows = NESTED.games ? flattenRows(groups.games) : groups.games;
+    const levelRows = groups.levels, sourceRows = groups.sources, deviceRows = groups.devices;
 
     // The day totals, per day; and the facts' own, for the data-quality shares.
-    const total = KPI.days.sums.map(() => 0), facts = KPI.days.sums.map(() => 0), byDay = new Map();
-    for (const row of dayRows) {
-      const v = row.slice(2);
-      sumInto(byDay, row[0], v);
-      for (let i = 0; i < v.length; i++) total[i] += v[i];
-      if (row[1] !== 1) continue;
-      for (let i = 0; i < v.length; i++) facts[i] += v[i];
+    const dLen = KPI.days.sums.length, total = new Array(dLen).fill(0), facts = new Array(dLen).fill(0), byDay = new Map();
+    for (let r = 0; r < dayRows.length; r++) {
+      const row = dayRows[r], day = row[0], isFacts = row[1] === 1;
+      let into = byDay.get(day);
+      if (!into) {
+        into = new Array(dLen);
+        for (let i = 0; i < dLen; i++) into[i] = row[i + 2];
+        byDay.set(day, into);
+      } else {
+        for (let i = 0; i < dLen; i++) into[i] += row[i + 2];
+      }
+      for (let i = 0; i < dLen; i++) total[i] += row[i + 2];
+      if (isFacts) for (let i = 0; i < dLen; i++) facts[i] += row[i + 2];
     }
     // The engaged ms of sessions on the current portal and on the old one, the PCs,
     // the recent-7d vs prior-21d organic + perf windows per game, daily perf aggregates, daily builds, and per-deploy buildPerf.
     const kinds = { 3: 0, 2: 0 }, pcs = new Set(), winBySlug = new Map(), perfByDay = new Map(), buildsByDay = new Map(), buildPerfByK = new Map();
     const blankWin = () => ({ opens: 0, ms: 0, b25: 0, allOpens: 0, f0: 0, fAll: 0, loads: 0, loadMs: 0, errs: 0 });
-    for (const extras of parts) {
+    for (let pi = 0; pi < parts.length; pi++) {
+      const extras = parts[pi];
       for (const [, kind, ms] of extras.kinds) kinds[kind === '2' ? 2 : 3] += ms;
       for (const p of extras.pcs) pcs.add(p);
       for (const [slug, rec, opens, ms, b25, allOpens = 0, f0 = 0, fAll = 0, loads = 0, loadMs = 0, errs = 0] of extras.windows || []) {
@@ -1524,29 +1569,34 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
         b.allOpens += allOpens; b.f0 += f0; b.fAll += fAll; b.loads += loads; b.loadMs += loadMs; b.errs += errs;
       }
       for (const [day, opens, f0, fAll, f3, loads, loadMs, ilSlow, ilAll, et, ex, el, ld0 = 0, ld1 = 0, ld2 = 0, ld3 = 0, ld4 = 0] of extras.perfDays || []) {
-        const d = perfByDay.get(day) || perfByDay.set(day, { opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, ilSlow: 0, ilAll: 0,
-          et: 0, ex: 0, el: 0, ld: [0, 0, 0, 0, 0] }).get(day);
+        let d = perfByDay.get(day);
+        if (!d) perfByDay.set(day, d = { opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, ilSlow: 0, ilAll: 0,
+          et: 0, ex: 0, el: 0, ld: [0, 0, 0, 0, 0] });
         d.opens += opens; d.f0 += f0; d.fAll += fAll; d.f3 += f3; d.loads += loads; d.loadMs += loadMs;
         d.ilSlow += ilSlow; d.ilAll += ilAll; d.et += et; d.ex += ex; d.el += el;
         d.ld[0] += ld0; d.ld[1] += ld1; d.ld[2] += ld2; d.ld[3] += ld3; d.ld[4] += ld4;
       }
       for (const [day, k, n] of extras.builds || []) {
         if (!k) continue;
-        const m = buildsByDay.get(day) || buildsByDay.set(day, new Map()).get(day);
+        let m = buildsByDay.get(day);
+        if (!m) buildsByDay.set(day, m = new Map());
         m.set(k, (m.get(k) || 0) + n);
       }
       for (const [k, minDay, maxDay, bSess = 0, lcpN = 0, lcpSum = 0, lcpGood = 0, inpN = 0, inpGood = 0,
         bOpens = 0, f0 = 0, fAll = 0, f3 = 0, bLoads = 0, bLoadMs = 0, bErrs = 0,
-        ld0 = 0, ld1 = 0, ld2 = 0, ld3 = 0, ld4 = 0, maxStartS = 0] of extras.buildPerf || []) {
+        ld0 = 0, ld1 = 0, ld2 = 0, ld3 = 0, ld4 = 0, wire = 0, firstStartS = 0, maxStartS = 0] of extras.buildPerf || []) {
         if (!k) continue;
-        const b = buildPerfByK.get(k) || buildPerfByK.set(k, {
-          k, firstDay: minDay || '', lastDay: maxDay || '', sessions: 0,
+        let b = buildPerfByK.get(k);
+        if (!b) buildPerfByK.set(k, b = {
+          k, wire: wire || 0, firstDay: minDay || '', lastDay: maxDay || '', sessions: 0,
           lcpN: 0, lcpSum: 0, lcpGood: 0, inpN: 0, inpGood: 0,
           opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, errs: 0,
-          ld: [0, 0, 0, 0, 0], maxStartS: maxStartS || 0
-        }).get(k);
+          ld: [0, 0, 0, 0, 0], firstStartS: firstStartS || Infinity, maxStartS: maxStartS || 0
+        });
+        if (wire > b.wire) b.wire = wire;
         if (minDay && (!b.firstDay || minDay < b.firstDay)) b.firstDay = minDay;
         if (maxDay && (!b.lastDay || maxDay > b.lastDay)) b.lastDay = maxDay;
+        if (firstStartS && firstStartS < b.firstStartS) b.firstStartS = firstStartS;
         if (maxStartS > b.maxStartS) b.maxStartS = maxStartS;
         b.sessions += bSess; b.lcpN += lcpN; b.lcpSum += lcpSum; b.lcpGood += lcpGood;
         b.inpN += inpN; b.inpGood += inpGood;
@@ -1556,17 +1606,20 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       }
     }
     const builds = [...buildPerfByK.values()]
-      .sort((a, b) => b.maxStartS - a.maxStartS || natural(a.k, b.k))
+      .sort((a, b) => b.wire - a.wire || (b.firstStartS === Infinity ? 0 : b.firstStartS) - (a.firstStartS === Infinity ? 0 : a.firstStartS) || b.maxStartS - a.maxStartS || natural(a.k, b.k))
       .slice(0, 8)
-      .map(b => ({
-        build: b.k, firstDay: b.firstDay, lastDay: b.lastDay, sessions: b.sessions, opens: b.opens,
-        smoothShare: ratio(b.f0, b.fAll), stallShare: ratio(b.f3, b.fAll), frames: b.fAll,
-        avgLoadMs: b.loads ? Math.round(b.loadMs / b.loads) : null, loads: b.loads,
-        loadBuckets: b.ld, p95LoadMs: p95LoadMs(b.ld),
-        errors: b.errs, failRate: ratio(b.errs, b.opens),
-        lcpSamples: b.lcpN, avgLcpMs: b.lcpN ? Math.round(b.lcpSum / b.lcpN) : null, lcpGoodShare: ratio(b.lcpGood, b.lcpN),
-        inpSamples: b.inpN, inpGoodShare: ratio(b.inpGood, b.inpN)
-      }));
+      .map(b => {
+        const p95 = p95Load(b.ld);
+        return {
+          build: b.k, wire: b.wire, firstDay: b.firstDay, lastDay: b.lastDay, sessions: b.sessions, opens: b.opens,
+          smoothShare: ratio(b.f0, b.fAll), stallShare: ratio(b.f3, b.fAll), frames: b.fAll,
+          avgLoadMs: b.loads ? Math.round(b.loadMs / b.loads) : null, loads: b.loads,
+          loadBuckets: b.ld, p95LoadMs: p95.ms, p95LoadOpen: p95.open,
+          errors: b.errs, failRate: ratio(b.errs, b.opens),
+          lcpSamples: b.lcpN, avgLcpMs: b.lcpN ? Math.round(b.lcpSum / b.lcpN) : null, lcpGoodShare: ratio(b.lcpGood, b.lcpN),
+          inpSamples: b.inpN, inpGoodShare: ratio(b.inpGood, b.inpN)
+        };
+      });
     const topBuild = map => {
       if (!map || !map.size) return '';
       let bestK = '', bestN = -1;
@@ -1575,51 +1628,51 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     };
 
     const sessions = total[D.sessions];
-    const totals = group({}, sessions, () => ({
-      engagedMinutes: minutes(total[D.engaged_ms]), avgEngagedMinutesPerSession: mean(total[D.engaged_ms] / 60000, sessions, 2),
+    const totals = {
+      sessions, engagedMinutes: minutes(total[D.engaged_ms]), avgEngagedMinutesPerSession: mean(total[D.engaged_ms] / 60000, sessions, 2),
       gameOpens: total[D.opens], roundsStarted: total[D.starts], roundsEnded: total[D.ends], errors: total[D.errors]
-    }));
+    };
     const cwvN = facts[D.cwv_n], inpN = facts[D.inp_n], clsN = facts[D.cls_n], lightSessions = facts[D.light_sessions];
-    const portalVitals = cwvN > 0 ? {
+    const factSessions = facts[D.sessions], hasPw = cwvN > 0 || inpN > 0 || clsN > 0 || lightSessions > 0;
+    const portalVitals = {
       samples: cwvN,
-      avgLcpMs: Math.round(facts[D.lcp_sum] / cwvN),
+      avgLcpMs: cwvN > 0 ? Math.round(facts[D.lcp_sum] / cwvN) : null,
       lcpGoodShare: ratio(facts[D.lcp_good], cwvN),
       lcpPoorShare: ratio(facts[D.lcp_poor], cwvN),
-      avgInpMs: inpN ? Math.round(facts[D.inp_sum] / inpN) : null,
+      inpSamples: inpN,
+      avgInpMs: inpN > 0 ? Math.round(facts[D.inp_sum] / inpN) : null,
       inpGoodShare: ratio(facts[D.inp_good], inpN),
       inpPoorShare: ratio(facts[D.inp_poor], inpN),
-      avgCls: clsN ? round(facts[D.cls_sum] / (clsN * 1000), 3) : null,
+      clsSamples: clsN,
+      avgCls: clsN > 0 ? round(facts[D.cls_sum] / (clsN * 1000), 3) : null,
       clsGoodShare: ratio(facts[D.cls_good], clsN),
       clsPoorShare: ratio(facts[D.cls_poor], clsN),
-      avgFcpMs: facts[D.fcp_sum] > 0 ? Math.round(facts[D.fcp_sum] / cwvN) : null,
-      lightModeShare: ratio(lightSessions, Math.max(cwvN, lightSessions)),
+      avgFcpMs: cwvN > 0 && facts[D.fcp_sum] > 0 ? Math.round(facts[D.fcp_sum] / cwvN) : null,
+      lightModeShare: hasPw ? ratio(lightSessions, factSessions) : null,
       lightSessions
-    } : {
-      samples: 0,
-      avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null,
-      avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
-      avgCls: null, clsGoodShare: null, clsPoorShare: null,
-      avgFcpMs: null, lightModeShare: null, lightSessions
     };
     const daily = [], perfDaily = [];
     for (let t = Date.parse(from + 'T00:00:00Z'), end = Date.parse(to + 'T00:00:00Z'); t <= end; t += DAY_MS) {
       const day = utcDay(t), v = byDay.get(day), p = perfByDay.get(day);
-      daily.push(group({ day }, v ? v[D.sessions] : 0, () => ({ engagedMinutes: minutes(v ? v[D.engaged_ms] : 0), opens: v ? v[D.opens] : 0 })));
+      daily.push({ day, sessions: v ? v[D.sessions] : 0, engagedMinutes: minutes(v ? v[D.engaged_ms] : 0), opens: v ? v[D.opens] : 0 });
+      const dayP95 = p ? p95Load(p.ld) : { ms: null, open: false };
       perfDaily.push(p ? {
         day, opens: p.opens, smoothShare: ratio(p.f0, p.fAll), stallShare: ratio(p.f3, p.fAll), frames: p.fAll,
         avgLoadMs: p.loads ? Math.round(p.loadMs / p.loads) : null, loads: p.loads,
-        loadBuckets: p.ld, p95LoadMs: p95LoadMs(p.ld),
+        loadBuckets: p.ld, p95LoadMs: dayP95.ms, p95LoadOpen: dayP95.open,
         slowInputShare: ratio(p.ilSlow, p.ilAll),
         errors: { t: p.et, x: p.ex, l: p.el }, build: topBuild(buildsByDay.get(day))
       } : {
         day, opens: 0, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0,
-        loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, slowInputShare: null,
+        loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, p95LoadOpen: false, slowInputShare: null,
         errors: { t: 0, x: 0, l: 0 }, build: topBuild(buildsByDay.get(day))
       });
     }
-    const modes = ['web', 'app'].filter(mode => total[D[mode]] > 0).map(mode => group({ mode }, total[D[mode]], () => ({})));
+    const modes = [];
+    if (total[D.web] > 0) modes.push({ mode: 'web', sessions: total[D.web] });
+    if (total[D.app] > 0) modes.push({ mode: 'app', sessions: total[D.app] });
 
-    // Per game.
+    // Per game (SQL mergedGroup already grouped uniquely by slug).
     const ZERO_WIN = blankWin();
     const winStat = b => ({
       opens: b.opens, avgSec: mean(b.ms / 1000, b.opens, 1), bounce25Rate: ratio(b.b25, b.opens),
@@ -1627,75 +1680,120 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       loads: b.loads, avgLoadMs: b.loads ? Math.round(b.loadMs / b.loads) : null,
       errors: b.errs, failRate: ratio(b.errs, b.allOpens)
     });
-    const bySlug = sumRows(gameRows, 1), fleetLoadBuckets = [0, 0, 0, 0, 0];
-    const games = [...bySlug.keys()].sort(natural).map(slug => {
-      const g = bySlug.get(slug).v, c = codes(g, G), starts = g[G.starts], closes = g[G.closes];
-      const hits = g[G.hits], misses = g[G.misses], loads = g[G.loads], errors = {}, sources = {};
-      const loadBuckets = pick(g, G_LD);
+    const sortedGameRows = gameRows.length > 1 ? gameRows.slice().sort((a, b) => natural(a[0], b[0])) : gameRows;
+    const fleetLoadBuckets = [0, 0, 0, 0, 0], games = new Array(sortedGameRows.length);
+    for (let gi = 0; gi < sortedGameRows.length; gi++) {
+      const r = sortedGameRows[gi], slug = r[0];
+      const cw = r[1 + G.w], cl = r[1 + G.l], cd = r[1 + G.d], ce = r[1 + G.e], cq = r[1 + G.q];
+      const starts = r[1 + G.starts], closes = r[1 + G.closes], opens = r[1 + G.opens];
+      const hits = r[1 + G.hits], misses = r[1 + G.misses], loads = r[1 + G.loads];
+      const f0 = r[1 + G.f0], f1 = r[1 + G.f1], f2 = r[1 + G.f2], f3 = r[1 + G.f3], fAll = f0 + f1 + f2 + f3;
+      const loadBuckets = [r[1 + G_LD[0]], r[1 + G_LD[1]], r[1 + G_LD[2]], r[1 + G_LD[3]], r[1 + G_LD[4]]];
+      const gameP95 = p95Load(loadBuckets);
       for (let i = 0; i < 5; i++) fleetLoadBuckets[i] += loadBuckets[i];
-      const orgOpens = g[G.org_opens], w = hasTrend ? winBySlug.get(slug) : null;
-      for (let i = 0; i < ERRORS.length; i++) errors[ERRORS[i]] = g[G_ERRORS[i]];
-      for (let i = 0; i < SOURCES.length; i++) if (g[G_SOURCES[i]]) sources[SOURCES[i]] = g[G_SOURCES[i]];
-      return {
-        slug, sessions: g[G.sessions], opens: g[G.opens], closes,
-        engagedMinutes: minutes(g[G.engaged_ms]), avgEngagedSecPerOpen: mean(g[G.engaged_ms] / 1000, g[G.opens], 1),
-        rounds: { starts, ends: g[G.ends], codes: c },
-        completionRate: ratio(c.w, starts), winRate: ratio(c.w, c.w + c.l), dropOffRate: ratio(c.q, starts),
-        avgTier: mean(g[G.tier_sum], g[G.tier_n], 2),
+      const errors = { t: r[1 + G_ERRORS[0]], x: r[1 + G_ERRORS[1]], l: r[1 + G_ERRORS[2]] }, sources = {};
+      for (let i = 0; i < SOURCES.length; i++) { const v = r[1 + G_SOURCES[i]]; if (v) sources[SOURCES[i]] = v; }
+      const orgOpens = r[1 + G.org_opens], w = hasTrend ? winBySlug.get(slug) : null;
+      const wallS = r[1 + G.wall_s];
+      games[gi] = {
+        slug, sessions: r[1 + G.sessions], opens, closes,
+        engagedMinutes: minutes(r[1 + G.engaged_ms]), avgEngagedSecPerOpen: mean(r[1 + G.engaged_ms] / 1000, opens, 1),
+        rounds: { starts, ends: r[1 + G.ends], codes: { w: cw, l: cl, d: cd, e: ce, q: cq } },
+        completionRate: ratio(cw, starts), winRate: ratio(cw, cw + cl), dropOffRate: ratio(cq, starts),
+        avgTier: mean(r[1 + G.tier_sum], r[1 + G.tier_n], 2),
         hits, misses, accuracy: ratio(hits, hits + misses),
-        rt: pick(g, G_RT), il: pick(g, G_IL), frames: frames(g, G),
-        loads, avgLoadMs: loads ? Math.round(g[G.load_ms] / loads) : null, loadBuckets, p95LoadMs: p95LoadMs(loadBuckets),
-        errors, errorSubs: { webgl: g[G.err_webgl], script: g[G.err_script], boot: g[G.err_boot] }, sources,
-        replay: { replayIndex: pick(g, G_REPLAY), playsBefore: pick(g, G_PLAYS), pcRepeatOpens: pcRepeats.get(slug) || 0 },
-        hearts: { on: g[G.hearts_on], off: g[G.hearts_off] },
-        tutorials: { start: g[G.tu_start], done: g[G.tu_done] }, wallMinutes: minutes(g[G.wall_s] * 1000),
-        actionsPerMinute: mean(g[G.inputs], g[G.wall_s] / 60, 1), avgScore: mean(g[G.score_sum], g[G.score_n], 1),
-        unended: g[G.unended], duoRounds: g[G.duo],
+        rt: [r[1 + G_RT[0]], r[1 + G_RT[1]], r[1 + G_RT[2]], r[1 + G_RT[3]], r[1 + G_RT[4]], r[1 + G_RT[5]]],
+        il: [r[1 + G_IL[0]], r[1 + G_IL[1]], r[1 + G_IL[2]], r[1 + G_IL[3]], r[1 + G_IL[4]], r[1 + G_IL[5]]],
+        frames: { counts: [f0, f1, f2, f3], smoothShare: ratio(f0, fAll), stallShare: ratio(f3, fAll) },
+        loads, avgLoadMs: loads ? Math.round(r[1 + G.load_ms] / loads) : null, loadBuckets, p95LoadMs: gameP95.ms, p95LoadOpen: gameP95.open,
+        errors, errorSubs: { webgl: r[1 + G.err_webgl], script: r[1 + G.err_script], boot: r[1 + G.err_boot] }, sources,
+        replay: {
+          replayIndex: [r[1 + G_REPLAY[0]], r[1 + G_REPLAY[1]], r[1 + G_REPLAY[2]], r[1 + G_REPLAY[3]], r[1 + G_REPLAY[4]], r[1 + G_REPLAY[5]]],
+          playsBefore: [r[1 + G_PLAYS[0]], r[1 + G_PLAYS[1]], r[1 + G_PLAYS[2]], r[1 + G_PLAYS[3]], r[1 + G_PLAYS[4]]],
+          pcRepeatOpens: pcRepeats.get(slug) || 0
+        },
+        hearts: { on: r[1 + G.hearts_on], off: r[1 + G.hearts_off] },
+        tutorials: { start: r[1 + G.tu_start], done: r[1 + G.tu_done] }, wallMinutes: minutes(wallS * 1000),
+        actionsPerMinute: mean(r[1 + G.inputs], wallS / 60, 1), avgScore: mean(r[1 + G.score_sum], r[1 + G.score_n], 1),
+        unended: r[1 + G.unended], duoRounds: r[1 + G.duo],
         organic: {
-          opens: orgOpens, engagedMinutes: minutes(g[G.org_engaged_ms]),
-          avgSec: mean(g[G.org_engaged_ms] / 1000, orgOpens, 1),
-          bounce25Rate: ratio(g[G.org_b25], orgOpens), stay2mRate: ratio(g[G.org_s2m], orgOpens)
+          opens: orgOpens, engagedMinutes: minutes(r[1 + G.org_engaged_ms]),
+          avgSec: mean(r[1 + G.org_engaged_ms] / 1000, orgOpens, 1),
+          bounce25Rate: ratio(r[1 + G.org_b25], orgOpens), stay2mRate: ratio(r[1 + G.org_s2m], orgOpens)
         },
         trend: hasTrend ? { recent: winStat(w ? w.r : ZERO_WIN), prior: winStat(w ? w.p : ZERO_WIN) } : null
       };
-    });
+    }
 
-    // Per level (slug, round id): the funnel and where children stop.
-    const levels = [...sumRows(levelRows, 2).values()].map(({ key: [slug, id], v }) => ({ slug, id, v })).sort(byLevel)
-      .map(({ slug, id, v }) => {
-        const c = codes(v, L), starts = v[L.starts], ends = v[L.ends];
-        return {
-          slug, id, sessions: v[L.sessions], starts, ends, codes: c,
-          completionRate: ratio(c.w, starts), winRate: ratio(c.w, c.w + c.l), dropOffRate: ratio(c.q, starts),
-          avgMs: ends ? Math.round(v[L.ms] / ends) : null, avgTier: mean(v[L.tier_sum], v[L.tier_n], 2),
-          avgScore: mean(v[L.score_sum], v[L.score_n], 1), unended: v[L.unended]
-        };
+    // Per level (slug, round id): SQL mergedGroup already grouped uniquely by (slug, id).
+    // Group by slug so numeric collator sorts only within each game's small level list.
+    const bySlugLevels = new Map();
+    for (let i = 0; i < levelRows.length; i++) {
+      const r = levelRows[i], slug = r[0];
+      let bucket = bySlugLevels.get(slug);
+      if (!bucket) bySlugLevels.set(slug, bucket = []);
+      bucket.push(r);
+    }
+    const levelSlugs = [...bySlugLevels.keys()].sort(natural), levels = [];
+    const byId = (a, b) => numeric(a[1], b[1]) || natural(a[1], b[1]);
+    for (let si = 0; si < levelSlugs.length; si++) {
+      const bucket = bySlugLevels.get(levelSlugs[si]);
+      if (bucket.length > 1) bucket.sort(byId);
+      for (let li = 0; li < bucket.length; li++) {
+        const r = bucket[li], cw = r[2 + L.w], cl = r[2 + L.l], cd = r[2 + L.d], ce = r[2 + L.e], cq = r[2 + L.q];
+        const starts = r[2 + L.starts], ends = r[2 + L.ends];
+        levels.push({
+          slug: r[0], id: r[1], sessions: r[2 + L.sessions], starts, ends, codes: { w: cw, l: cl, d: cd, e: ce, q: cq },
+          completionRate: ratio(cw, starts), winRate: ratio(cw, cw + cl), dropOffRate: ratio(cq, starts),
+          avgMs: ends ? Math.round(r[2 + L.ms] / ends) : null, avgTier: mean(r[2 + L.tier_sum], r[2 + L.tier_n], 2),
+          avgScore: mean(r[2 + L.score_sum], r[2 + L.score_n], 1), unended: r[2 + L.unended]
+        });
+      }
+    }
+
+    // Launch sources over all games, in the contract's order (SQL mergedGroup already grouped by src).
+    const bySource = new Map();
+    for (let i = 0; i < sourceRows.length; i++) bySource.set(sourceRows[i][0], sourceRows[i]);
+    const sources = [];
+    for (let i = 0; i < SOURCES.length; i++) {
+      const src = SOURCES[i], r = bySource.get(src);
+      if (!r) continue;
+      const opens = r[1 + S.opens];
+      sources.push({
+        src, sessions: r[1 + S.sessions], opens,
+        avgSec: mean(r[1 + S.engaged_ms] / 1000, opens, 1),
+        bounce25Rate: ratio(r[1 + S.bounces_25s], opens)
       });
-
-    // Launch sources over all games, in the contract's order.
-    const bySource = sumRows(sourceRows, 1);
-    const sources = SOURCES.filter(src => bySource.has(src)).map(src => {
-      const { v } = bySource.get(src);
-      return group({ src }, v[S.sessions], () => ({
-        opens: v[S.opens],
-        avgSec: mean(v[S.engaged_ms] / 1000, v[S.opens], 1),
-        bounce25Rate: ratio(v[S.bounces_25s], v[S.opens])
-      }));
-    });
+    }
 
     // Coarse device buckets against smoothness, input latency and load time.
     const devices = {};
-    DEVICES.forEach(([, name], i) => {
-      const byValue = new Map();
-      for (const row of deviceRows) sumInto(byValue, row[i], row.slice(3));
-      devices[name] = [...byValue.keys()].sort((x, y) => x - y).map(value => {
-        const v = byValue.get(value), loads = v[V.loads], loadBuckets = pick(v, V_LD);
-        return group({ value }, v[V.sessions], () => ({
-          frames: frames(v, V), il: vector(v, V, IL), avgLoadMs: loads ? Math.round(v[V.load_ms] / loads) : null,
-          loadBuckets, p95LoadMs: p95LoadMs(loadBuckets)
-        }));
+    for (let i = 0; i < DEVICES.length; i++) {
+      const name = DEVICES[i][1], byValue = new Map();
+      for (let r = 0; r < deviceRows.length; r++) {
+        const row = deviceRows[r], key = row[i];
+        let into = byValue.get(key);
+        if (!into) {
+          into = row.slice(3);
+          byValue.set(key, into);
+        } else {
+          for (let j = 3; j < row.length; j++) into[j - 3] += row[j];
+        }
+      }
+      const vals = [...byValue.keys()].sort((x, y) => x - y);
+      devices[name] = vals.map(value => {
+        const v = byValue.get(value), loads = v[V.loads];
+        const f0 = v[V.f0], f1 = v[V.f1], f2 = v[V.f2], f3 = v[V.f3], fAll = f0 + f1 + f2 + f3;
+        const loadBuckets = [v[V_LD[0]], v[V_LD[1]], v[V_LD[2]], v[V_LD[3]], v[V_LD[4]]], devP95 = p95Load(loadBuckets);
+        return {
+          value, sessions: v[V.sessions],
+          frames: { counts: [f0, f1, f2, f3], smoothShare: ratio(f0, fAll), stallShare: ratio(f3, fAll) },
+          il: [v[V.il0], v[V.il1], v[V.il2], v[V.il3], v[V.il4], v[V.il5]],
+          avgLoadMs: loads ? Math.round(v[V.load_ms] / loads) : null,
+          loadBuckets, p95LoadMs: devP95.ms, p95LoadOpen: devP95.open
+        };
       });
-    });
+    }
 
     // How far the numbers can be trusted (the days of the facts only).
     const quality = {
@@ -1704,10 +1802,11 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       oldVersionSessionShare: ratio(facts[D.v2_sessions], facts[D.sessions])
     };
 
+    const fleetP95 = p95Load(fleetLoadBuckets);
     // The clock goes last, when the answer is sent (withClock).
     return {
       v: 1, range: { from, to, days: daily.length, legacyUntil: conf.legacyUntil, factsSince: conf.factsSince },
-      minSessions: MIN_SESSIONS, totals, portalVitals, loadBuckets: fleetLoadBuckets, p95LoadMs: p95LoadMs(fleetLoadBuckets),
+      minSessions: MIN_SESSIONS, totals, portalVitals, loadBuckets: fleetLoadBuckets, p95LoadMs: fleetP95.ms, p95LoadOpen: fleetP95.open,
       daily, perfDaily, builds, games, levels, sources, devices, modes, quality
     };
   }

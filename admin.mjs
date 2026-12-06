@@ -7,11 +7,12 @@
 // rows of a day add up whatever their a (rollups.mjs). Every answer takes at most 20
 // statements, and JavaScript only merges small rows per day, game or PC. Pure apart from
 // the store context it is given (adminViews(ctx)).
-import { A_KEYS, LD, METRICS, METRIC_SUMS, ROLLUPS, p95LoadMs, rollupSelect, statK2 } from './rollups.mjs';
+import { A_KEYS, LD, METRICS, METRIC_SUMS, ROLLUPS, p95Load, rollupSelect, statK2 } from './rollups.mjs';
 
 const DAY_MS = 86400000;
-// A PC is choppy under 90% smooth frames (as the dashboard's insights say).
-const CHOPPY = 0.9;
+// A PC is choppy under 90% smooth frames (matched by shownRate, with a 60-frame minimum floor).
+const CHOPPY_PCT = 90;
+const CHOPPY_MIN_FRAMES = 60;
 
 const utcDay = ms => new Date(ms).toISOString().slice(0, 10);
 const addDays = (day, n) => utcDay(Date.parse(day + 'T00:00:00Z') + n * DAY_MS);
@@ -68,13 +69,14 @@ const statsKept = (one, sums) => `INSERT INTO kpi_cache (key, made, rows) SELECT
   'WHERE NOT EXISTS (SELECT 1 FROM kpi_cache WHERE key = ?4)';
 
 // PCs (not '' : v2 and unknown PCs) over the rolled days ?1..?2 (or the open days); the PCs'
-// own rows (?1, a JSON array of codes); and the build of the PC seen last since ?1.
+// own rows (?1, a JSON array of codes); and the dominant build among active PCs in range
+// (most PCs, tie-broken by latest last_s then build hash).
 const PC_SUMS = ['sessions', 'engaged_ms', 'opens', 'loads', 'load_ms', 'errors', 'f0', 'f1', 'f2', 'f3',
   'il0', 'il1', 'il2', 'il3', 'il4', 'il5', ...LD];
 const PC_DAYS = src => `SELECT x.p AS p, COUNT(*) AS days, ${sums('x', PC_SUMS)} FROM ${src.from} WHERE ${src.days} AND x.p <> '' GROUP BY 1`;
 const PC_INFO = L => `SELECT p, z, k, cores, mem, screen, date(${L('first_s')}, 'unixepoch') AS first_day, ` +
   `date(${L('last_s')}, 'unixepoch') AS last_day FROM st_pcs WHERE p IN ${IN_JSON(1)}`;
-const PC_BUILD = 'SELECT k FROM st_pcs WHERE last_s >= ?1 ORDER BY last_s DESC, k LIMIT 1';
+const PC_BUILD = `SELECT k FROM st_pcs WHERE p IN ${IN_JSON(1)} AND last_s >= ?2 AND k <> '' GROUP BY k ORDER BY COUNT(*) DESC, MAX(last_s) DESC, k LIMIT 1`;
 
 // Recount: every rolled day since facts_since (and not trimmed) waits for a recount (dirty
 // 3: a diff re-roll, which writes only the rows that changed, so a recount costs a few
@@ -173,18 +175,20 @@ export function adminViews(ctx) {
     for (const [from, n] of closedPart?.flowsIn || []) flowsIn.set(from, (flowsIn.get(from) || 0) + n);
     const top = (map, name) => [...map].sort((a, b) => b[1] - a[1] || natural(a[0], b[0])).map(([key, n]) => ({ [name]: key, n }));
     const days = dayList(from, to);
+    const totalP95 = p95Load(totalLd);
     return answer(now, {
       slug, range: range(from, to),
-      loadBuckets: totalLd, p95LoadMs: p95LoadMs(totalLd), errorSubs: totalSubs,
+      loadBuckets: totalLd, p95LoadMs: totalP95.ms, p95LoadOpen: totalP95.open, errorSubs: totalSubs,
       daily: days.map(day => { const d = byDay.get(day) || { ms: 0, opens: 0 }; return { day, minutes: minutes(d.ms), opens: d.opens }; }),
       perfDaily: days.map(day => {
         const d = byDay.get(day);
         if (!d) return { day, opens: 0, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0,
-          loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } };
+          loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, p95LoadOpen: false, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } };
+        const dayP95 = p95Load(d.ld);
         return {
           day, opens: d.opens, smoothShare: ratio(d.f0, d.fAll), stallShare: ratio(d.f3, d.fAll), frames: d.fAll,
           avgLoadMs: d.loads ? Math.round(d.loadMs / d.loads) : null, loads: d.loads,
-          loadBuckets: d.ld, p95LoadMs: p95LoadMs(d.ld),
+          loadBuckets: d.ld, p95LoadMs: dayP95.ms, p95LoadOpen: dayP95.open,
           errors: { t: d.et, x: d.ex, l: d.el }, errorSubs: { webgl: d.ew, script: d.es, boot: d.eb }
         };
       }),
@@ -214,8 +218,8 @@ export function adminViews(ctx) {
   }
 
   // GET /v1/admin/pcs: every PC with a code that played in the period: days, sessions,
-  // minutes, picture smoothness, loading, slow responses, failures; its zone and build, and
-  // flags.
+  // minutes, picture smoothness, loading, slow responses, failures; its zone, hardware,
+  // sample counts, build and flags.
   async function pcs({ from, to }, now = Date.now()) {
     await ensure(now);
     const period = spans(from, to, now), keys = partKeys(['pcs', from, to], period.rolled, period.open, now);
@@ -240,22 +244,25 @@ export function adminViews(ctx) {
     const info = new Map();
     let build = null;
     if (by.size) {
-      await perform([[bound(PC_INFO(wide(now).local), [json([...by.keys()])]), r => { for (const row of r.results) info.set(row.p, row); }],
-        [bound(PC_BUILD, [lo]), r => { build = r.results[0]?.k ?? null; }]], now);
+      const activePcs = json([...by.keys()]);
+      await perform([[bound(PC_INFO(wide(now).local), [activePcs]), r => { for (const row of r.results) info.set(row.p, row); }],
+        [bound(PC_BUILD, [activePcs, lo]), r => { build = r.results[0]?.k ?? null; }]], now);
     }
     return answer(now, {
       range: range(from, to),
       pcs: [...by.values()].sort((a, b) => natural(a.p, b.p)).map(x => {
         const pc = info.get(x.p) || {}, frames = x.f0 + x.f1 + x.f2 + x.f3, il = x.il0 + x.il1 + x.il2 + x.il3 + x.il4 + x.il5;
-        const loadBuckets = LD.map(c => x[c] || 0);
+        const loadBuckets = LD.map(c => x[c] || 0), p95 = p95Load(loadBuckets);
         const smoothShare = ratio(x.f0, frames), flags = [];
-        if (smoothShare !== null && smoothShare < CHOPPY) flags.push('choppy');
+        if (smoothShare !== null && frames >= CHOPPY_MIN_FRAMES && Math.round(smoothShare * 100) < CHOPPY_PCT) flags.push('choppy');
         if (build && pc.k && pc.k !== build) flags.push('old');
         return { p: x.p, label: x.p.slice(0, 4).toUpperCase(), firstDay: pc.first_day ?? null, lastDay: pc.last_day ?? null, days: x.days,
           sessions: x.sessions, minutes: minutes(x.engaged_ms), smoothShare,
           stallShare: ratio(x.f3, frames), avgLoadMs: x.loads ? Math.round(x.load_ms / x.loads) : null,
-          loadBuckets, p95LoadMs: p95LoadMs(loadBuckets), slowInputShare: ratio(x.il4 + x.il5, il),
-          errors: x.errors, z: pc.z ?? '', build: pc.k ?? '', flags };
+          loadBuckets, p95LoadMs: p95.ms, p95LoadOpen: p95.open, slowInputShare: ratio(x.il4 + x.il5, il),
+          errors: x.errors, z: pc.z ?? '', build: pc.k ?? '',
+          cores: pc.cores ?? null, mem: pc.mem ?? null, screen: pc.screen ?? null,
+          frames, loads: x.loads, inputs: il, flags };
       })
     });
   }

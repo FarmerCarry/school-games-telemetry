@@ -100,10 +100,10 @@
     var raw = max / count, mag = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / mag;
     return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * mag;
   }
-  // The charts count play sessions and whole minutes: a step is never below 1.
-  function ticks(max, count) {
-    if (!(max > 0)) return [0, 1];
-    var step = Math.max(1, niceStep(max, count || 4)), out = [];
+  // The charts count play sessions and whole minutes: a step is never below minStep (default 1).
+  function ticks(max, count, minStep) {
+    if (!(max > 0)) return [0, minStep || 1];
+    var step = Math.max(minStep || 1, niceStep(max, count || 4)), out = [];
     for (var v = 0; v <= max + step * 0.999; v += step) out.push(Math.round(v * 1000) / 1000);
     if (out[out.length - 1] < max) out.push(out[out.length - 1] + step);
     return out;
@@ -151,9 +151,10 @@
     var W = Math.max(opts.minWidth || 260, Math.floor(host.clientWidth || 600)), H = opts.height || 200;
     var values = points.map(function (p) { return p.value; }).filter(function (v) { return v != null; });
     var max = Math.max.apply(null, values.concat([0, opts.max || 0]));
-    var yt = ticks(max || 1, H < 180 ? 3 : 4), yMax = yt[yt.length - 1];
+    var yt = ticks(max || 1, H < 180 ? 3 : 4, opts.minStep), yMax = yt[yt.length - 1];
     var axis = opts.axis || compact, format = opts.format || compact;
-    var font = '12px ' + getComputedStyle(host).fontFamily;
+    var family = getComputedStyle(host).fontFamily;
+    var font = '12px ' + family;
     var axisW = Math.ceil(Math.max.apply(null, yt.map(function (v) { return textWidth(axis(v), font); }))) + 10;
     var top = opts.markers && opts.markers.length ? 28 : 22, bottom = 26, padEnd = 12;
     var left = rtl ? padEnd : axisW, right = rtl ? W - axisW : W - padEnd;
@@ -201,13 +202,13 @@
     }
     // Optional vertical deploy-version markers where the dominant site build changed.
     if (opts.markers && opts.markers.length) {
-      var mGroup = s('g', { class: 'deploy-markers' }, svg), mPlaced = [];
+      var mGroup = s('g', { class: 'deploy-markers' }, svg), mPlaced = [], mFont = '11px ' + family;
       opts.markers.forEach(function (m) {
         if (m.index < 0 || m.index >= n) return;
         var mx = r1(X(m.index)) + 0.5;
         s('line', { x1: mx, x2: mx, y1: top - 4, y2: Y(0), class: 'deploy-line' }, mGroup);
         if (m.label) {
-          var mw = textWidth(m.label, '11px ' + getComputedStyle(host).fontFamily) + 8;
+          var mw = textWidth(m.label, mFont) + 8;
           var x0 = Math.max(Math.min(left, right), Math.min(Math.max(left, right) - mw, mx - mw / 2));
           if (!mPlaced.some(function (b) { return x0 < b[1] + 4 && x0 + mw > b[0] - 4; })) {
             mPlaced.push([x0, x0 + mw]);
@@ -319,7 +320,7 @@
     var bars = opts.bars, n = bars.length, rtl = !!opts.rtl;
     var W = Math.max(opts.minWidth || 240, Math.floor(host.clientWidth || 500)), H = opts.height || 180;
     var totals = bars.map(function (b) { return b.parts ? b.parts.reduce(function (a, p) { return a + (p.value || 0); }, 0) : b.value || 0; });
-    var yt = ticks(Math.max.apply(null, totals.concat([opts.max || 0, 0])) || 1, H < 160 ? 3 : 4), yMax = yt[yt.length - 1];
+    var yt = ticks(Math.max.apply(null, totals.concat([opts.max || 0, 0])) || 1, H < 160 ? 3 : 4, opts.minStep), yMax = yt[yt.length - 1];
     var axis = opts.axis || compact;
     var font = '12px ' + getComputedStyle(host).fontFamily;
     var axisW = Math.ceil(Math.max.apply(null, yt.map(function (v) { return textWidth(axis(v), font); }))) + 10;
@@ -534,7 +535,7 @@
       h('span', { class: 'swatch' }, li).style.background = opts.colors[i];
       h('span', null, li, name);
     });
-    var box = h('div', { class: 'stack-rows', role: 'list', 'aria-label': opts.name }, host), draws = [];
+    var box = h('div', { class: 'stack-rows', role: 'list', 'aria-label': opts.name }, host), items = [];
     opts.rows.forEach(function (row) {
       var line = h('div', { class: 'stack-row mark', role: 'listitem' }, box);
       var label = h('span', { class: 'stack-label' + (row.chip ? ' is-small' : '') }, line, row.label);
@@ -542,10 +543,11 @@
       var bar = h('span', { class: 'stack-host' }, line);
       if (row.valueText) h('span', { class: 'stack-value' }, line, row.valueText);
       var parts = row.parts.map(function (p, i) { return { value: p.value || 0, color: opts.colors[i] }; });
-      draws.push(function () { stackedBar(bar, parts, { rtl: opts.rtl, height: 12 }); });
+      items.push({ bar: bar, parts: parts });
       if (row.tip) interactive(line, row.tip);
     });
-    draws.forEach(function (fn) { fn(); });
+    var widths = items.map(function (it) { return it.bar.clientWidth || 200; });
+    items.forEach(function (it, i) { stackedBar(it.bar, it.parts, { rtl: opts.rtl, height: 12, width: widths[i] }); });
     return box;
   }
 
@@ -554,7 +556,7 @@
   // column after it). Narrow: the label and value on a line above the bar.
   // Text anchors are logical (start = the reading side) and follow the page direction.
   // opts: { rows: [{ label, value, valueText, sub, chip, tip, color }], max, color, rtl, name, track }
-  // chip: the small-sample note ("based on 2 children"), drawn as a pill after the
+  // chip: the small-sample note ("based on 12 tries"), drawn as a pill after the
   // value (in the narrow layout, after the sub text); that row's label turns secondary.
   function barList(host, opts) {
     host.textContent = '';
@@ -575,8 +577,12 @@
     var labelNeed = Math.max.apply(null, rows.map(function (r) { return textWidth(r.label, labelFont); }).concat([0]));
     var tail = valueW + (subW ? subW + 10 : 0) + 10;
     var inline = W >= 520 && W - Math.min(labelNeed + 16, 260) - tail >= 160;
+    var narrowSubBelow = !inline && rows.some(function (r) {
+      if (!r.sub) return false;
+      return W - textWidth(r.valueText, valueFont) - textWidth(r.sub, subFont) - 24 < 90;
+    });
     var dir = rtl ? 'rtl' : 'ltr';
-    var rowH = inline ? 30 : 40, barH = inline ? 10 : 8, top = 2;
+    var rowH = inline ? 30 : narrowSubBelow ? 54 : 40, barH = inline ? 10 : 8, top = 2;
     var H = rows.length * rowH + top;
     var svg = s('svg', { width: W, height: H, viewBox: '0 0 ' + W + ' ' + H, class: 'chart bars' + (inline ? ' is-inline' : ''),
       role: 'list', 'aria-label': opts.name }, host);
@@ -586,7 +592,8 @@
       var y = top + i * rowH;
       var g = s('g', { class: 'mark', role: 'listitem' }, svg);
       s('rect', { x: 0, y: y, width: W, height: rowH, class: 'row-hit' }, g);
-      var w = row.value > 0 ? Math.max(2, (row.value / max) * (barEnd - labelW)) : 0;
+      var ratio = row.value > 0 ? Math.min(1, row.value / max) : 0;
+      var w = ratio > 0 ? Math.max(2, ratio * (barEnd - labelW)) : 0;
       var color = row.color || opts.color;
       if (inline) {
         var mid = y + rowH / 2, by = mid - barH / 2, base = mid + 4.5;
@@ -604,14 +611,16 @@
           s('text', { x: X(sx + 8), y: base - 0.5, class: 'bar-sub chip-text', 'text-anchor': 'start', direction: dir }, g, row.pill);
         }
       } else {
-        var rowValueW = textWidth(row.valueText, valueFont), rowSubW = row.sub ? textWidth(row.sub, subFont) + 10 : 0;
+        var rowValueW = textWidth(row.valueText, valueFont), rowSubW = !narrowSubBelow && row.sub ? textWidth(row.sub, subFont) + 10 : 0;
         var nvdir = dirOf(row.valueText, rtl);
-        s('text', { x: X(0), y: y + 14, class: 'bar-label' + (row.pill ? ' is-small' : ''), 'text-anchor': 'start', direction: dir }, g, fit(row.label, W - rowValueW - rowSubW - 14, labelFont));
-        if (row.sub) s('text', { x: X(W - rowValueW - 8), y: y + 14, class: 'bar-sub', 'text-anchor': 'end', direction: dir }, g, row.sub);
+        var labelAvail = Math.max(40, W - rowValueW - rowSubW - 14);
+        s('text', { x: X(0), y: y + 14, class: 'bar-label' + (row.pill ? ' is-small' : ''), 'text-anchor': 'start', direction: dir }, g, fit(row.label, labelAvail, labelFont));
+        if (row.sub && !narrowSubBelow) s('text', { x: X(W - rowValueW - 8), y: y + 14, class: 'bar-sub', 'text-anchor': 'end', direction: dir }, g, row.sub);
         s('text', { x: X(W), y: y + 14, class: 'bar-value', 'text-anchor': nvdir === dir ? 'end' : 'start', direction: nvdir }, g, row.valueText);
-        var sy = y + 22, sw = row.value > 0 ? Math.max(2, (row.value / max) * W) : 0;
+        var sy = y + 22, sw = ratio > 0 ? Math.max(2, ratio * W) : 0;
         if (track) s('path', { d: barPath(X(0), X(W), sy, barH, 4), class: 'track' }, g);
         if (sw) s('path', { d: barPath(X(0), X(sw), sy, barH, 4), fill: color, class: 'bar' }, g);
+        if (row.sub && narrowSubBelow) s('text', { x: X(0), y: y + 45, class: 'bar-sub', 'text-anchor': 'start', direction: dir }, g, fit(row.sub, W - 4, subFont));
       }
       if (row.tip) interactive(g, row.tip);
     });

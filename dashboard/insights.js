@@ -83,6 +83,7 @@
   // Performance regression (7d vs prior 21d) & tiered severity thresholds (kept separate from T).
   const PERF_T = Object.freeze({
     MIN_FRAMES: 500,           // min frames in both windows for smoothness regression
+    MIN_CHOPPY_FRAMES: 300,    // min frames before flagging a game choppy in pcHealth
     SMOOTH_DROP: 0.05,         // >= 5 pp drop in smooth motion
     MIN_LOADS: 10,             // min loads in both windows for load-time regression
     LOAD_PCT: 0.40,            // >= +40% relative load jump ...
@@ -95,9 +96,18 @@
     CRIT_SLOW_INPUT: 0.20,     // >= 20% slow input = critical (10-19% = warning)
     CRIT_FAIL_RATE: 0.05,      // >= 5% fail rate = critical
     CRIT_SCRIPT_ERRS: 3,       // >= 3 JS script crashes (x) = critical
-    MIN_INPUTS: 20             // sample-size floor for input-latency confidence
+    MIN_INPUTS: 20,            // sample-size floor for input-latency confidence
+    DEPLOY_MIN_SESSIONS: 10,   // min sessions per build before deploy gate judges regressed/improved
+    DEPLOY_MIN_FRAMES: 500,    // min frames per build for smoothness delta judgment
+    DEPLOY_MIN_LOADS: 10,      // min loads per build for load-time delta judgment
+    DEPLOY_MIN_LCP: 10,        // min LCP samples per build for LCP delta judgment
+    DEPLOY_MIN_INP: 10,        // min INP samples per build for INP delta judgment
+    DEPLOY_MIN_OPENS: 20,      // min opens per build for fail-rate delta judgment
+    DEPLOY_FAIL_JUMP: 0.02,    // >= +2 pp fail-rate jump ...
+    DEPLOY_FAIL_MIN: 0.03,     // ... with >= 3% current fail rate triggers regressed
+    DEPLOY_INP_DROP: 0.05      // >= 5 pp drop in INP good share triggers regressed
   });
-  const KIND_ORDER = ['regression', 'stuck', 'hard', 'favourite', 'health', 'returning', 'trend', 'easy', 'hearts'];
+  const KIND_ORDER = ['regression', 'health', 'stuck', 'hard', 'favourite', 'returning', 'trend', 'easy', 'hearts'];
   const MAX_INSIGHTS = 5;
   const VERDICT_RANK = { hard: 0, easy: 1, right: 2, few: 3, none: 4, missing: 5 };
   // An early sign sorts after the firm verdict of the same kind.
@@ -480,8 +490,10 @@
   }
 
   // Bucket-interpolated p95 load time (ms) from 5-bucket counts ([<250, 250-499, 500-999, 1000-2499, >=2500]).
-  const LOAD_EDGES = [0, 250, 500, 1000, 2500, 5000];
-  function p95LoadMs(buckets) {
+  // Never fabricates a value above 2500 ms inside the open-ended >=2500 ms bucket (ld4): returns
+  // lower bound 2500 with open: true so the UI renders ">=2.5 s" honestly.
+  const LOAD_EDGES = [0, 250, 500, 1000, 2500];
+  function p95LoadCalc(buckets) {
     const arr = list(buckets);
     if (arr.length < 5) return null;
     let total = 0;
@@ -489,21 +501,84 @@
     if (!total) return null;
     const target = total * 0.95;
     let seen = 0;
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 4; i++) {
       const c = num(arr[i]) || 0;
       if (seen + c >= target && c > 0) {
         const lo = LOAD_EDGES[i], hi = LOAD_EDGES[i + 1];
-        return Math.round(lo + (hi - lo) * Math.max(0, Math.min(1, (target - seen) / c)));
+        return { ms: Math.round(lo + (hi - lo) * Math.max(0, Math.min(1, (target - seen) / c))), open: false };
       }
       seen += c;
     }
-    return LOAD_EDGES[5];
+    return { ms: LOAD_EDGES[4], open: true };
+  }
+  function p95LoadMs(buckets) {
+    const r = p95LoadCalc(buckets);
+    return r ? r.ms : null;
+  }
+  function p95LoadOpen(buckets) {
+    const r = p95LoadCalc(buckets);
+    return !!(r && r.open);
+  }
+  function p95Load(buckets, givenMs, givenOpen) {
+    const fromBuckets = p95LoadCalc(buckets);
+    if (typeof givenOpen === 'boolean') {
+      const ms = num(givenMs) ?? (fromBuckets ? fromBuckets.ms : null);
+      return { ms: givenOpen && ms !== null ? Math.min(ms, LOAD_EDGES[4]) : ms, open: givenOpen };
+    }
+    if (fromBuckets) return fromBuckets;
+    const ms = num(givenMs);
+    if (ms === null) return { ms: null, open: false };
+    return ms > LOAD_EDGES[4] ? { ms: LOAD_EDGES[4], open: true } : { ms, open: false };
+  }
+
+  // Mutually exclusive failure breakdown combining primary error kinds (t/x/l) with specific
+  // errorSubs (webgl/script/boot) so rendered chips NEVER double-count or exceed total fails.
+  function errorBreakdown(errors, errorSubs) {
+    const e = errors || {}, s = errorSubs || {};
+    let t = Math.max(0, Math.round(num(e.t) || 0));
+    let x = Math.max(0, Math.round(num(e.x) || 0));
+    let l = Math.max(0, Math.round(num(e.l) || 0));
+    const total = t + x + l;
+    if (!total) return [];
+    let ew = Math.max(0, Math.round(num(s.webgl) || 0));
+    let es = Math.max(0, Math.round(num(s.script) || 0));
+    let eb = Math.max(0, Math.round(num(s.boot) || 0));
+    const subSum = ew + es + eb;
+    if (!subSum) {
+      const out = [];
+      if (x > 0) out.push({ kind: 'x', count: x, sub: false });
+      if (t > 0) out.push({ kind: 't', count: t, sub: false });
+      if (l > 0) out.push({ kind: 'l', count: l, sub: false });
+      return out;
+    }
+    // Cap subcategory counts so their combined sum can never exceed total failures.
+    let cap = total;
+    ew = Math.min(ew, cap); cap -= ew;
+    es = Math.min(es, cap); cap -= es;
+    eb = Math.min(eb, cap);
+    // Attribute webgl/script to x first; absorb any excess + boot across remaining x -> l -> t.
+    let remX = Math.max(0, x - ew - es);
+    let absorb = Math.max(0, (ew + es) - x) + eb;
+    const takeX = Math.min(remX, absorb); remX -= takeX; absorb -= takeX;
+    const takeL = Math.min(l, absorb); l -= takeL; absorb -= takeL;
+    const takeT = Math.min(t, absorb); t -= takeT;
+    const out = [];
+    if (ew > 0) out.push({ kind: 'webgl', count: ew, sub: true });
+    const jsCount = es + remX;
+    if (jsCount > 0) out.push({ kind: 'x', count: jsCount, sub: es > 0 });
+    if (eb > 0) out.push({ kind: 'boot', count: eb, sub: true });
+    if (t > 0) out.push({ kind: 't', count: t, sub: false });
+    if (l > 0) out.push({ kind: 'l', count: l, sub: false });
+    return out;
   }
 
   // Portal Core Web Vitals + Light Mode adoption summary with Google CWV 75th-percentile share ratings.
+  // Evaluates LCP, INP, CLS, FCP, and Light Mode independently so non-LCP sessions are never wiped.
   function portalVitals(kpis) {
     const pv = kpis && kpis.portalVitals && typeof kpis.portalVitals === 'object' ? kpis.portalVitals : null;
     const samples = pv ? num(pv.samples) || 0 : 0;
+    const inpSamples = pv && num(pv.inpSamples) !== null ? num(pv.inpSamples) : null;
+    const clsSamples = pv && num(pv.clsSamples) !== null ? num(pv.clsSamples) : null;
     const rate = (v, good, poor) => v === null ? null : v <= good ? 'good' : v <= poor ? 'warn' : 'poor';
     const shareRating = (goodShare, poorShare, avgVal, goodMax, warnMax) => {
       if (typeof goodShare === 'number' && typeof poorShare === 'number') {
@@ -511,72 +586,112 @@
       }
       return rate(avgVal, goodMax, warnMax);
     };
-    if (!pv || samples <= 0) {
-      return {
-        samples: 0,
-        avgLcpMs: null, lcpRating: null, lcpGoodShare: null, lcpPoorShare: null,
-        avgInpMs: null, inpRating: null, inpGoodShare: null, inpPoorShare: null,
-        avgCls: null, clsRating: null, clsGoodShare: null, clsPoorShare: null,
-        avgFcpMs: null, fcpRating: null,
-        lightModeShare: null, lightSessions: pv ? num(pv.lightSessions) || 0 : 0
-      };
-    }
-    const avgLcpMs = num(pv.avgLcpMs), avgInpMs = num(pv.avgInpMs), avgCls = num(pv.avgCls), avgFcpMs = num(pv.avgFcpMs);
-    const lcpGoodShare = num(pv.lcpGoodShare), lcpPoorShare = num(pv.lcpPoorShare);
-    const inpGoodShare = num(pv.inpGoodShare), inpPoorShare = num(pv.inpPoorShare);
-    const clsGoodShare = num(pv.clsGoodShare), clsPoorShare = num(pv.clsPoorShare);
+    const avgLcpMs = pv ? num(pv.avgLcpMs) : null;
+    const avgInpMs = pv ? num(pv.avgInpMs) : null;
+    const avgCls = pv ? num(pv.avgCls) : null;
+    const avgFcpMs = pv ? num(pv.avgFcpMs) : null;
+    const lcpGoodShare = pv ? num(pv.lcpGoodShare) : null;
+    const lcpPoorShare = pv ? num(pv.lcpPoorShare) : null;
+    const inpGoodShare = pv ? num(pv.inpGoodShare) : null;
+    const inpPoorShare = pv ? num(pv.inpPoorShare) : null;
+    const clsGoodShare = pv ? num(pv.clsGoodShare) : null;
+    const clsPoorShare = pv ? num(pv.clsPoorShare) : null;
+    const lightModeShare = pv ? num(pv.lightModeShare) : null;
+    const lightSessions = pv ? num(pv.lightSessions) || 0 : 0;
+    const hasAny = samples > 0 || (inpSamples || 0) > 0 || (clsSamples || 0) > 0 ||
+      avgLcpMs !== null || avgInpMs !== null || avgCls !== null || avgFcpMs !== null ||
+      lightSessions > 0 || lightModeShare !== null;
     return {
-      samples,
+      samples, inpSamples, clsSamples, hasAny,
       avgLcpMs, lcpRating: shareRating(lcpGoodShare, lcpPoorShare, avgLcpMs, 2500, 4000), lcpGoodShare, lcpPoorShare,
       avgInpMs, inpRating: shareRating(inpGoodShare, inpPoorShare, avgInpMs, 200, 500), inpGoodShare, inpPoorShare,
       avgCls, clsRating: shareRating(clsGoodShare, clsPoorShare, avgCls, 0.1, 0.25), clsGoodShare, clsPoorShare,
       avgFcpMs, fcpRating: rate(avgFcpMs, 1800, 3000),
-      lightModeShare: num(pv.lightModeShare), lightSessions: num(pv.lightSessions) || 0
+      lightModeShare, lightSessions
     };
   }
 
-  // Per-deploy build quality summary with delta vs prior build (newest-first).
+  // Per-deploy build quality summary with delta vs prior build (newest-first), sample floors,
+  // wire-version isolation (v3 never compared to legacy v2), and fail-rate / INP regression detection.
   function deployBuilds(kpis) {
     const raw = list(kpis && kpis.builds).filter(b => b && typeof b === 'object' && typeof b.build === 'string' && b.build);
+    const hasEnough = (curCount, prevCount, min) => (curCount === null || curCount >= min) && (prevCount === null || prevCount >= min);
     return raw.map((b, i) => {
-      const prev = raw[i + 1] || null;
+      const wire = num(b.wire);
+      let prev = null;
+      for (let j = i + 1; j < raw.length; j++) {
+        const cand = raw[j];
+        if ((num(cand.sessions) || 0) < PERF_T.DEPLOY_MIN_SESSIONS) continue;
+        const candWire = num(cand.wire);
+        if (wire !== null && candWire !== null && candWire !== wire) continue;
+        prev = cand;
+        break;
+      }
       const sessions = num(b.sessions) || 0, opens = num(b.opens) || 0;
+      const frames = num(b.frames), loads = num(b.loads);
+      const lcpSamples = num(b.lcpSamples), inpSamples = num(b.inpSamples);
       const smoothShare = num(b.smoothShare), stallShare = num(b.stallShare);
       const avgLoadMs = num(b.avgLoadMs);
       const rawLb = list(b.loadBuckets);
       const loadBuckets = rawLb.length >= 5 ? [0, 1, 2, 3, 4].map(j => num(rawLb[j]) || 0) : [0, 0, 0, 0, 0];
-      const p95 = num(b.p95LoadMs) ?? p95LoadMs(loadBuckets);
+      const p95 = p95Load(loadBuckets, b.p95LoadMs, b.p95LoadOpen);
       const errors = num(b.errors) || 0;
       const failRate = num(b.failRate) ?? (opens ? errors / opens : null);
       const avgLcpMs = num(b.avgLcpMs), lcpGoodShare = num(b.lcpGoodShare), inpGoodShare = num(b.inpGoodShare);
+      const prevOpens = prev ? num(prev.opens) || 0 : 0;
+      const prevFrames = prev ? num(prev.frames) : null;
+      const prevLoads = prev ? num(prev.loads) : null;
+      const prevLcpSamples = prev ? num(prev.lcpSamples) : null;
+      const prevInpSamples = prev ? num(prev.inpSamples) : null;
       const prevSmooth = prev ? num(prev.smoothShare) : null;
       const prevLoad = prev ? num(prev.avgLoadMs) : null;
       const prevLcp = prev ? num(prev.avgLcpMs) : null;
+      const prevFail = prev ? (num(prev.failRate) ?? (prevOpens ? (num(prev.errors) || 0) / prevOpens : null)) : null;
+      const prevInp = prev ? num(prev.inpGoodShare) : null;
       const smoothDelta = prev && smoothShare !== null && prevSmooth !== null
         ? Math.round((smoothShare - prevSmooth) * 10000) / 10000 : null;
       const loadDeltaMs = prev && avgLoadMs !== null && prevLoad !== null ? Math.round(avgLoadMs - prevLoad) : null;
       const lcpDeltaMs = prev && avgLcpMs !== null && prevLcp !== null ? Math.round(avgLcpMs - prevLcp) : null;
+      const failDelta = prev && failRate !== null && prevFail !== null
+        ? Math.round((failRate - prevFail) * 10000) / 10000 : null;
+      const inpDelta = prev && inpGoodShare !== null && prevInp !== null
+        ? Math.round((inpGoodShare - prevInp) * 10000) / 10000 : null;
+      const lowSample = sessions < PERF_T.DEPLOY_MIN_SESSIONS;
       let status = 'baseline';
       if (prev) {
-        const regressed = (smoothDelta !== null && Math.round(smoothDelta * 100) <= -5) ||
-          (loadDeltaMs !== null && loadDeltaMs >= 400) ||
-          (lcpDeltaMs !== null && lcpDeltaMs >= 500);
-        const improved = (smoothDelta !== null && Math.round(smoothDelta * 100) >= 3) ||
-          (loadDeltaMs !== null && loadDeltaMs <= -250) ||
-          (lcpDeltaMs !== null && lcpDeltaMs <= -300);
-        status = regressed ? 'regressed' : improved ? 'improved' : 'steady';
+        if (lowSample) {
+          status = 'low';
+        } else {
+          const smoothOk = hasEnough(frames, prevFrames, PERF_T.DEPLOY_MIN_FRAMES);
+          const loadOk = hasEnough(loads, prevLoads, PERF_T.DEPLOY_MIN_LOADS);
+          const lcpOk = hasEnough(lcpSamples, prevLcpSamples, PERF_T.DEPLOY_MIN_LCP);
+          const inpOk = hasEnough(inpSamples, prevInpSamples, PERF_T.DEPLOY_MIN_INP);
+          const failOk = opens >= PERF_T.DEPLOY_MIN_OPENS && prevOpens >= PERF_T.DEPLOY_MIN_OPENS;
+          const regressed = (smoothOk && smoothDelta !== null && Math.round(smoothDelta * 100) <= -5) ||
+            (loadOk && loadDeltaMs !== null && loadDeltaMs >= 400) ||
+            (lcpOk && lcpDeltaMs !== null && lcpDeltaMs >= 500) ||
+            (failOk && failDelta !== null && failDelta >= PERF_T.DEPLOY_FAIL_JUMP && failRate >= PERF_T.DEPLOY_FAIL_MIN) ||
+            (inpOk && inpDelta !== null && inpDelta <= -PERF_T.DEPLOY_INP_DROP);
+          const improved = (smoothOk && smoothDelta !== null && Math.round(smoothDelta * 100) >= 3) ||
+            (loadOk && loadDeltaMs !== null && loadDeltaMs <= -250) ||
+            (lcpOk && lcpDeltaMs !== null && lcpDeltaMs <= -300) ||
+            (failOk && failDelta !== null && failDelta <= -PERF_T.DEPLOY_FAIL_JUMP && prevFail >= PERF_T.DEPLOY_FAIL_MIN) ||
+            (inpOk && inpDelta !== null && inpDelta >= PERF_T.DEPLOY_INP_DROP);
+          status = regressed ? 'regressed' : improved ? 'improved' : 'steady';
+        }
       }
       return {
         build: b.build,
         shortBuild: b.build.slice(0, 7),
+        wire,
         firstDay: typeof b.firstDay === 'string' ? b.firstDay : '',
         lastDay: typeof b.lastDay === 'string' ? b.lastDay : '',
-        sessions, opens,
+        sessions, opens, frames, loads, lcpSamples, inpSamples, lowSample,
         smoothShare, stallShare,
-        avgLoadMs, p95LoadMs: p95,
+        avgLoadMs, p95LoadMs: p95.ms, p95LoadOpen: p95.open,
         errors, failRate,
         avgLcpMs, lcpGoodShare, inpGoodShare,
-        smoothDelta, loadDeltaMs, lcpDeltaMs, status
+        smoothDelta, loadDeltaMs, lcpDeltaMs, failDelta, inpDelta, status
       };
     });
   }
@@ -609,7 +724,7 @@
         frames: h.frames || 0, frameCounts: h.frameCounts || [0, 0, 0, 0], p95Band: h.p95Band ?? null,
         loadMs: h.loadMs !== undefined ? h.loadMs : num(g.avgLoadMs),
         loads: h.loads !== undefined ? h.loads : (num(g.loads) || 0),
-        loadBuckets: h.loadBuckets || [0, 0, 0, 0, 0], p95LoadMs: h.p95LoadMs ?? null,
+        loadBuckets: h.loadBuckets || [0, 0, 0, 0, 0], p95LoadMs: h.p95LoadMs ?? null, p95LoadOpen: !!h.p95LoadOpen,
         slowInput: h.slowInput !== undefined ? h.slowInput : slowInput(list(g.il)),
         inputs: h.inputs || 0,
         fails: h.fails || 0, failRate: h.failRate ?? null, errors: h.errors || { t: 0, x: 0, l: 0 },
@@ -659,7 +774,7 @@
       if (n && ms !== null) { loadSum += n * ms; loads += n; }
       const rawLb = list(g.loadBuckets);
       const loadBuckets = [0, 1, 2, 3, 4].map(i => num(rawLb[i]) || 0);
-      const gP95LoadMs = num(g.p95LoadMs) ?? p95LoadMs(loadBuckets);
+      const gP95 = p95Load(loadBuckets, g.p95LoadMs, g.p95LoadOpen);
       const rawErr = g.errors || {}, rawSub = g.errorSubs || {};
       const errors = { t: num(rawErr.t) || 0, x: num(rawErr.x) || 0, l: num(rawErr.l) || 0 };
       const errorSubs = { webgl: num(rawSub.webgl) || 0, script: num(rawSub.script) || 0, boot: num(rawSub.boot) || 0 };
@@ -670,7 +785,7 @@
       const perfReg = perfRegBySlug.get(g.slug) || null;
       const flags = [], flagLevels = {};
       if (perfReg) { flags.push('perfReg'); flagLevels.perfReg = 'crit'; }
-      if (smooth !== null && gFrames > 0 && shownRate(smooth) < T.CHOPPY_SMOOTH) {
+      if (smooth !== null && gFrames >= PERF_T.MIN_CHOPPY_FRAMES && shownRate(smooth) < T.CHOPPY_SMOOTH) {
         flags.push('choppy');
         flagLevels.choppy = (shownRate(smooth) < PERF_T.CRIT_SMOOTH || (stall !== null && stall >= PERF_T.CRIT_STALL)) ? 'crit' : 'warn';
       }
@@ -678,7 +793,7 @@
         flags.push('slowLoad');
         flagLevels.slowLoad = ms >= PERF_T.CRIT_LOAD_MS ? 'crit' : 'warn';
       }
-      if (slow !== null && shownRate(slow) >= T.SLOW_INPUT) {
+      if (slow !== null && gInputs >= PERF_T.MIN_INPUTS && shownRate(slow) >= T.SLOW_INPUT) {
         flags.push('slowInput');
         flagLevels.slowInput = shownRate(slow) >= PERF_T.CRIT_SLOW_INPUT ? 'crit' : 'warn';
       }
@@ -690,7 +805,7 @@
       const severity = critCount ? 'crit' : flags.length ? 'warn' : 'ok';
       return {
         slug: g.slug, smooth, stall, frames: gFrames, frameCounts: fc, p95Band: p95FrameBand(fc),
-        loadMs: ms, loads: n, loadBuckets, p95LoadMs: gP95LoadMs, slowInput: slow, inputs: gInputs,
+        loadMs: ms, loads: n, loadBuckets, p95LoadMs: gP95.ms, p95LoadOpen: gP95.open, slowInput: slow, inputs: gInputs,
         fails, errors, errorSubs, opens, failRate, perfReg, flags, flagLevels, severity
       };
     }).sort((a, b) => {
@@ -703,9 +818,10 @@
     for (const dim of ['cores', 'memory', 'screen']) {
       devices[dim] = list(kpis && kpis.devices && kpis.devices[dim]).filter(shown).map(d => {
         const rawLb = list(d.loadBuckets), lb = [0, 1, 2, 3, 4].map(i => num(rawLb[i]) || 0);
+        const dP95 = p95Load(lb, d.p95LoadMs, d.p95LoadOpen);
         return {
           value: d.value, sessions: num(d.sessions) || 0, smooth: num(d.frames && d.frames.smoothShare),
-          loadMs: num(d.avgLoadMs), loadBuckets: lb, p95LoadMs: num(d.p95LoadMs) ?? p95LoadMs(lb), slowInput: slowInput(list(d.il))
+          loadMs: num(d.avgLoadMs), loadBuckets: lb, p95LoadMs: dP95.ms, p95LoadOpen: dP95.open, slowInput: slowInput(list(d.il))
         };
       });
     }
@@ -745,11 +861,12 @@
     }
     const finish = b => {
       const fTotal = sum(b.fc), ilTotal = sum(b.il), fails = b.errors.t + b.errors.x + b.errors.l;
+      const p95 = p95Load(b.lb);
       return {
         games: b.games, opens: b.opens, frames: fTotal, frameCounts: b.fc, p95Band: p95FrameBand(b.fc),
         smooth: fTotal ? b.fc[0] / fTotal : null, stall: fTotal ? b.fc[3] / fTotal : null,
         loadMs: b.loads ? Math.round(b.loadSum / b.loads) : null, loads: b.loads,
-        loadBuckets: b.lb, p95LoadMs: p95LoadMs(b.lb),
+        loadBuckets: b.lb, p95LoadMs: p95.ms, p95LoadOpen: p95.open,
         slowInput: slowInput(b.il), inputs: ilTotal,
         fails, failRate: b.opens ? fails / b.opens : null, errors: b.errors, errorSubs: b.errorSubs
       };
@@ -764,7 +881,9 @@
     const overall = finish(all);
     if (kpis && Array.isArray(kpis.loadBuckets) && !sum(overall.loadBuckets)) {
       overall.loadBuckets = [0, 1, 2, 3, 4].map(i => num(kpis.loadBuckets[i]) || 0);
-      overall.p95LoadMs = num(kpis.p95LoadMs) ?? p95LoadMs(overall.loadBuckets);
+      const kP95 = p95Load(overall.loadBuckets, kpis.p95LoadMs, kpis.p95LoadOpen);
+      overall.p95LoadMs = kP95.ms;
+      overall.p95LoadOpen = kP95.open;
     }
     return {
       overall,
@@ -872,9 +991,14 @@
         partsEn.push('start failures rose to ' + pct(p.recentFailRate) + ' (from ' + pct(p.priorFailRate) + ')');
         partsAr.push('ارتفع تعذّر التشغيل إلى ' + pctAr(p.recentFailRate) + ' (بعد ' + pctAr(p.priorFailRate) + ')');
       }
-      add('health', 'perf ' + p.slug, ar
-        ? 'تراجع أداء ' + game(p.slug) + ' في آخر 7 أيام: ' + partsAr.join('، و') + '.'
-        : nameOf(p.slug) + ' slowed down in the last 7 days: ' + partsEn.join(' and ') + '.');
+      const onlyErrors = p.errorsSpiked && !p.smoothDropped && !p.loadJumped;
+      add('health', 'perf ' + p.slug, onlyErrors
+        ? (ar
+          ? 'تكرّر تعذّر تشغيل ' + game(p.slug) + ' في آخر 7 أيام: ' + pctAr(p.recentFailRate) + ' من مرات الفتح (بعد ' + pctAr(p.priorFailRate) + ').'
+          : nameOf(p.slug) + ' failed to start more often in the last 7 days: ' + pct(p.recentFailRate) + ' of opens (up from ' + pct(p.priorFailRate) + ').')
+        : (ar
+          ? 'تراجع أداء ' + game(p.slug) + ' في آخر 7 أيام: ' + partsAr.join('، و') + '.'
+          : nameOf(p.slug) + ' slowed down in the last 7 days: ' + partsEn.join(' and ') + '.'));
     }
     const health = pcHealth(kpis);
     health.rows.filter(r => r.flags.includes('fails'))
@@ -1071,9 +1195,9 @@
   }
 
   return Object.freeze({
-    T, PERF_T, KIND_ORDER, shown, small, researchInsights,
+    T, PERF_T, KIND_ORDER, shown, shownRate, small, researchInsights,
     int, decimal, short, pct, duration, seconds, arWord, arTimes, enTimes,
-    catalogName, levelLabel, deviceLabel, p95LoadMs, portalVitals, deployBuilds,
+    catalogName, levelLabel, deviceLabel, p95LoadMs, p95LoadOpen, p95Load, errorBreakdown, portalVitals, deployBuilds,
     favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, perfRegressions, scorecard, duoSummary, pcHealth, fleetHealth, insights
   });
 }));

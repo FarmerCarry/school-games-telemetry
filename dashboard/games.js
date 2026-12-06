@@ -27,28 +27,55 @@
       var rows = ctx.failed(data.stats) ? [] : R.statRows(data.stats);
       var box = h('div', { class: 'card insights-card', id: 'games-insights' }, head);
       ctx.sentences(box, I.researchInsights(gameFacts(ctx, rows), { lang: ctx.lang(), name: ctx.gameName, weekday: ctx.weekdayName }));
-      // Quality scorecard sits ABOVE the 58-game grid so regressions and slow games jump out first.
-      scorecard(ctx, view, k);
+      // Quality scorecard sits ABOVE the game grid so regressions and slow games jump out first.
+      var scRows = I.scorecard(k).rows;
+      var flaggedSlugs = {};
+      scRows.forEach(function (r) { if (r.flags.length) flaggedSlugs[r.slug] = true; });
+      scorecard(ctx, view, scRows);
       duoSection(ctx, view, k);
       var sec = ctx.section(view, 'games-list', T.backToGames);
       var tools = h('div', { class: 'list-tools' }, sec);
-      var by = ctx.choice(tools, 'gamesBy', [{ value: 'minutes', text: T.byMinutes }, { value: 'opens', text: T.byOpens }, { value: 'name', text: T.byName }], 'minutes', T.sortBy);
+      var search = h('input', { type: 'search', id: 'gamesSearch', class: 'games-search', placeholder: T.gamesSearch, 'aria-label': T.gamesSearchLabel,
+        'data-focus': 'games:search', value: ctx.state.choice.gamesQuery || '' }, tools);
+      var group = h('div', { class: 'list-tools-group' }, tools);
+      var filter = ctx.choice(group, 'gamesFilter', [{ value: 'all', text: T.gamesFilterAll }, { value: 'flagged', text: T.gamesFilterFlagged }], 'all', '');
+      var by = ctx.choice(group, 'gamesBy', [{ value: 'minutes', text: T.byMinutes }, { value: 'opens', text: T.byOpens }, { value: 'name', text: T.byName }], 'minutes', T.sortBy);
       var value = { minutes: function (g) { return g.engagedMinutes || 0; }, opens: function (g) { return g.opens || 0; } };
       games.sort(function (a, b) {
         if (by === 'name') return ctx.gameName(a.slug).localeCompare(ctx.gameName(b.slug), ctx.lang());
         return value[by](b) - value[by](a) || (a.slug < b.slug ? -1 : 1);
       });
       var grid = h('ul', { class: 'game-cards' }, sec);
+      var noMatch = h('p', { class: 'note', hidden: true }, sec, T.gamesNoMatch);
       var verdicts = {};
       I.difficultyGrid(k).rows.forEach(function (r) { verdicts[r.slug] = r.verdict; });
+      var names = window.SG_GAME_NAMES || {};
+      var cards = [];
       games.forEach(function (g) {
+        if (filter === 'flagged' && !flaggedSlugs[g.slug]) return;
         var li = h('li', { class: 'game-card', 'data-slug': g.slug }, grid);
         var a = h('a', { href: '#/game/' + encodeURIComponent(g.slug), class: 'game-card-link' }, li);
         h('span', { class: 'game-card-name' }, a, ctx.gameName(g.slug));
         h('span', { class: 'game-card-facts' }, a, [ctx.minutesText(g.engagedMinutes || 0), T.nOpens(g.opens || 0), T.nSessions(g.sessions || 0)].join(' · '));
         var v = verdicts[g.slug];
         if (v && v.code !== 'missing') ctx.verdictNode(h('span', { class: 'game-card-verdict' }, a), v, true);
+        var entry = names[g.slug] || [];
+        var hay = (g.slug + ' ' + (entry[0] || '') + ' ' + (entry[1] || '') + ' ' + ctx.gameName(g.slug)).toLowerCase();
+        cards.push({ li: li, hay: hay });
       });
+      function applySearch() {
+        var q = (search.value || '').trim().toLowerCase();
+        ctx.state.choice.gamesQuery = search.value;
+        var shownCount = 0;
+        cards.forEach(function (c) {
+          var ok = !q || c.hay.indexOf(q) >= 0;
+          c.li.hidden = !ok;
+          if (ok) shownCount++;
+        });
+        noMatch.hidden = shownCount > 0;
+      }
+      search.addEventListener('input', applySearch);
+      applySearch();
       if (ctx.failed(data.stats)) ctx.missing(view, data.stats);
       else {
         persistence(ctx, view, rows);
@@ -60,9 +87,8 @@
 
   // Quality scorecard: sortable table of organic (non-Surprise) avg play time, bounce <25s,
   // stay >=2m, smooth motion, load time, failed starts and opens so weak games jump out immediately.
-  function scorecard(ctx, parent, k) {
+  function scorecard(ctx, parent, rows) {
     var T = ctx.t(), h = ctx.h, I = ctx.I, C = ctx.C;
-    var rows = I.scorecard(k).rows;
     if (!rows.length) return;
     var sec = ctx.section(parent, 'games-scorecard', T.scorecardTitle, T.scorecardSub);
     var box = h('div', { class: 'card', id: 'scorecard-card' }, sec);
@@ -103,7 +129,8 @@
       var tr = h('tr', { 'data-slug': r.slug }, body);
       var th = h('th', { scope: 'row' }, tr);
       ctx.link(th, '#/game/' + encodeURIComponent(r.slug), ctx.gameName(r.slug), 'game-link');
-      var loadTip = [r.p95LoadMs != null ? T.p95LoadTip(ctx.secondsText(r.p95LoadMs)) : '', r.loads ? T.nLoads(r.loads) : ''].filter(Boolean).join(' · ');
+      var p95Text = r.p95LoadMs != null ? ctx.p95LoadText(r.p95LoadMs, r.p95LoadOpen) : null;
+      var loadTip = [p95Text ? T.p95LoadTip(p95Text) : '', r.loads ? T.nLoads(r.loads) : ''].filter(Boolean).join(' · ');
       var cells = [
         [I.int(r.opens), null, ''],
         [r.orgAvgSec == null ? '—' : T.secondsValue(I.short(r.orgAvgSec)), r.flagLevels.shortPlay || null, T.scorecardFlag.shortPlay],
@@ -121,7 +148,7 @@
           td.title = (i === 5 ? T.scorecardFlag.slowLoad + (cell[2] ? ' · ' + cell[2] : '') : cell[2]);
         } else if (cell[2]) td.title = cell[2];
         h('span', { dir: C.isNumeric(cell[0]) ? 'ltr' : null }, td, cell[0]);
-        if (i === 5 && r.p95LoadMs != null) h('span', { class: 'cell-sub' }, td, T.p95LoadShort(ctx.secondsText(r.p95LoadMs)));
+        if (i === 5 && p95Text) h('span', { class: 'cell-sub' }, td, T.p95LoadShort(p95Text));
         if (i === 6 && r.fails > 0) ctx.errorChips(td, r.errors, r.errorSubs);
       });
       var flags = h('td', { class: 'flags' }, tr);
@@ -264,6 +291,9 @@
     ctx.tile(box, 'perVisit', T.minutesPerVisit, perVisit == null ? '—' : I.short(perVisit), perVisit == null ? '' : T.minutesUnit, T.minutesPerVisitHint, perVisit);
     if (g.organic && has(g.organic.avgSec)) {
       ctx.tile(box, 'orgAvg', T.orgAvgCol, I.short(g.organic.avgSec), T.secondsUnit, T.orgAvgHint, g.organic.avgSec);
+    }
+    if (g.organic && has(g.organic.bounce25Rate)) {
+      ctx.tile(box, 'bounce25', T.bounce25Col, I.pct(g.organic.bounce25Rate), '', T.bounce25Hint, g.organic.bounce25Rate);
     }
     if (g.organic && has(g.organic.stay2mRate)) {
       ctx.tile(box, 'stay2m', T.stay2mCol, I.pct(g.organic.stay2mRate), '', T.stay2mHint, g.organic.stay2mRate);
@@ -469,9 +499,10 @@
     var box = h('div', { class: 'tiles tiles-small tiles-health' }, sec);
     var tSmooth = ctx.tile(box, 'smooth', T.smooth, r.smooth == null ? '—' : I.pct(r.smooth), '', r.p95Band != null ? T.p95FrameLabel(T.frameBands[r.p95Band]) : T.smoothHint, r.smooth);
     if (r.frames) ctx.sampleChip(h('div', { class: 'tile-meta' }, tSmooth.el), T.nFrames(r.frames), r.frames < I.PERF_T.MIN_FRAMES);
-    var loadHint = r.p95LoadMs != null ? T.p95LoadTip(ctx.secondsText(r.p95LoadMs)) : T.loadHint;
+    var p95Text = r.p95LoadMs != null ? ctx.p95LoadText(r.p95LoadMs, r.p95LoadOpen) : null;
+    var loadHint = p95Text ? T.p95LoadTip(p95Text) : T.loadHint;
     var tLoad = ctx.tile(box, 'load', T.loadTime, r.loadMs == null ? '—' : I.seconds(r.loadMs), r.loadMs == null ? '' : T.secondsUnit, loadHint, r.loadMs);
-    ctx.loadMiniBar(tLoad.el, r.loadBuckets, r.p95LoadMs);
+    ctx.loadMiniBar(tLoad.el, r.loadBuckets, r.p95LoadMs, r.p95LoadOpen);
     var mLoad = h('div', { class: 'tile-meta' }, tLoad.el);
     if (r.loads) ctx.sampleChip(mLoad, T.nLoads(r.loads), r.loads < I.PERF_T.MIN_LOADS);
     var tInput = ctx.tile(box, 'slowInput', T.inputDelay, r.slowInput == null ? '—' : I.pct(r.slowInput), '', T.inputHint, r.slowInput);
@@ -500,13 +531,13 @@
         });
         var barHost = h('div', { class: 'frame-dist-bar' }, distCard);
         var parts = r.frameCounts.map(function (v, i) { return { value: v, color: bandColors[i] }; });
-        ctx.draw(function () { C.stackedBar(barHost, parts, { rtl: ctx.rtl(), height: 12 }); });
+        ctx.draw(function () { C.stackedBar(barHost, parts, { rtl: ctx.rtl(), height: 12 }); }, barHost);
       }
       if (lbTotal > 0) {
         var loadCard = h('div', { class: 'card frame-dist-card load-dist-card' }, distHost);
         var loadHead = h('div', { class: 'frame-dist-head' }, loadCard);
         h('h3', { class: 'card-title' }, loadHead, T.loadDistTitle);
-        if (r.p95LoadMs != null) h('span', { class: 'sample-chip' }, loadHead, T.p95LoadShort(ctx.secondsText(r.p95LoadMs)));
+        if (p95Text) h('span', { class: 'sample-chip' }, loadHead, T.p95LoadShort(p95Text));
         var loadLegend = h('ul', { class: 'legend frame-bands' }, loadCard);
         T.loadBands.forEach(function (label, i) {
           var li = h('li', null, loadLegend);
@@ -516,18 +547,22 @@
         });
         var lbarHost = h('div', { class: 'frame-dist-bar' }, loadCard);
         var lparts = r.loadBuckets.map(function (v, i) { return { value: v, color: ctx.LOAD_COLORS[i] }; });
-        ctx.draw(function () { C.stackedBar(lbarHost, lparts, { rtl: ctx.rtl(), height: 12 }); });
+        ctx.draw(function () { C.stackedBar(lbarHost, lparts, { rtl: ctx.rtl(), height: 12 }); }, lbarHost);
       }
     }
-    if (!ctx.failed(game) && game && game.perfDaily && game.perfDaily.length) {
-      var deployByDay = {};
+    var cut = ctx.cutover();
+    var perfDays = !ctx.failed(game) && game && game.perfDaily
+      ? game.perfDaily.filter(function (x) { return x && (!cut || x.day >= cut.factsSince); }) : [];
+    if (perfDays.length) {
+      var deployByDay = {}, buildByDay = {};
       var prevBuild = '';
       (k.perfDaily || []).forEach(function (d) {
         if (!d || !d.build) return;
+        buildByDay[d.day] = d.build;
         if (prevBuild && d.build !== prevBuild) deployByDay[d.day] = d.build;
         prevBuild = d.build;
       });
-      ctx.perfTrendCharts(sec, game.perfDaily, 'game-perf', { deployByDay: deployByDay });
+      ctx.perfTrendCharts(sec, perfDays, 'game-perf', { deployByDay: deployByDay, buildByDay: buildByDay });
     }
     ctx.link(h('p', { class: 'more-link' }, sec), '#/pcs', T.healthMore);
   }

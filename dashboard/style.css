@@ -168,6 +168,10 @@ button { font: inherit; color: inherit; }
   margin: 0 0 16px; padding: 10px 14px; border-radius: 8px; font-size: 14px;
   background: var(--banner); border: 1px solid var(--banner-border);
 }
+.quota-notice { margin-top: 10px; }
+.quota-notice.is-critical { background: var(--error-bg); border-color: color-mix(in srgb, var(--critical) 45%, transparent); font-weight: 500; }
+.quota-notice p { margin: 0; }
+.quota-notice p + p { margin-top: 4px; }
 
 /* ---- sign in ---------------------------------------------------------------------- */
 .signin { display: flex; justify-content: center; padding: 48px 0; }
@@ -391,6 +395,7 @@ td.num .err-chips { display: flex; justify-content: flex-end; margin-top: 3px; m
 .cwv-badge.is-poor { background: color-mix(in srgb, var(--critical) 14%, transparent); color: var(--ink); border: 1px solid color-mix(in srgb, var(--critical) 42%, transparent); }
 .cwv-cell-val { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .cwv-number { font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.25; }
+.cwv-avg-tag { font-size: 11px; color: var(--ink-2); font-weight: 400; }
 .cwv-good { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; }
 .dist-grid { margin-bottom: 16px; }
 .dist-grid .frame-dist-card { margin-bottom: 0; }
@@ -419,6 +424,7 @@ td.num .err-chips { display: flex; justify-content: flex-end; margin-top: 3px; m
 .deploy-status.is-regressed { background: color-mix(in srgb, var(--critical) 13%, var(--surface)); border-color: color-mix(in srgb, var(--critical) 42%, transparent); color: var(--ink); }
 .deploy-status.is-regressed .deploy-status-icon { stroke: var(--critical); }
 .deploy-status.is-steady { background: var(--surface-2); border-color: var(--border-strong); color: var(--ink); }
+.deploy-status.is-low { background: color-mix(in srgb, var(--warning) 10%, var(--surface)); border-style: dashed; border-color: color-mix(in srgb, var(--warning) 48%, transparent); color: var(--ink-2); font-weight: 500; }
 .deploy-status.is-baseline { background: transparent; border-style: dashed; border-color: var(--border-strong); color: var(--ink-2); font-weight: 500; }
 table.deploys td.is-flagged { font-weight: 650; }
 
@@ -560,7 +566,12 @@ td.flags { white-space: normal; }
 .field-error { margin: 6px 0 0; font-size: 13px; color: var(--ink); font-weight: 600; }
 .seg-small button { padding: 3px 10px; font-size: 12.5px; }
 .card-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: none; }
-.list-tools { display: flex; justify-content: flex-end; margin: 0 0 10px; }
+.list-tools { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; margin: 0 0 10px; }
+.list-tools-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-inline-start: auto; }
+.games-search {
+  font: 14px/1.4 var(--font); padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--ink); min-width: 180px; flex: 0 1 260px; max-width: 100%;
+}
 .section-intro { margin: -6px 0 12px; color: var(--ink-2); font-size: 14px; }
 .more-link { margin: 12px 0 0; font-size: 14px; }
 .back { margin: 0 0 4px; font-size: 13.5px; }
@@ -697,17 +708,17 @@ table.dictionary .dict-name { white-space: nowrap; }
   .diff-game, .diff-bar { grid-column: 1 / -1; }
   .diff-cell { display: flex; flex-direction: column; gap: 2px; }
   .verdict { font-size: 12.5px; }
-  table.health thead, table.scorecard thead, table.deploys thead, table.duo-table thead { display: none; }
-  table.health, table.health tbody, table.health tr, table.scorecard, table.scorecard tbody, table.scorecard tr, table.deploys, table.deploys tbody, table.deploys tr, table.duo-table, table.duo-table tbody, table.duo-table tr { display: block; }
-  table.health tr, table.scorecard tr, table.deploys tr, table.duo-table tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 12px; padding: 10px 0; border-bottom: 1px solid var(--grid); }
-  table.health th, table.health td, table.scorecard th, table.scorecard td, table.deploys th, table.deploys td, table.duo-table th, table.duo-table td { border: 0; padding: 2px 0; }
-  table.health th[scope="row"], table.health td.flags, table.scorecard th[scope="row"], table.scorecard td.flags, table.deploys th[scope="row"], table.deploys td.deploy-status-cell, table.duo-table th[scope="row"] { grid-column: 1 / -1; }
-  table.health td.num, table.scorecard td.num, table.deploys td.num, table.duo-table td.num { text-align: start; padding-top: 4px; white-space: normal; }
+  table.health thead, table.scorecard thead, table.deploys thead, table.duo-table thead, table.pcs thead { display: none; }
+  table.health, table.health tbody, table.health tr, table.scorecard, table.scorecard tbody, table.scorecard tr, table.deploys, table.deploys tbody, table.deploys tr, table.duo-table, table.duo-table tbody, table.duo-table tr, table.pcs, table.pcs tbody, table.pcs tr { display: block; }
+  table.health tr, table.scorecard tr, table.deploys tr, table.duo-table tr, table.pcs tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 12px; padding: 10px 0; border-bottom: 1px solid var(--grid); }
+  table.health th, table.health td, table.scorecard th, table.scorecard td, table.deploys th, table.deploys td, table.duo-table th, table.duo-table td, table.pcs th, table.pcs td { border: 0; padding: 2px 0; }
+  table.health th[scope="row"], table.health td.flags, table.scorecard th[scope="row"], table.scorecard td.flags, table.deploys th[scope="row"], table.deploys td.deploy-status-cell, table.duo-table th[scope="row"], table.pcs th[scope="row"], table.pcs td.flags { grid-column: 1 / -1; }
+  table.health td.num, table.scorecard td.num, table.deploys td.num, table.duo-table td.num, table.pcs td.num { text-align: start; padding-top: 4px; white-space: normal; }
   table.health td.num .err-chips, table.scorecard td.num .err-chips { justify-content: flex-start; }
   .engine-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cwv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
   .tiles-health { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  table.health td.num::before, table.scorecard td.num::before, table.deploys td.num::before, table.duo-table td.num::before { content: attr(data-label); display: block; font-weight: 400; color: var(--ink-2); font-size: 12px; }
+  table.health td.num::before, table.scorecard td.num::before, table.deploys td.num::before, table.duo-table td.num::before, table.pcs td.num::before, table.pcs td[data-label]::before { content: attr(data-label); display: block; font-weight: 400; color: var(--ink-2); font-size: 12px; }
   table.dictionary thead { display: none; }
   table.dictionary, table.dictionary tbody, table.dictionary tr, table.dictionary th, table.dictionary td { display: block; }
   table.dictionary tr { padding: 10px 0; border-bottom: 1px solid var(--grid); }

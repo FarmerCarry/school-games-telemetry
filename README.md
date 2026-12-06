@@ -104,7 +104,7 @@ Global Privacy Control never send anything.
 | `export.mjs` | The research export: each file's pinned columns (`COLUMNS`) and its pages of CSV lines, built in SQL. |
 | `rollups.mjs` | The daily rollups of the facts by the school's local day, and milestone 2's frozen daily totals: their tables, and for each rollup the one SQL `SELECT` that defines it. |
 | `schema.mjs` | Validation of the envelope (wire versions 2 and 3) and every event kind; cleans and clamps, drops a game that is not in `games.mjs`, and reads past the fields and events of older portals' accounts (never returned, so never stored). |
-| `games.mjs` | The 58 game slugs the site may report, in alphabetical order (matching the site's `js/catalog.js`). Add a line here and regenerate `dashboard/names.js` (`node dashboard/make-names.mjs`) when a game is added to the site; until then that game's events are ignored. |
+| `games.mjs` | The 65 game slugs the site may report, in alphabetical order (matching the site's `js/catalog.js`). Add a line here and regenerate `dashboard/names.js` (`node dashboard/make-names.mjs`) when a game is added to the site; until then that game's events are ignored. |
 | `clock.mjs` | The school's clock: UTC offsets, local days and the exact bounds of a local day in an IANA zone, from `Intl` alone. |
 | `sqlite-d1.mjs` | A D1-style driver over Node's built-in `node:sqlite`, for the Node host and the tests. |
 | `app.mjs`, `main.mjs` | The Node host: `node:http` in front of the handler, settings from the environment, a purge every 24 hours, the rollups every 5 minutes. |
@@ -202,7 +202,7 @@ runtime dependencies.
 export ADMIN_TOKEN=$(openssl rand -hex 24)
 node main.mjs &
 # telemetry: listening on port 8787; 0 allowed origin(s), admin on, ...
-curl -s localhost:8787/v1/health                    # {"ok":true,"accepts":[2,3],"schema":5}
+curl -s localhost:8787/v1/health                    # {"ok":true,"accepts":[2,3],"schema":7}
 node simulate.mjs --sessions 200                    # synthetic sessions (today)
 curl -s -H "Authorization: Bearer $ADMIN_TOKEN" localhost:8787/v1/admin/kpis
 # the dashboard: http://localhost:8787/
@@ -351,7 +351,7 @@ There is no migration to run by hand: the store upgrades the database itself (se
 
 **Check after a deploy:**
 
-* `https://<your worker>/v1/health` answers `{"ok": true, "accepts": [2, 3], "schema": 5}`;
+* `https://<your worker>/v1/health` answers `{"ok": true, "accepts": [2, 3], "schema": 7}`;
 * a real batch from a PC is answered `204` (the first request after a deploy that
   upgrades the database may be answered `503` once; the PC sends it again);
 * `/?demo` shows the dashboard with sample data, and after signing in every tab shows
@@ -434,7 +434,7 @@ and its 5-minute timer clears the rest. Going back means that backup.
 Every API response (paths under `/v1/`) has `Vary: Origin`, `Cache-Control: no-store`,
 `X-Content-Type-Options: nosniff` and, for an origin in `ALLOWED_ORIGINS`,
 `Access-Control-Allow-Origin: <that origin>` and `Access-Control-Expose-Headers:
-Retry-After, X-Batch-Every`. Credentials are never allowed. Error bodies are `{"error": "<short
+Retry-After, X-Batch-Every` (plus `X-Next, X-Rows` on `/v1/admin/*`). Credentials are never allowed. Error bodies are `{"error": "<short
 reason>"}` (a `429` from a guard adds `until`) and never echo the request. Every request that reaches the server (including
 `OPTIONS`, health checks and, on Node, dashboard files) takes a token from the client's
 rate-limit bucket; an empty bucket answers `429` with `Retry-After` in seconds.
@@ -520,9 +520,9 @@ OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization` and
 
 ### `GET /v1/health`
 
-`200 {"ok": true, "accepts": [2, 3], "schema": 5}`: the wire versions this server takes
+`200 {"ok": true, "accepts": [2, 3], "schema": 7}`: the wire versions this server takes
 and its database schema. It never touches the database, so it is the check to make
-before a portal that sends version 3 is published.
+before a portal that sends version 3 (schema 7) is published.
 
 ### Admin endpoints
 
@@ -611,9 +611,11 @@ Conventions:
   time (`gp`) of a visit that never closed.
 * Histograms: `rt` reaction time `<300, <500, <800, <1200, <2000, ≥2000` ms; `il` input
   latency `<8, <16, <33, <50, <100, ≥100` ms; frames `smooth ≤20, ok ≤34, choppy ≤250,
-  stall >250` ms; `replayIndex` `0, 1, 2, 3–4, 5–9, 10+` prior starts of the same round
-  in the session; `playsBefore` `0, 1, 2–4, 5–9, 10+` visits before, as the PC counted
-  them.
+  stall >250` ms; `loadBuckets` game load time `<250, 250–499, 500–999, 1000–2499,
+  ≥2500` ms (with `p95LoadMs` bucket-interpolated, and `p95LoadOpen: true` with lower
+  bound `2500` when p95 lands in the unbounded `≥2500` ms bucket); `replayIndex`
+  `0, 1, 2, 3–4, 5–9, 10+` prior starts of the same round in the session; `playsBefore`
+  `0, 1, 2–4, 5–9, 10+` visits before, as the PC counted them.
 * Round codes: `w` win, `l` loss, `d` draw, `e` neutral end (endless runs, two-player
   modes), `q` quit. Endless games end with `e`, so their completion rate is 0 and
   their win rate `null`: read `rounds.codes` and `dropOffRate` for them.
@@ -636,15 +638,35 @@ Conventions:
     "avgEngagedMinutesPerSession": 8.86,
     "gameOpens": 6419, "roundsStarted": 27938, "roundsEnded": 27938, "errors": 147
   },
+  "portalVitals": {                            // Schema 7 portal Core Web Vitals & Light Mode adoption
+    "samples": 2180, "avgLcpMs": 1680, "lcpGoodShare": 0.84, "lcpPoorShare": 0.02,
+    "inpSamples": 1910, "avgInpMs": 112, "inpGoodShare": 0.88, "inpPoorShare": 0,
+    "clsSamples": 2180, "avgCls": 0.032, "clsGoodShare": 0.95, "clsPoorShare": 0,
+    "avgFcpMs": 710, "lightModeShare": 0.19, "lightSessions": 486
+  },
+  "loadBuckets": [210, 840, 2610, 2490, 145],  // fleet load histogram (<250..>=2500 ms)
+  "p95LoadMs": 2380, "p95LoadOpen": false,     // 2500 + p95LoadOpen: true when p95 lands in >=2500 ms
   "daily": [                                   // every day of the range, oldest first
     { "day": "2026-11-23", "sessions": 120, "engagedMinutes": 1117.5, "opens": 320 },
     { "day": "2026-11-24", "sessions": 1, "engagedMinutes": 3.2, "opens": 1 }
+  ],
+  "perfDaily": [                               // per-day fleet health & dominant deploy build
+    { "day": "2026-11-23", "opens": 320, "smoothShare": 0.9312, "stallShare": 0.001, "frames": 3102400,
+      "avgLoadMs": 910, "loads": 315, "loadBuckets": [12, 44, 132, 120, 7], "p95LoadMs": 2310, "p95LoadOpen": false,
+      "slowInputShare": 0.038, "errors": { "t": 1, "x": 1, "l": 0 }, "build": "5c18c6d2d1c052ad" }
+  ],
+  "builds": [                                  // up to 8 deploys, newest-first by wire version and global first-seen time
+    { "build": "5c18c6d2d1c052ad", "wire": 3, "firstDay": "2026-11-20", "lastDay": "2026-11-26",
+      "sessions": 840, "opens": 2110, "smoothShare": 0.934, "stallShare": 0.001, "frames": 20410000,
+      "avgLoadMs": 895, "loads": 2080, "loadBuckets": [80, 310, 880, 770, 40], "p95LoadMs": 2290, "p95LoadOpen": false,
+      "errors": 22, "failRate": 0.0104, "lcpSamples": 790, "avgLcpMs": 1620, "lcpGoodShare": 0.86,
+      "inpSamples": 695, "inpGoodShare": 0.89 }
   ],
   "games": [                                   // sorted by slug
     {
       "slug": "bubble-bop", "sessions": 469,
       "opens": 493, "closes": 493, "engagedMinutes": 766.7,
-      "avgEngagedSecPerOpen": 93.3,            // engaged seconds per closed visit
+      "avgEngagedSecPerOpen": 93.3,            // engaged seconds per open visit
       "rounds": { "starts": 2073, "ends": 2073, "codes": { "w": 1596, "l": 243, "d": 0, "e": 0, "q": 234 } },
       "completionRate": 0.7699,                // wins / starts
       "winRate": 0.8679,                       // wins / (wins + losses)
@@ -655,16 +677,25 @@ Conventions:
       "il": [18098, 12339, 5194, 1811, 1047, 564],
       "frames": { "counts": [2374001, 232663, 58174, 3136], "smoothShare": 0.8898, "stallShare": 0.0012 },
       "loads": 481, "avgLoadMs": 940,
+      "loadBuckets": [14, 112, 230, 125, 0], "p95LoadMs": 2212, "p95LoadOpen": false,
       "errors": { "t": 5, "x": 4, "l": 3 },    // timeout, script error, load error
+      "errorSubs": { "webgl": 0, "script": 3, "boot": 1 },         // Schema 7 classified error subcategories
       "sources": { "featured": 40, "catalog": 73, "starter": 283 },  // opens per launch source (non-zero only)
-      "replay": { "replayIndex": [1632, 327, 76, 35, 3, 0], "playsBefore": [379, 26, 27, 32, 29] },
+      "replay": { "replayIndex": [1632, 327, 76, 35, 3, 0], "playsBefore": [379, 26, 27, 32, 29], "pcRepeatOpens": 42 },
       "hearts": { "on": 12, "off": 2 },        // the heart button pressed in a visit
       "tutorials": { "start": 88, "done": 71 },
       "wallMinutes": 1022.4,                   // rounds' wall-clock time (newer Kit only)
       "actionsPerMinute": 41.3,                // key presses and clicks per minute of that time
       "avgScore": 212.4,                       // mean score of rounds that report one
       "unended": 14,                           // rounds started and never ended
-      "duoRounds": 0                           // local two-player rounds
+      "duoRounds": 0,                          // local two-player rounds
+      "organic": { "opens": 470, "engagedMinutes": 741.2, "avgSec": 94.6, "bounce25Rate": 0.0681, "stay2mRate": 0.2915 },
+      "trend": {                               // recent 7d vs prior 21d organic + perf windows (null when range < 14 days)
+        "recent": { "opens": 95, "avgSec": 92.4, "bounce25Rate": 0.0737, "allOpens": 100, "frames": 481000,
+          "smoothShare": 0.891, "loads": 98, "avgLoadMs": 930, "errors": 1, "failRate": 0.01 },
+        "prior":  { "opens": 320, "avgSec": 95.1, "bounce25Rate": 0.0656, "allOpens": 335, "frames": 1612000,
+          "smoothShare": 0.889, "loads": 330, "avgLoadMs": 944, "errors": 4, "failRate": 0.0119 }
+      }
     }
   ],
   "levels": [                                  // per (slug, round id), sorted by slug then id (L2 before L10)
@@ -674,12 +705,13 @@ Conventions:
       "avgScore": null, "unended": 3 }
   ],
   "sources": [                                 // launch sources over all games, in the contract's order
-    { "src": "featured", "sessions": 1013, "opens": 1242 }
+    { "src": "featured", "sessions": 1013, "opens": 1242, "avgSec": 182.4, "bounce25Rate": 0.0419 }
   ],
   "devices": {                                 // each dimension separately, sorted by value
     "cores":  [ { "value": 2, "sessions": 617,
                   "frames": { "counts": [15436271, 2715746, 676173, 35793], "smoothShare": 0.8183, "stallShare": 0.0019 },
-                  "il": [75877, 88713, 50563, 20262, 12608, 5099], "avgLoadMs": 1757 } ],
+                  "il": [75877, 88713, 50563, 20262, 12608, 5099], "avgLoadMs": 1757,
+                  "loadBuckets": [12, 88, 340, 910, 180], "p95LoadMs": 2500, "p95LoadOpen": true } ],
     "memory": [ ... ],
     "screen": [ ... ]
   },
@@ -767,11 +799,16 @@ Anything else is `400 {"error": "<field>"}`; another media type `415`.
 #### `GET /v1/admin/game?slug&from&to`
 
 One game's page. `stats`, `flowsIn` and `flowsOut` cover the rolled days only (up to
-last night); `daily` also today.
+last night); `daily` and `perfDaily` also cover today.
 
 ```jsonc
 { "v": 1, "slug": "bubble-bop", "range": { "from": "2026-09-28", "to": "2026-10-27", "days": 30 },
+  "loadBuckets": [14, 112, 230, 125, 0], "p95LoadMs": 2212, "p95LoadOpen": false,
+  "errorSubs": { "webgl": 0, "script": 2, "boot": 0 },
   "daily": [ { "day": "2026-09-28", "minutes": 21.1, "opens": 13 } ],   // every day of the period
+  "perfDaily": [ { "day": "2026-09-28", "opens": 13, "smoothShare": 0.931, "stallShare": 0.001, "frames": 118400,
+    "avgLoadMs": 680, "loads": 13, "loadBuckets": [1, 4, 6, 2, 0], "p95LoadMs": 2012, "p95LoadOpen": false,
+    "slowInputShare": 0.032, "errors": { "t": 0, "x": 0, "l": 0 } } ],
   "stats": { "columns": ["metric", "k1", "k2", "n", "w", "l", "q", "ms", "win_ms", "hits", "misses", "rt_sum", "rt_n", "inputs", "gap_sum", "gap_n"],
     "rows": [["fatigue", "0", "", 479, 364, 80, 35, 11041230, 0, 12303, 3065, 8208490, 11083, 13905, 0, 0]] },   // this game's r_stat rows
   "flowsIn": [ { "from": "", "n": 76 }, { "from": "rail-rush", "n": 10 } ],   // the game before it ('': it came first)
@@ -809,15 +846,18 @@ Every PC with a code that played in the period, by code.
 { "v": 1, "range": { ... },
   "pcs": [ { "p": "01e890fc1672", "label": "01E8", "firstDay": "2026-10-28", "lastDay": "2026-10-28",
     "days": 1, "sessions": 4, "minutes": 19.6,
+    "cores": 4, "mem": 4, "screen": 1920,
+    "frames": 68420, "loads": 12, "inputs": 940,
     "smoothShare": 0.9278, "stallShare": 0.0008,   // frames up to 20 ms; over 250 ms
-    "avgLoadMs": 926, "slowInputShare": 0.0198,    // input latency of 50 ms or more
+    "avgLoadMs": 926, "loadBuckets": [1, 3, 5, 3, 0], "p95LoadMs": 2200, "p95LoadOpen": false,
+    "slowInputShare": 0.0198,                      // input latency of 50 ms or more
     "errors": 0, "z": "Asia/Riyadh", "build": "5c18c6d2d1c052ad",
-    "flags": ["choppy"] } ],                   // choppy, old (below)
+    "flags": ["choppy"] } ],                       // choppy, old (below)
   "clock": { ... } }
 ```
 
-Flags: `choppy`, under 80% of its frames were smooth; `old`, its build is not that of
-the PC seen last.
+Flags: `choppy`, at least 60 frames recorded and rounded smooth motion under 90%; `old`, its
+build is not the dominant build among active PCs in the requested period.
 
 #### `GET /v1/admin/export?file&from&to[&after]`
 
@@ -854,16 +894,17 @@ Columns, in their pinned order:
 
 | `file` | Columns |
 |---|---|
-| `sessions` | session, pc, wire_version, day, weekday, start_time, minute_of_day, start_utc, clock_source, mode, build, cores, memory_gb, screen, games_opened, rounds, engaged_s, end_t_s, end_reason, timer_minutes, timer_ended |
-| `visits` | session, visit, day, open_time, open_s, close_s, open_seconds, engaged_s, game, source, plays_before, plays_before_bucket, favourite_at_open, load_ms, error, rounds_started, rounds_ended, tutorial, hearts_on, hearts_off, il_lt8, il_lt16, il_lt33, il_lt50, il_lt100, il_ge100, frames_smooth, frames_ok, frames_choppy, frames_stall, closed, previous_game, next_game |
+| `sessions` | session, pc, wire_version, day, weekday, start_time, minute_of_day, start_utc, clock_source, mode, build, cores, memory_gb, screen, games_opened, rounds, engaged_s, end_t_s, end_reason, timer_minutes, timer_ended, lcp_ms, inp_ms, cls_x1000, fcp_ms, gfx_light |
+| `visits` | session, visit, day, open_time, open_s, close_s, open_seconds, engaged_s, game, source, plays_before, plays_before_bucket, favourite_at_open, load_ms, error, rounds_started, rounds_ended, tutorial, hearts_on, hearts_off, il_lt8, il_lt16, il_lt33, il_lt50, il_lt100, il_ge100, frames_smooth, frames_ok, frames_choppy, frames_stall, closed, previous_game, next_game, err_sub |
 | `rounds` | session, visit, round, pc, day, weekday, time, start_s, minutes_into_session, game, level, outcome, previous_outcome, two_player, replay_in_session, engaged_ms, wall_ms, score, tier_start, tier_end, dda_level, hits, misses, accuracy, rt_lt300, rt_lt500, rt_lt800, rt_lt1200, rt_lt2000, rt_ge2000, rt_mean_ms, rt_n, inputs, inputs_per_min, idle_lapses, pauses |
 | `events` | session, day, time, t_s, kind, game, value |
 | `daily_games` | day, clock, game, sessions, opens, minutes, starts, ends, wins, losses, draws, ends_neutral, quits, hearts_on, hearts_off, avg_tier, accuracy |
-| `pcs` | pc, pc_label, first_day, last_day, days, time_zone, build, cores, memory_gb, screen, sessions, minutes, smooth_share, stall_share, avg_load_ms, slow_input_share, failures |
+| `pcs` | pc, pc_label, first_day, last_day, days, time_zone, build, cores, memory_gb, screen, sessions, minutes, smooth_share, stall_share, avg_load_ms, slow_input_share, failures, ld_lt250, ld_lt500, ld_lt1000, ld_lt2500, ld_ge2500, p95_load_ms |
 
 Words: `clock_source` `w` (from the PC's elapsed seconds), `r` (from the receipt time);
 `end_reason` `unload`, `switch` (a new session started on the page, older portals),
-`handover`, `idle`; `error` `timeout`, `script`, `load`; `outcome` and `previous_outcome`
+`handover`, `idle`; `error` `timeout`, `script`, `load`; `err_sub` `webgl`, `script`,
+`reject`, `boot`, `timeout`, `load`, `other`; `outcome` and `previous_outcome`
 `win`, `loss`, `draw`, `end`, `quit`, empty for a round not ended; `tutorial` `none`,
 `start`, `done`; `kind` (events) `heart_on`, `heart_off`, `tutorial_start`,
 `tutorial_done`, `timer_start`, `timer_cancel`, `timer_end`, with `value` the timer's
@@ -946,41 +987,42 @@ Answers `{"pending": <days waiting>}`.
   every step at start. Schema 4 becomes schema 5 in one step (the per-student tables and
   rollups dropped, the marks of removed profiles and older codes deleted, `live` made again
   without the student code, the clearing started; see
-  [This update: schema 5](#this-update-schema-5-no-accounts-or-ages)). Schema 3
-  (milestone 2) becomes schema 5 in one step too: the facts, settings and rollup tables
-  are added, `seen` is dropped, `live` is made again, and the daily totals stay, read
-  only, for the days up to the update (their age-band rows are cleared by the cron like
-  schema 4's). A database of the first server (one table per event kind) is folded into
+  [This update: schema 5](#this-update-schema-5-no-accounts-or-ages)). Schema 5 becomes
+  schema 6 (metadata-only `ALTER TABLE ADD COLUMN` for organic play/bounce rollups and
+  `r_pc_game_day`), and schema 6 becomes schema 7 (metadata-only additive columns for
+  Portal Core Web Vitals `lcp_ms`/`inp_ms`/`cls_x1000`/`fcp_ms`/`gfx_light`, visit
+  `err_sub`, and 5-bucket load-time histograms `ld0..ld4`, plus unlocking any legacy
+  `UTC`/`pcs` clock lock). Schema 3 (milestone 2) and fresh databases initialize straight
+  to schema 7. A database of the first server (one table per event kind) is folded into
   the daily totals first (schema 3, with its `user_version` raised so the first server
-  refuses it) and becomes schema 5 on the next request. A server refuses a database newer
+  refuses it) and becomes schema 7 on the next request. A server refuses a database newer
   than itself, so going back means D1 *Time Travel* (7 days) to just before the deploy,
   then deploying the older server.
 * **Size and cost.** Measured on the Node driver, which bills a written row once for its
   table and once for each secondary index, as D1 does: about 4.4 rows a batch on average
   (the facts, the PC row, the live row and the usage meter), a batch of 200 events one
   row per visit and round plus 2. A batch takes at most 20 statements, and the request that upgrades the database
-  at most 45 (D1 allows 50 per request). The other invocations' worst cases are in
+  stays inside D1's 50-statement limit. The other invocations' worst cases are in
   [Free-plan arithmetic](#free-plan-arithmetic), with the rows and bytes of a busy
   school.
 
 ### Storage
 
-Schema 5 ([M2.5 spec](https://github.com/FarmerCarry/school-games/blob/e10a143c4eb9687a9521a2a09bb7a26797606643/docs/RESEARCH_TELEMETRY_SPEC.md), "Storage on D1", has the exact columns,
-without its per-student tables):
+Schema 7 (additive extension of schema 5 and the [M2.5 spec](https://github.com/FarmerCarry/school-games/blob/e10a143c4eb9687a9521a2a09bb7a26797606643/docs/RESEARCH_TELEMETRY_SPEC.md), "Storage on D1", without its per-student tables):
 
 | Tables | What they hold |
 |---|---|
-| `st_sessions` | One row per play session: its code `s`, the PC code `p` (`''` when unknown), wire version, build, mode, device buckets, start (`start_s`, with `clock` `w` from the PC's elapsed seconds or `r` estimated from the receipt time; never before the first day of the facts, so a v2 tab open across the deploy counts on the deploy day), the PC's zone, how it ended, and the server's numbering state for v2. Indexed by start. Schema 4's columns `u` and `a` (always `''`) and `is_new`, `age_days`, `since_days`, `age_b`, `since_b`, `level0`, `np` and `cls` (always `NULL`) stay in the table, empty. |
-| `st_visits`, `st_rounds`, `st_marks` | Game visits `(session, n)`, rounds `(session, n, k)` with their outcome, tier, score, hits, misses, reaction times and extras and the two-player flag (schema 4's `attempt` stays, always `NULL`), and marks (hearts, tutorial steps, the classroom timer). |
-| `st_pcs` | Per PC code: first and last play, zone, buckets, build. |
+| `st_sessions` | One row per play session: its code `s`, the PC code `p` (`''` when unknown), wire version, build, mode, device buckets, start (`start_s`, with `clock` `w` from the PC's elapsed seconds or `r` estimated from the receipt time; never before the first day of the facts, so a v2 tab open across the deploy counts on the deploy day), the PC's zone, how it ended, the server's numbering state for v2, and Schema 7 Portal CWV & light-mode fields (`lcp_ms`, `inp_ms`, `cls_x1000`, `fcp_ms`, `gfx_light`). Indexed by start. Schema 4's columns `u` and `a` (always `''`) and `is_new`, `age_days`, `since_days`, `age_b`, `since_b`, `level0`, `np` and `cls` (always `NULL`) stay in the table, empty. |
+| `st_visits`, `st_rounds`, `st_marks` | Game visits `(session, n)` (including Schema 7 `err_sub`), rounds `(session, n, k)` with their outcome, tier, score, hits, misses, reaction times and extras and the two-player flag (schema 4's `attempt` stays, always `NULL`), and marks (hearts, tutorial steps, the classroom timer). |
+| `st_pcs` | Per PC code: first and last play (indexed on `last_s`), zone, buckets, build. |
 | `settings`, `usage`, `roll_days` | The school's zone and where it came from (and `tz_epoch`, raised with each change), the week start, the retention the owner chose, `facts_since`, `legacy_until`, `v3_since`, the rollup version `rv`, `rolled_through`, `trimmed_before`, and the cron's bookkeeping (`rebuild`: days may wait for a full rebuild or a recount; `trimmed_size` and `trim_to`: the storage guard's trim; `scrub`, `scrub_id`, `scrub_end` and `scrub_day`: how far the upgrade's clearing is); D1 rows read, written and read by rebuilds per UTC day, and the database size (each instance adds its counts once a minute, and each cron run its own); which local days are rolled up, whether late data (`dirty` 1), a new zone (2) or a recount (3) waits for them, when each was rolled and the rows its rollups took (`rows`, which a re-roll is estimated from). |
-| `r_day`, `r_game_day`, `r_level_day`, `r_source_day`, `r_device_day`, `r_pc_day`, `r_stat` | Per-day rollups of the facts by the school's local day: milestone 2's daily totals with two-player rounds, hearts, tutorials and session endings; per game, level, launch source, device bucket and PC; and `r_stat`, the research metrics (hour of play, session length, games per session, visit length, game-to-game flows, what follows a round, tiredness, tier) per day and game. Their key column `a` (schema 4's age band) is always `''`, and their schema 4 count columns of students, guests, new profiles, linked minutes and profiles per PC are always `0`. |
+| `r_day`, `r_game_day`, `r_level_day`, `r_source_day`, `r_device_day`, `r_pc_day`, `r_pc_game_day`, `r_stat` | Per-day rollups of the facts by the school's local day: milestone 2's daily totals with two-player rounds, hearts, tutorials, session endings, Schema 6 organic play/bounce metrics & cross-session PC repeat opens (`r_pc_game_day`), and Schema 7 Portal CWV aggregates, error subcategories (`err_webgl`, `err_script`, `err_boot`) and 5-bucket load histograms (`ld0..ld4`); per game, level, launch source, device bucket and PC; and `r_stat`, the research metrics (hour of play, session length, games per session, visit length, game-to-game flows, what follows a round, tiredness, tier) per day and game. Their key column `a` (schema 4's age band) is always `''`, and their schema 4 count columns of students, guests, new profiles, linked minutes and profiles per PC are always `0`. |
 | `live`, `batches`, `kpi_cache`, `meta` | Sessions in the 5-minute live window (with the PC code and wire version); v2 batch ids for de-duplication; kept parts of admin answers, with the rollup version they were made with; the schema version. |
 | `agg_days`, `agg_games`, `agg_levels`, `agg_sources`, `agg_devices` | Only on a database milestone 2 used: its daily totals per UTC receipt day, frozen. |
 
-Every table but `st_sessions` is `STRICT, WITHOUT ROWID`. The only index beyond the
-primary keys is `st_sessions_time` (`r_stat` has none: every read of it finds its rows
-by day, and an index by metric would add to its size). There are no other columns. The
+Every table but `st_sessions` is `STRICT, WITHOUT ROWID`. Secondary indexes beyond the
+primary keys are `st_sessions_time`, `st_sessions_k` and `st_pcs_last` (`r_stat` has none: every read of it
+finds its rows by day, and an index by metric would add to its size). The
 empty schema 4 columns stay because dropping a column rewrites every row (D1 bills each
 one) and `a` is part of the rollups' keys; a new database has them too, so a new and an
 upgraded database read alike.

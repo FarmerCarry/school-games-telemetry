@@ -22,25 +22,28 @@ export const RT = series('rt', 6), IL = series('il', 6), F = series('f', 4), LD 
 export const CWV_COLS = ['cwv_n', 'lcp_sum', 'lcp_good', 'lcp_poor', 'inp_n', 'inp_sum', 'inp_good', 'inp_poor',
   'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_sum', 'light_sessions'];
 export const ERR_SUB_COLS = ['err_webgl', 'err_script', 'err_boot'];
-export const LOAD_EDGES = [0, 250, 500, 1000, 2500, 5000];
+export const LOAD_EDGES = [0, 250, 500, 1000, 2500];
 // Bucket-interpolated p95 load time (ms) from LD = [<250, 250-499, 500-999, 1000-2499, >=2500 ms].
-export function p95LoadMs(buckets) {
-  if (!Array.isArray(buckets) || buckets.length < 5) return null;
+// When p95 falls into the open-ended >=2500 ms bucket (ld4), returns the honest lower bound 2500
+// with open: true rather than interpolating against a fabricated upper ceiling.
+export function p95Load(buckets) {
+  if (!Array.isArray(buckets) || buckets.length < 5) return { ms: null, open: false };
   let total = 0;
   for (let i = 0; i < 5; i++) total += buckets[i] || 0;
-  if (!total) return null;
+  if (!total) return { ms: null, open: false };
   const target = total * 0.95;
   let seen = 0;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 4; i++) {
     const c = buckets[i] || 0;
     if (seen + c >= target && c > 0) {
       const lo = LOAD_EDGES[i], hi = LOAD_EDGES[i + 1];
-      return Math.round(lo + (hi - lo) * Math.max(0, Math.min(1, (target - seen) / c)));
+      return { ms: Math.round(lo + (hi - lo) * Math.max(0, Math.min(1, (target - seen) / c))), open: false };
     }
     seen += c;
   }
-  return LOAD_EDGES[5];
+  return { ms: LOAD_EDGES[4], open: true };
 }
+export const p95LoadMs = buckets => p95Load(buckets).ms;
 export const PROFILE_AGE = series('profile_age', 4), SINCE_LAST = series('since_last', 5);
 export const REPLAY = series('replay', 6), PLAYS = series('plays', 5);
 const ERROR_COLUMNS = ERRORS.map(kind => 'error_' + kind), SOURCE_COLUMNS = SOURCES.map(src => 'src_' + src);
