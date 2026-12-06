@@ -255,6 +255,31 @@
     promise.catch(function () { if (state.cache[url] && state.cache[url].promise === promise) delete state.cache[url]; });
     return promise;
   }
+  // On-demand per-build drilldown loader (live /v1/admin/build or demo/build-<short7>.json).
+  function getBuild(build, compare) {
+    var r = range();
+    var url = state.demo
+      ? 'demo/build-' + encodeURIComponent(String(build || '').slice(0, 7)) + '.json'
+      : '/v1/admin/build?k=' + encodeURIComponent(build) + '&from=' + encodeURIComponent(r.from) + '&to=' + encodeURIComponent(r.to) +
+        (compare ? '&compare=' + encodeURIComponent(compare) : '');
+    var hit = state.cache[url];
+    if (hit && hit.gen === state.gen) return hit.promise;
+    var token = state.token;
+    var asked = state.demo
+      ? fetch(url, { cache: 'no-cache' }).then(function (res) {
+          if (res.status === 404) throw new Failure('demoMissing', 404);
+          if (!res.ok) throw new Failure('server', res.status);
+          return res.json();
+        }).catch(function (e) { throw e instanceof Failure ? e : new Failure('network'); })
+      : request(url, token);
+    var promise = asked.then(function (json) {
+      if (!state.demo && token !== state.token) throw new Failure('stale');
+      return json;
+    });
+    state.cache[url] = { gen: state.gen, promise: promise };
+    promise.catch(function () { if (state.cache[url] && state.cache[url].promise === promise) delete state.cache[url]; });
+    return promise;
+  }
   // A part a section can do without: resolves to { failed } instead of rejecting.
   function part(promise) {
     return promise.then(function (json) { return json; }, function (f) {
@@ -1035,7 +1060,7 @@
   var ctx = {
     I: I, R: R, C: C, h: h,
     t: t, rtl: rtl, lang: function () { return state.lang; }, state: state,
-    get: get, part: part, failed: failed, request: function (path, method, body) { return request(path, state.token, method, body); },
+    get: get, getBuild: getBuild, part: part, failed: failed, request: function (path, method, body) { return request(path, state.token, method, body); },
     requestPage: function (path) { return requestPage(path, state.token); }, store: { load: load, save: save },
     loadScripts: loadScripts,
     range: range, today: today, weekStart: weekStart, demo: function () { return state.demo; },
@@ -1396,17 +1421,18 @@
       h('strong', null, lightEmpty, '—');
       return strip;
     }
-    var headSamples = v.samples || v.inpSamples || v.clsSamples || 0;
+    var headSamples = Math.max(v.samples || 0, v.fcpSamples || 0, v.inpSamples || 0, v.clsSamples || 0);
     if (headSamples > 0) sampleChip(left, T.cwvSamples(headSamples), headSamples < 10);
     var lightPill = h('span', { class: 'light-pill' + (v.lightModeShare == null ? ' is-empty' : ''), title: T.lightModeHint(v.lightSessions) }, head);
     h('span', { class: 'light-pill-label' }, lightPill, T.lightModeLabel);
     h('strong', { class: 'light-pill-val', dir: 'ltr' }, lightPill, v.lightModeShare == null ? '—' : I.pct(v.lightModeShare));
     var grid = h('div', { class: 'cwv-grid' }, strip);
+    var fcpN = v.fcpSamples != null ? v.fcpSamples : (v.avgFcpMs != null && v.samples > 0 ? v.samples : null);
     var items = [
       ['lcp', v.avgLcpMs == null ? '—' : secondsText(v.avgLcpMs), v.lcpRating, v.lcpGoodShare, v.samples > 0 ? v.samples : null],
       ['inp', v.avgInpMs == null ? '—' : T.msValue(v.avgInpMs), v.inpRating, v.inpGoodShare, v.inpSamples],
       ['cls', v.avgCls == null ? '—' : I.decimal(v.avgCls, 3), v.clsRating, v.clsGoodShare, v.clsSamples],
-      ['fcp', v.avgFcpMs == null ? '—' : secondsText(v.avgFcpMs), v.fcpRating, null, v.samples > 0 ? v.samples : null]
+      ['fcp', v.avgFcpMs == null ? '—' : secondsText(v.avgFcpMs), v.fcpRating, null, fcpN]
     ];
     items.forEach(function (spec) {
       var key = spec[0], val = spec[1], rating = spec[2], goodShare = spec[3], nSamples = spec[4];
@@ -1449,7 +1475,19 @@
     var sec = h('section', { class: 'section', id: 'fleet-health', 'aria-labelledby': 'fleet-health-h' }, parent);
     var head = h('div', { class: 'section-head' }, sec);
     h('h2', { class: 'section-title', id: 'fleet-health-h' }, head, T.fleetHealthTitle);
-    var jump = h('button', { type: 'button', class: 'btn-link section-jump' }, head, T.fleetHealthJump);
+    var actions = h('div', { class: 'section-head-actions' }, head);
+    var ld = fh.latestDeploy;
+    if (ld) {
+      var stLabel = ld.status && ld.status !== 'baseline' ? (T.deployStatus[ld.status] || '') : '';
+      var chipCls = 'latest-deploy-chip' + (ld.status === 'improved' ? ' is-improved' : ld.status === 'regressed' ? ' is-regressed' : '');
+      var chipLink = link(actions, '#/pcs', T.latestDeploy(ld.shortBuild, stLabel), chipCls);
+      var tipParts = [];
+      if (ld.release && ld.release.title) tipParts.push(ld.release.title);
+      if (ld.release && ld.release.shortSha) tipParts.push(ld.release.shortSha);
+      if (ld.release && ld.release.gamesAdded && ld.release.gamesAdded.length) tipParts.push(T.releaseGamesAdded(ld.release.gamesAdded.length));
+      if (tipParts.length) chipLink.title = tipParts.join(' · ');
+    }
+    var jump = h('button', { type: 'button', class: 'btn-link section-jump' }, actions, T.fleetHealthJump);
     jump.addEventListener('click', function () { var el = $('health'); if (el) el.scrollIntoView({ behavior: 'smooth' }); });
     h('p', { class: 'section-intro' }, sec, T.fleetHealthSub);
     if (fh.regressions.length) {
@@ -1553,6 +1591,26 @@
     }
     var markerByIndex = {};
     markers.forEach(function (m) { markerByIndex[m.index] = m; });
+    var releaseByBuild = {};
+    var addRel = function (build, rel) {
+      if (!build || !rel) return;
+      var clean = rel.shortSha !== undefined ? rel : I.cleanRelease(rel);
+      if (clean) releaseByBuild[build] = clean;
+    };
+    (o.builds || []).forEach(function (b) { if (b && b.build) addRel(b.build, b.release); });
+    (o.deploys || []).forEach(function (d) { if (d && d.build) addRel(d.build, d.release); });
+    if (!Object.keys(releaseByBuild).length) {
+      var vk = viewKpis();
+      if (vk && Array.isArray(vk.builds)) {
+        vk.builds.forEach(function (b) { if (b && b.build) addRel(b.build, b.release); });
+      }
+    }
+    var deployTipNote = function (b) {
+      var shortHash = String(b).slice(0, 7);
+      var rel = releaseByBuild[b] || null;
+      var sha = rel && rel.shortSha && rel.shortSha !== shortHash ? rel.shortSha : '';
+      return T.deployNote(shortHash, sha, rel && rel.title ? rel.title : '');
+    };
     var todayDay = today(), partialLast = days.length >= 2 && days[days.length - 1].day === todayDay;
     var tick = function (day) { return days.length <= 7 ? dayText(day, { weekday: 'short', day: 'numeric' }) : shortDay(day); };
     var grid = h('div', { class: 'grid-2' }, wrap);
@@ -1563,7 +1621,7 @@
       var v = d.smoothShare != null ? Math.round(d.smoothShare * 1000) / 10 : null;
       var notes = [];
       var b = d.build || (o.buildByDay && o.buildByDay[d.day]) || (markerByIndex[i] && markerByIndex[i].build);
-      if (b) notes.push(T.deployNote(b.slice(0, 7)));
+      if (b) notes.push(deployTipNote(b));
       if (partialLast && i === days.length - 1) notes.push(T.partialTodayNote);
       var rows = v == null ? [] : [{ value: I.pct(d.smoothShare), label: T.smooth, color: 'var(--s1)', swatch: 'line' }];
       if (d.frames) rows.push({ value: T.nFrames(d.frames) });
@@ -1589,7 +1647,7 @@
       var e = d.errors || { t: 0, x: 0, l: 0 }, errN = (e.t || 0) + (e.x || 0) + (e.l || 0);
       var notes = [];
       var b = d.build || (o.buildByDay && o.buildByDay[d.day]) || (markerByIndex[i] && markerByIndex[i].build);
-      if (b) notes.push(T.deployNote(b.slice(0, 7)));
+      if (b) notes.push(deployTipNote(b));
       if (partialLast && i === days.length - 1) notes.push(T.partialTodayNote);
       var rows = v == null ? [] : [{ value: secondsText(v), label: T.loadTime, color: 'var(--s1)', swatch: 'line' }];
       var dayP95 = I.p95Load(d.loadBuckets, d.p95LoadMs, d.p95LoadOpen);
@@ -1623,7 +1681,7 @@
   function renderHealth(parent, k, fhCached, healthCached) {
     var T = t(), sec = section(parent, 'health', T.healthTitle);
     var health = healthCached || I.pcHealth(k), fh = fhCached || I.fleetHealth(k, INFO);
-    perfTrendCharts(sec, k.perfDaily, 'overview-perf', { deploys: fh.deploys });
+    perfTrendCharts(sec, k.perfDaily, 'overview-perf', { deploys: fh.deploys, builds: fh.builds });
     healthByGame(sec, health);
     link(h('p', { class: 'more-link' }, sec), '#/pcs', T.healthMore);
   }

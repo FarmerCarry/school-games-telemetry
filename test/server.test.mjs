@@ -596,7 +596,7 @@ const COLUMNS = {
   st_marks: ['sid', 'kind', 't', 'n', 'x'],
   r_day: ['day', 'a', ...AGG_DAYS, 'v2_sessions', 'clock_r', 'unclosed', 'unended', 'duo', 'hearts_on', 'hearts_off', 'timer_sessions',
     'why_u', 'why_p', 'why_h', 'why_i', 'cwv_n', 'lcp_sum', 'lcp_good', 'lcp_poor', 'inp_n', 'inp_sum', 'inp_good', 'inp_poor',
-    'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_sum', 'light_sessions', ...AGG_DAYS_CLEARED, 'students', 'new_students', 'guest_sessions', 'linked_ms'],
+    'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_n', 'fcp_sum', 'light_sessions', ...AGG_DAYS_CLEARED, 'students', 'new_students', 'guest_sessions', 'linked_ms'],
   r_game_day: ['day', 'a', 'slug', ...AGG_GAMES, 'wall_s', 'inputs', 'idle', 'pauses', 'rt_sum', 'rt_n', 'dda_sum', 'dda_n', 'score_sum',
     'score_n', 'score_max', 'unended', 'duo', 'hearts_on', 'hearts_off', 'tu_start', 'tu_done', 'fav_opens', 'org_opens', 'org_engaged_ms', 'org_b25', 'org_s2m',
     ...list('ld', 5), 'err_webgl', 'err_script', 'err_boot', 'students'],
@@ -607,6 +607,13 @@ const COLUMNS = {
   r_pc_day: ['day', 'p', 'k', 'sessions', 'engaged_ms', 'opens', 'loads', 'load_ms', 'load_max', 'errors', 'quits', ...list('f', 4),
     ...list('il', 6), 'busy_s', 'first_s', 'last_s', 'wire', ...list('ld', 5), 'students', 'guests', 'np_max', 'new_profiles'],
   r_pc_game_day: ['day', 'p', 'slug', 'first_opens'],
+  r_build_day: ['day', 'k', 'wire', 'first_s', 'last_s', 'sessions', 'engaged_ms', 'opens', 'loads', 'load_ms', ...list('ld', 5),
+    ...list('f', 4), ...list('il', 6), 'errors', 'error_t', 'error_x', 'error_l', 'err_webgl', 'err_script', 'err_boot',
+    'cwv_n', 'lcp_sum', 'lcp_good', 'lcp_poor', 'inp_n', 'inp_sum', 'inp_good', 'inp_poor',
+    'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_n', 'fcp_sum', 'light_sessions'],
+  r_build_game_day: ['day', 'k', 'slug', 'sessions', 'opens', 'engaged_ms', 'loads', 'load_ms', ...list('ld', 5),
+    ...list('f', 4), ...list('il', 6), 'error_t', 'error_x', 'error_l', 'err_webgl', 'err_script', 'err_boot'],
+  releases: ['k', 'commit_sha', 'ref', 'title', 'deployed_at', 'games_added', 'pr_url'],
   r_stat: ['day', 'a', 'metric', 'slug', 'k1', 'k2', 'n', 'w', 'l', 'q', 'ms', 'win_ms', 'hits', 'misses', 'rt_sum', 'rt_n', 'inputs', 'gap_sum', 'gap_n',
     'students', 'd', 'e', 'wall_ms', 'score_sum', 'score_n', 'tier_sum', 'tier_n', 'dda_sum', 'dda_n']
 };
@@ -649,9 +656,9 @@ test('names, user agents, PC labels, typed text, profile keys, avatars, colours 
   const db = s.app.store.db;
   const tables = (await db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all()).results.map(r => r.name);
   assert.deepEqual(tables.sort(), Object.keys(COLUMNS).sort());
-  // Three named indexes (st_pcs_last, st_sessions_k, st_sessions_time), and the one UNIQUE (s) of st_sessions; no other.
+  // Four named indexes (r_build_day_k, st_pcs_last, st_sessions_k, st_sessions_time), and the one UNIQUE (s) of st_sessions; no other.
   const indexes = (await db.prepare("SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'index' ORDER BY name").all()).results;
-  assert.deepEqual(indexes.filter(i => i.sql).map(i => i.name), ['st_pcs_last', 'st_sessions_k', 'st_sessions_time']);
+  assert.deepEqual(indexes.filter(i => i.sql).map(i => i.name), ['r_build_day_k', 'st_pcs_last', 'st_sessions_k', 'st_sessions_time']);
   assert.deepEqual(indexes.filter(i => !i.sql).map(i => i.tbl_name), ['st_sessions']);
   for (const table of tables) {
     const info = (await db.prepare(`PRAGMA table_info(${table})`).all()).results;
@@ -992,7 +999,7 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
   const z6 = [0, 0, 0, 0, 0, 0], z5 = [0, 0, 0, 0, 0], empty = { counts: [0, 0, 0, 0], smoothShare: null, stallShare: null };
   const noSubs = { webgl: 0, script: 0, boot: 0 };
   const noVitals = { samples: 0, avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null, inpSamples: 0, avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
-    clsSamples: 0, avgCls: null, clsGoodShare: null, clsPoorShare: null, avgFcpMs: null, lightModeShare: null, lightSessions: 0 };
+    clsSamples: 0, avgCls: null, clsGoodShare: null, clsPoorShare: null, fcpSamples: 0, avgFcpMs: null, lightModeShare: null, lightSessions: 0 };
   assert.deepEqual(res.json(), {
     v: 1, range: { from: '2026-10-20', to: '2026-10-21', days: 2, legacyUntil: '', factsSince: '2026-10-20' }, minSessions: 0,
     clock: UTC_CLOCK('2026-10-21'),
@@ -1004,10 +1011,10 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
       { day: '2026-10-21', opens: 1, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false, slowInputShare: null, errors: { t: 1, x: 0, l: 0 }, build: '5c18c6d2d1c052ad' }
     ],
     builds: [
-      { build: '5c18c6d2d1c052ad', wire: 2, firstDay: '2026-10-21', lastDay: '2026-10-21', sessions: 1, opens: 1, smoothShare: null, stallShare: null, frames: 0,
-        avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false, errors: 1, failRate: 1, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null },
-      { build: 'src', wire: 2, firstDay: '2026-10-20', lastDay: '2026-10-20', sessions: 3, opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300,
-        avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false, errors: 0, failRate: 0, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null }
+      { build: '5c18c6d2d1c052ad', wire: 2, release: null, firstDay: '2026-10-21', lastDay: '2026-10-21', sessions: 1, opens: 1, smoothShare: null, stallShare: null, frames: 0,
+        avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false, errors: 1, errorSubs: noSubs, failRate: 1, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null, fcpSamples: 0, avgFcpMs: null },
+      { build: 'src', wire: 2, release: null, firstDay: '2026-10-20', lastDay: '2026-10-20', sessions: 3, opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300,
+        avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false, errors: 0, errorSubs: noSubs, failRate: 0, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null, fcpSamples: 0, avgFcpMs: null }
     ],
     games: [
       {
@@ -1207,10 +1214,10 @@ function call(s, method, pathname, body, headers = {}) {
     ...(text === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) }), ...headers }, body: text });
 }
 // Every admin route and the methods it takes (HEAD goes with GET).
-const ROUTES = { kpis: ['GET'], live: ['GET'], settings: ['GET', 'POST'], game: ['GET'], stats: ['GET'], pcs: ['GET'], export: ['GET'], rebuild: ['POST'] };
+const ROUTES = { kpis: ['GET'], live: ['GET'], settings: ['GET', 'POST'], game: ['GET'], stats: ['GET'], pcs: ['GET'], build: ['GET'], releases: ['GET', 'POST'], export: ['GET'], rebuild: ['POST'] };
 // A request each route answers 2xx on an empty server.
 const VALID = { kpis: ['GET', ''], live: ['GET', ''], settings: ['GET', ''], game: ['GET', '?slug=road-hopper'], stats: ['GET', '?metrics=hour'],
-  pcs: ['GET', ''], export: ['GET', '?file=sessions'], rebuild: ['POST', '', 200, {}] };
+  pcs: ['GET', ''], build: ['GET', '?k=src'], releases: ['GET', ''], export: ['GET', '?file=sessions'], rebuild: ['POST', '', 200, {}] };
 
 test('the admin router: each route takes its own methods only (405 with Allow), and every one needs the dashboard password', async t => {
   const closed = await start(t, { adminToken: '' }), s = await start(t);
@@ -1752,8 +1759,8 @@ test('the store creates schema 6, upgrades schema 2, 3, and 5 non-destructively 
   });
   const names = async db => (await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()).results.map(r => r.name);
   const settings = async db => Object.fromEntries((await db.prepare('SELECT key, value FROM settings').all()).results.map(r => [r.key, r.value]));
-  const v6 = ['batches', 'kpi_cache', 'live', 'meta', 'r_day', 'r_device_day', 'r_game_day', 'r_level_day', 'r_pc_day', 'r_pc_game_day', 'r_source_day',
-    'r_stat', 'roll_days', 'settings', 'st_marks', 'st_pcs', 'st_rounds', 'st_sessions', 'st_visits', 'usage'];
+  const v6 = ['batches', 'kpi_cache', 'live', 'meta', 'r_build_day', 'r_build_game_day', 'r_day', 'r_device_day', 'r_game_day', 'r_level_day', 'r_pc_day', 'r_pc_game_day', 'r_source_day',
+    'r_stat', 'releases', 'roll_days', 'settings', 'st_marks', 'st_pcs', 'st_rounds', 'st_sessions', 'st_visits', 'usage'];
   // A new database: schema 6 at once, without the aggregates, with nothing to clear.
   const fresh = path.join(dir, 'fresh.db');
   first = createApp({ dbPath: fresh, now: () => START });
@@ -1858,7 +1865,7 @@ test('live schema 5 -> schema 6 upgrade is additive (zero row rewrites), preserv
   const beforeSessions = (await db.prepare('SELECT COUNT(*) AS n FROM st_sessions').first()).n;
   const beforeVisits = (await db.prepare('SELECT COUNT(*) AS n FROM st_visits').first()).n;
 
-  // Upgrade schema 5 -> schema 6 -> schema 7 in two fast, low-write steps (each inside D1 limits).
+  // Upgrade schema 5 -> schema 6 -> schema 7 -> schema 8 in fast, low-write steps (each inside D1 limits).
   let prepared = 0, written = 0;
   const origPrepare = db.prepare.bind(db), origBatch = db.batch.bind(db);
   db.prepare = text => { prepared++; return origPrepare(text); };
@@ -1871,6 +1878,10 @@ test('live schema 5 -> schema 6 upgrade is additive (zero row rewrites), preserv
   assert.equal(await upgraded.setup(night + 600000), 'migrated');
   assert.ok(prepared <= 50, `schema 6->7 took ${prepared} statements`);
   assert.ok(written < 50, `schema 6->7 wrote ${written} rows`);
+  prepared = 0; written = 0;
+  assert.equal(await upgraded.setup(night + 600000), 'migrated');
+  assert.ok(prepared <= 20, `schema 7->8 took ${prepared} statements`);
+  assert.ok(written < 50, `schema 7->8 wrote ${written} rows`);
   assert.equal(await upgraded.setup(night + 600000), 'ready');
   db.prepare = origPrepare;
   db.batch = origBatch;
@@ -2102,7 +2113,7 @@ async function rewindToSchema6(db) {
   const s6Sessions = COLUMNS.st_sessions.filter(c => !['lcp_ms', 'inp_ms', 'cls_x1000', 'fcp_ms', 'gfx_light'].includes(c));
   const s6Visits = COLUMNS.st_visits.filter(c => c !== 'err_sub');
   const s6Day = COLUMNS.r_day.filter(c => !['cwv_n', 'lcp_sum', 'lcp_good', 'lcp_poor', 'inp_n', 'inp_sum', 'inp_good', 'inp_poor',
-    'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_sum', 'light_sessions'].includes(c));
+    'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_n', 'fcp_sum', 'light_sessions'].includes(c));
   const s6Game = COLUMNS.r_game_day.filter(c => !['ld0', 'ld1', 'ld2', 'ld3', 'ld4', 'err_webgl', 'err_script', 'err_boot'].includes(c));
   const s6Dev = COLUMNS.r_device_day.filter(c => !['ld0', 'ld1', 'ld2', 'ld3', 'ld4'].includes(c));
   const s6Pc = COLUMNS.r_pc_day.filter(c => !['ld0', 'ld1', 'ld2', 'ld3', 'ld4'].includes(c));
@@ -2135,6 +2146,9 @@ async function rewindToSchema6(db) {
       `CREATE TABLE r_device_day (day TEXT NOT NULL, a TEXT NOT NULL, cores INTEGER NOT NULL, mem INTEGER NOT NULL, screen INTEGER NOT NULL, ${s6Dev.slice(5).map(c => c + ' INTEGER NOT NULL DEFAULT 0').join(', ')}, PRIMARY KEY (day, a, cores, mem, screen)) STRICT, WITHOUT ROWID`),
     ...rebuildTable('r_pc_day', s6Pc,
       `CREATE TABLE r_pc_day (day TEXT NOT NULL, p TEXT NOT NULL, k TEXT NOT NULL DEFAULT '', ${s6Pc.slice(3).map(c => c + ' INTEGER NOT NULL DEFAULT 0').join(', ')}, PRIMARY KEY (day, p)) STRICT, WITHOUT ROWID`),
+    db.prepare('DROP TABLE IF EXISTS r_build_day'),
+    db.prepare('DROP TABLE IF EXISTS r_build_game_day'),
+    db.prepare('DROP TABLE IF EXISTS releases'),
     db.prepare("UPDATE meta SET value = 6 WHERE key = 'schema'")
   ]);
 }
@@ -2166,7 +2180,7 @@ test('P0 + P1b: live schema 6 -> schema 7 migration is additive (<50 statements,
   const beforeSessions = (await db.prepare('SELECT COUNT(*) AS n FROM st_sessions').first()).n;
   const beforeVisits = (await db.prepare('SELECT COUNT(*) AS n FROM st_visits').first()).n;
 
-  // Upgrade schema 6 -> schema 7 in ONE step strictly under D1's 50-statement free-plan limit.
+  // Upgrade schema 6 -> schema 7 -> schema 8 in two steps strictly under D1's 50-statement free-plan limit.
   let prepared = 0, written = 0;
   const origPrepare = db.prepare.bind(db), origBatch = db.batch.bind(db);
   db.prepare = text => { prepared++; return origPrepare(text); };
@@ -2176,6 +2190,10 @@ test('P0 + P1b: live schema 6 -> schema 7 migration is additive (<50 statements,
   assert.equal(await upgraded.setup(midDay), 'migrated');
   assert.ok(prepared <= 50, `schema 6->7 took ${prepared} statements (must be <= 50 for D1 free plan)`);
   assert.ok(written < 100, `schema 6->7 wrote ${written} rows (metadata-only ALTERs, zero row rewrites)`);
+  prepared = 0; written = 0;
+  assert.equal(await upgraded.setup(midDay), 'migrated');
+  assert.ok(prepared <= 20, `schema 7->8 took ${prepared} statements (must be <= 20)`);
+  assert.ok(written < 100, `schema 7->8 wrote ${written} rows`);
   assert.equal(await upgraded.setup(midDay), 'ready');
   db.prepare = origPrepare;
   db.batch = origBatch;
@@ -2236,6 +2254,7 @@ test('P0: explicit owner UTC choice (tz_source="owner") is NEVER unlocked by sch
 
   const upgraded = openStore(db);
   assert.equal(await upgraded.setup(night + 300000), 'migrated');
+  assert.equal(await upgraded.setup(night + 300000), 'migrated');
   assert.equal(await upgraded.setup(night + 300000), 'ready');
   let s = await upgraded.settings(night + 310000);
   assert.deepEqual([s.clock.tz, s.clock.source, s.clock.weekStart], ['UTC', 'owner', 'mon'], 'owner UTC untouched by migration');
@@ -2259,7 +2278,7 @@ test('P1b: wire v3 pw event validates bounds, maps -1 -> NULL, merges monotonica
     avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null,
     inpSamples: 0, avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
     clsSamples: 0, avgCls: null, clsGoodShare: null, clsPoorShare: null,
-    avgFcpMs: null, lightModeShare: null, lightSessions: 0
+    fcpSamples: 0, avgFcpMs: null, lightModeShare: null, lightSessions: 0
   });
 
   // Validation: valid pw accepted (including -1), oversized measures clamped (60000/10000), invalid pw (-2, bad light, strings, extra field) dropped.
@@ -2314,7 +2333,7 @@ test('P1b: wire v3 pw event validates bounds, maps -1 -> NULL, merges monotonica
     avgLcpMs: 3200, lcpGoodShare: 0.3333, lcpPoorShare: 0.3333,
     inpSamples: 2, avgInpMs: 390, inpGoodShare: 0.5, inpPoorShare: 0.5,
     clsSamples: 2, avgCls: 0.2, clsGoodShare: 0.5, clsPoorShare: 0.5,
-    avgFcpMs: 1000, lightModeShare: 0.6667, lightSessions: 2
+    fcpSamples: 3, avgFcpMs: 1000, lightModeShare: 0.6667, lightSessions: 2
   };
   const nextDay = Date.parse('2026-10-20T05:00:00Z');
   const before = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, nextDay);
@@ -2438,7 +2457,7 @@ test('Phase 2: portalVitals keeps INP, CLS, and lightModeShare (over total sessi
     samples: 0, avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null,
     inpSamples: 2, avgInpMs: 375, inpGoodShare: 0.5, inpPoorShare: 0.5,
     clsSamples: 2, avgCls: 0.175, clsGoodShare: 0.5, clsPoorShare: 0.5,
-    avgFcpMs: null, lightModeShare: 0.25, lightSessions: 1
+    fcpSamples: 0, avgFcpMs: null, lightModeShare: 0.25, lightSessions: 1
   };
   const next = Date.parse('2026-10-20T05:00:00Z');
   assert.deepEqual((await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, next)).portalVitals, expected, 'open day');
@@ -2558,5 +2577,350 @@ test('Phase 2: staticFiles honors .assetsignore and supports ETag + If-None-Matc
   const stale = await s.send('GET', '/app.js', { headers: { 'if-none-match': '"0000000000000000"' } });
   assert.equal(stale.status, 200);
 });
+
+// Helper: strip Schema-8 additions (r_day.fcp_n, r_build_day, r_build_game_day, releases) and set meta.schema = 7.
+async function rewindToSchema7(db) {
+  const s7Day = COLUMNS.r_day.filter(c => c !== 'fcp_n');
+  await db.batch([
+    db.prepare(`CREATE TABLE r_day_7 AS SELECT ${s7Day.join(', ')} FROM r_day`),
+    db.prepare('DROP TABLE r_day'),
+    db.prepare(`CREATE TABLE r_day (day TEXT NOT NULL, a TEXT NOT NULL, ${s7Day.slice(2).map(c => c + ' INTEGER NOT NULL DEFAULT 0').join(', ')}, PRIMARY KEY (day, a)) STRICT, WITHOUT ROWID`),
+    db.prepare(`INSERT INTO r_day SELECT ${s7Day.join(', ')} FROM r_day_7`),
+    db.prepare('DROP TABLE r_day_7'),
+    db.prepare('DROP TABLE IF EXISTS r_build_day'),
+    db.prepare('DROP TABLE IF EXISTS r_build_game_day'),
+    db.prepare('DROP TABLE IF EXISTS releases'),
+    db.prepare("UPDATE meta SET value = 7 WHERE key = 'schema'")
+  ]);
+}
+
+test('P0-1: live schema 7 -> schema 8 migration is additive (<= 20 statements, zero row rewrites) and cron recount backfills r_day.fcp_n, r_build_day, and r_build_game_day', async () => {
+  const db = openDatabase(':memory:');
+  const seed = openStore(db);
+  const d1 = Date.parse('2026-10-19T08:00:00Z'), d2 = Date.parse('2026-10-20T08:00:00Z');
+  const k1 = '1111111111111111', k2 = '2222222222222222';
+  await seed.ingest(validateBatch(envelope3('810000000001', [
+    ['ss', 0], ['pw', 2, -1, 120, 40, 620, 0],
+    ['go', 3, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 4, 1, 'road-hopper', 400],
+    ['gx', 30, 1, 'road-hopper', 25000, [10, 0, 0, 0, 1, 0], [500, 10, 0, 0]]
+  ], { k: k1, p: 'a10000000001', z: 'UTC', w: 35 })), d1);
+  await seed.ingest(validateBatch(envelope3('810000000002', [
+    ['ss', 0], ['pw', 2, 2200, 180, 90, 980, 1],
+    ['go', 3, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 4, 1, 'road-hopper', 1200], ['er', 5, 1, 'road-hopper', 'x', 'webgl'],
+    ['gx', 30, 1, 'road-hopper', 25000, [8, 0, 0, 0, 2, 0], [400, 50, 30, 20]]
+  ], { k: k2, p: 'a10000000002', z: 'UTC', w: 35 })), d2);
+  const night = Date.parse('2026-10-21T02:00:00Z');
+  assert.equal((await seed.rollupStep(night)).rolled, '2026-10-19');
+  assert.equal((await seed.rollupStep(night + 300000)).rolled, '2026-10-20');
+
+  await rewindToSchema7(db);
+  const beforeSessions = (await db.prepare('SELECT COUNT(*) AS n FROM st_sessions').first()).n;
+  const beforeVisits = (await db.prepare('SELECT COUNT(*) AS n FROM st_visits').first()).n;
+
+  let prepared = 0, written = 0;
+  const origPrepare = db.prepare.bind(db), origBatch = db.batch.bind(db);
+  db.prepare = text => { prepared++; return origPrepare(text); };
+  db.batch = async list => { const res = await origBatch(list); written += res.reduce((n, r) => n + r.meta.rows_written, 0); return res; };
+  const upgraded = openStore(db);
+  assert.equal(await upgraded.setup(night + 600000), 'migrated');
+  assert.ok(prepared <= 20, `schema 7->8 took ${prepared} statements (must be <= 20)`);
+  assert.ok(written < 50, `schema 7->8 wrote ${written} rows (metadata-only additive migration)`);
+  assert.equal(await upgraded.setup(night + 600000), 'ready');
+  db.prepare = origPrepare;
+  db.batch = origBatch;
+
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM st_sessions').first()).n, beforeSessions);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM st_visits').first()).n, beforeVisits);
+  assert.deepEqual((await db.prepare('SELECT day, dirty FROM roll_days ORDER BY day').all()).results, [
+    { day: '2026-10-19', dirty: 3 }, { day: '2026-10-20', dirty: 3 }
+  ]);
+  // Cron recounts both historical days into r_build_day, r_build_game_day, and r_day.fcp_n.
+  assert.deepEqual(pick(await upgraded.rollupStep(night + 900000), ['rolled', 'kind']), { rolled: '2026-10-20', kind: 'recount' });
+  assert.deepEqual(pick(await upgraded.rollupStep(night + 1200000), ['rolled', 'kind']), { rolled: '2026-10-19', kind: 'recount' });
+  const kpis = await upgraded.kpis({ from: '2026-10-19', to: '2026-10-20' }, night + 1500000);
+  assert.equal(kpis.portalVitals.samples, 1);
+  assert.equal(kpis.portalVitals.fcpSamples, 2);
+  assert.equal(kpis.portalVitals.avgFcpMs, 800);
+  assert.deepEqual(kpis.builds.map(b => [b.build, b.fcpSamples, b.avgFcpMs, b.errorSubs.webgl]), [
+    [k2, 1, 980, 1], [k1, 1, 620, 0]
+  ]);
+  const drill = await upgraded.build({ k: k2, from: '2026-10-19', to: '2026-10-20' }, night + 1500000);
+  assert.equal(drill.compare, k1);
+  assert.equal(drill.games.length, 1);
+  assert.equal(drill.games[0].slug, 'road-hopper');
+  assert.equal(drill.games[0].avgLoadMs, 1200);
+  assert.equal(drill.games[0].prev.avgLoadMs, 400);
+  db.close();
+});
+
+test('P0-1: r_day.fcp_n computes portalVitals.fcpSamples and avgFcpMs independently when lcp_ms IS NULL, identically before and after rollup', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T08:00:00Z');
+  // Session 1: FCP only (LCP/INP/CLS all -1, light=0) — must still count in fcpSamples & mark hasPw=true!
+  await store.ingest(validateBatch(envelope3('820000000001', [['ss', 0], ['pw', 2, -1, -1, -1, 600, 0]], { p: P, z: 'UTC', w: 5 })), t0);
+  // Session 2: both LCP and FCP.
+  await store.ingest(validateBatch(envelope3('820000000002', [['ss', 0], ['pw', 2, 2000, -1, -1, 900, 1]], { p: P, z: 'UTC', w: 5 })), t0 + 10000);
+  // Session 3: LCP only, no FCP (-1).
+  await store.ingest(validateBatch(envelope3('820000000003', [['ss', 0], ['pw', 2, 3000, -1, -1, -1, 0]], { p: P, z: 'UTC', w: 5 })), t0 + 20000);
+
+  const expected = {
+    samples: 2, avgLcpMs: 2500, lcpGoodShare: 0.5, lcpPoorShare: 0,
+    inpSamples: 0, avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
+    clsSamples: 0, avgCls: null, clsGoodShare: null, clsPoorShare: null,
+    fcpSamples: 2, avgFcpMs: 750, lightModeShare: 0.3333, lightSessions: 1
+  };
+  const next = Date.parse('2026-10-20T05:00:00Z');
+  const before = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, next);
+  assert.deepEqual(before.portalVitals, expected, 'open day: avgFcpMs divides by fcpSamples, not LCP samples');
+  assert.equal((await store.rollupStep(next)).rolled, '2026-10-19');
+  const after = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, next + 60000);
+  assert.deepEqual(after.portalVitals, expected, 'rolled day matches open day exactly');
+
+  // FCP-only day with light=0 sets hasPw=true -> lightModeShare=0 (not null).
+  await store.ingest(validateBatch(envelope3('820000000004', [['ss', 0], ['pw', 2, -1, -1, -1, 500, 0]], { p: P, z: 'UTC', w: 5 })), next + 120000);
+  const fcpOnly = await store.kpis({ from: '2026-10-20', to: '2026-10-20' }, next + 180000);
+  assert.deepEqual(pick(fcpOnly.portalVitals, ['samples', 'fcpSamples', 'avgFcpMs', 'lightModeShare', 'lightSessions']),
+    { samples: 0, fcpSamples: 1, avgFcpMs: 500, lightModeShare: 0, lightSessions: 0 });
+  db.close();
+});
+
+test('P0-1: r_build_day and r_build_game_day survive 400-day fact purge (800-day retention) with intact global first_start_s chronology', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const d1 = Date.parse('2026-01-10T08:00:00Z'), d2 = Date.parse('2026-01-11T08:00:00Z');
+  const kOld = '1111111111111111', kNew = '2222222222222222';
+  await store.ingest(validateBatch(envelope3('830000000001', [
+    ['ss', 0], ['pw', 2, 1900, 110, 30, 650, 0],
+    ['go', 3, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 4, 1, 'road-hopper', 350],
+    ['gx', 30, 1, 'road-hopper', 25000, [10, 0, 0, 0, 0, 0], [500, 0, 0, 0]]
+  ], { k: kOld, p: 'a10000000001', z: 'UTC', w: 35 })), d1);
+  await store.ingest(validateBatch(envelope3('830000000002', [
+    ['ss', 0], ['pw', 2, 2300, 150, 50, 750, 1],
+    ['go', 3, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 4, 1, 'road-hopper', 800],
+    ['gx', 30, 1, 'road-hopper', 25000, [10, 0, 0, 0, 0, 0], [450, 50, 0, 0]]
+  ], { k: kNew, p: 'a10000000002', z: 'UTC', w: 35 })), d2);
+  const rollAt = Date.parse('2026-01-12T03:00:00Z');
+  assert.equal((await store.rollupStep(rollAt)).rolled, '2026-01-10');
+  assert.equal((await store.rollupStep(rollAt + 300000)).rolled, '2026-01-11');
+
+  // Advance +420 days (> 400d fact retention, < 800d rollup retention) and purge all facts!
+  const later = d2 + 420 * DAY_MS;
+  await store.purge(later);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM st_sessions').first()).n, 0, 'all raw session facts purged');
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM st_visits').first()).n, 0, 'all raw visit facts purged');
+
+  // Historical build metrics, per-game breakdown, and deploy order survive from r_build_day & r_build_game_day!
+  const histKpis = await store.kpis({ from: '2026-01-10', to: '2026-01-11' }, later);
+  assert.deepEqual(histKpis.builds.map(b => [b.build, b.sessions, b.avgLoadMs, b.avgFcpMs]), [
+    [kNew, 1, 800, 750], [kOld, 1, 350, 650]
+  ]);
+  const histDrill = await store.build({ k: kNew, from: '2026-01-10', to: '2026-01-11' }, later);
+  assert.equal(histDrill.compare, kOld);
+  assert.equal(histDrill.summary.avgLoadMs, 800);
+  assert.equal(histDrill.compareSummary.avgLoadMs, 350);
+  assert.equal(histDrill.games[0].avgLoadMs, 800);
+  assert.equal(histDrill.games[0].prev.avgLoadMs, 350);
+
+  // Even if a stale PC running kOld opens on day 420 alongside kNew, global first_s from r_build_day_k keeps kNew ahead of kOld!
+  await store.ingest(validateBatch(envelope3('830000000003', [
+    ['ss', 0], ['go', 3, 1, 'road-hopper', 'catalog', 0, 0], ['gx', 10, 1, 'road-hopper', 7000, z6, [100, 0, 0, 0]]
+  ], { k: kNew, p: 'a10000000002', z: 'UTC', w: 15 })), later + 60000);
+  await store.ingest(validateBatch(envelope3('830000000004', [
+    ['ss', 0], ['go', 3, 1, 'road-hopper', 'catalog', 0, 0], ['gx', 10, 1, 'road-hopper', 7000, z6, [100, 0, 0, 0]]
+  ], { k: kOld, p: 'a10000000001', z: 'UTC', w: 15 })), later + 120000);
+  const todayStr = new Date(later).toISOString().slice(0, 10);
+  const open1d = await store.kpis({ from: todayStr, to: todayStr }, later + 180000);
+  assert.deepEqual(open1d.builds.map(b => b.build), [kNew, kOld], 'r_build_day_k global first_s preserves deploy order after fact purge');
+  db.close();
+});
+
+test('P0-1: POST/GET /v1/admin/releases validates fields strictly, rejects XSS/phishing URLs, upserts idempotently, and invalidates kpi_cache only on change', async t => {
+  const s = await start(t);
+  const k = '5c18c6d2d1c052ad', nowSec = Math.floor(s.clock.now / 1000);
+  // Seed a session on k so kpis.builds[] includes it.
+  assert.equal((await s.post(envelope3('840000000001', [
+    ['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['gx', 20, 1, 'road-hopper', 18000, z6, [300, 0, 0, 0]]
+  ], { k, p: P, z: 'UTC', w: 25 }))).status, 204);
+
+  // Strict field validation & XSS/URL rejection.
+  const badBodies = [
+    ['missing k', {}],
+    ['bad k', { k: 'not-a-build' }],
+    ['uppercase k', { k: '5C18C6D2D1C052AD' }],
+    ['unknown field', { k, extra: 1 }],
+    ['short commitSha', { k, commitSha: 'abc123' }],
+    ['non-hex commitSha', { k, commitSha: 'zzzzzzz' }],
+    ['space in ref', { k, ref: 'refs heads/main' }],
+    ['overlong ref', { k, ref: 'a'.repeat(81) }],
+    ['overlong title', { k, title: 'x'.repeat(121) }],
+    ['non-int deployedAt', { k, deployedAt: nowSec + 0.5 }],
+    ['too old deployedAt', { k, deployedAt: 1000000000 }],
+    ['too future deployedAt', { k, deployedAt: nowSec + 86401 }],
+    ['non-array gamesAdded', { k, gamesAdded: 'road-hopper' }],
+    ['too many gamesAdded', { k, gamesAdded: Array.from({ length: 21 }, (_, i) => 'game-' + i) }],
+    ['invalid slug in gamesAdded', { k, gamesAdded: ['Bad Slug!'] }],
+    ['javascript: prUrl', { k, prUrl: 'javascript:alert(1)' }],
+    ['data: prUrl', { k, prUrl: 'data:text/html,<script>alert(1)</script>' }],
+    ['http: prUrl', { k, prUrl: 'http://github.com/FarmerCarry/school-games/pull/1' }],
+    ['phishing subdomain prUrl', { k, prUrl: 'https://github.com.evil.com/FarmerCarry/school-games/pull/1' }],
+    ['non-github host prUrl', { k, prUrl: 'https://evil.com/https://github.com/FarmerCarry/school-games/pull/1' }],
+    ['userinfo in prUrl', { k, prUrl: 'https://user:pass@github.com/FarmerCarry/school-games/pull/1' }],
+    ['non-443 port prUrl', { k, prUrl: 'https://github.com:8443/FarmerCarry/school-games/pull/1' }],
+    ['overlong prUrl', { k, prUrl: 'https://github.com/' + 'a'.repeat(190) }]
+  ];
+  for (const [label, body] of badBodies) {
+    const res = await call(s, 'POST', '/v1/admin/releases', body);
+    assert.equal(res.status, 400, label + ' should be 400, got ' + res.status + ' ' + res.text);
+  }
+
+  // Valid POST: normalizes commitSha lowercase, collapses control chars/newlines in title, dedupes gamesAdded.
+  const payload = {
+    k, commitSha: 'ABCDEF1234567890', ref: 'main',
+    title: '  Ship\r\n  <canvas>\tperf  fix  ',
+    deployedAt: nowSec - 60,
+    gamesAdded: ['road-hopper', 'maze-dash', 'road-hopper'],
+    prUrl: 'https://github.com/FarmerCarry/school-games/pull/113'
+  };
+  const created = await call(s, 'POST', '/v1/admin/releases', payload);
+  assert.equal(created.status, 200);
+  const expectedRel = {
+    k, commitSha: 'abcdef1234567890', ref: 'main', title: 'Ship <canvas> perf fix',
+    deployedAt: nowSec - 60, gamesAdded: ['road-hopper', 'maze-dash'],
+    prUrl: 'https://github.com/FarmerCarry/school-games/pull/113'
+  };
+  assert.deepEqual(created.json().release, expectedRel);
+
+  // GET /v1/admin/releases returns the stored release.
+  const listed = await call(s, 'GET', '/v1/admin/releases');
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.json().releases, [expectedRel]);
+
+  // Seed kpi_cache & capture rv, then re-POST the exact same release -> idempotent (no rv bump, cache intact!).
+  const db = s.app.store.db;
+  const rvBefore = (await db.prepare("SELECT value FROM settings WHERE key = 'rv'").first()).value;
+  await db.prepare("INSERT INTO kpi_cache (key, made, rows) VALUES ('sentinel', ?1, '{}')").bind(rvBefore).run();
+  const repeat = await call(s, 'POST', '/v1/admin/releases', payload);
+  assert.equal(repeat.status, 200);
+  assert.equal((await db.prepare("SELECT value FROM settings WHERE key = 'rv'").first()).value, rvBefore, 'idempotent repeat must not bump rv');
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM kpi_cache WHERE key = 'sentinel'").first()).n, 1, 'idempotent repeat must not clear kpi_cache');
+
+  // Updating a field bumps rv, clears kpi_cache, and surfaces immediately in /v1/admin/kpis.
+  const updated = await call(s, 'POST', '/v1/admin/releases', { ...payload, title: 'Updated release title' });
+  assert.equal(updated.status, 200);
+  assert.notEqual((await db.prepare("SELECT value FROM settings WHERE key = 'rv'").first()).value, rvBefore, 'real change bumps rv');
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM kpi_cache WHERE key = 'sentinel'").first()).n, 0, 'real change clears kpi_cache');
+
+  const kpis = (await call(s, 'GET', '/v1/admin/kpis?from=2026-10-20&to=2026-10-20')).json();
+  assert.deepEqual(kpis.builds[0].release, {
+    commitSha: 'abcdef1234567890', ref: 'main', title: 'Updated release title',
+    deployedAt: nowSec - 60, gamesAdded: ['road-hopper', 'maze-dash'],
+    prUrl: 'https://github.com/FarmerCarry/school-games/pull/113'
+  });
+});
+
+test('P0-1: GET /v1/admin/build returns per-game diffs across rolled and open days, auto-selects previous compatible-wire build, honors explicit compare, and validates params', async t => {
+  const s = await start(t);
+  const kV2 = '0000000000000002', kPrev = '1111111111111111', kCurr = '2222222222222222';
+  const d1 = START, d2 = START + DAY_MS, d3 = START + 2 * DAY_MS;
+  s.clock.now = d1;
+  // Day 1 (2026-10-20): legacy v2 + older v3 on road-hopper (fast/smooth) and dino-3d (slow).
+  assert.equal((await s.post(envelope('850000000000', [
+    ['ss', 0, 0, 1, 1, 3], ['go', 1, 'road-hopper', 'catalog', 0], ['ld', 2, 'road-hopper', 500],
+    ['gx', 20, 'road-hopper', 18000, z6, [400, 0, 0, 0]]
+  ], { k: kV2 }))).status, 204);
+  assert.equal((await s.post(envelope3('850000000001', [
+    ['ss', 0], ['pw', 2, 1800, 100, 40, 600, 0],
+    ['go', 3, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 4, 1, 'road-hopper', 300],
+    ['gx', 35, 1, 'road-hopper', 30000, [20, 0, 0, 0, 0, 0], [950, 50, 0, 0]],
+    ['go', 40, 2, 'dino-3d', 'catalog', 0, 0], ['ld', 41, 2, 'dino-3d', 2800], ['er', 42, 2, 'dino-3d', 'x', 'webgl'],
+    ['gx', 75, 2, 'dino-3d', 30000, [10, 0, 0, 0, 5, 0], [600, 200, 100, 100]]
+  ], { k: kPrev, p: 'a10000000001', z: 'UTC', w: 80 }))).status, 204);
+
+  // Day 2 (2026-10-21): newer v3 ships — road-hopper regresses (choppy + slower + boot err), dino-3d improves, bubble-bop is new!
+  s.clock.now = d2;
+  assert.equal((await s.post(envelope3('850000000002', [
+    ['ss', 0], ['pw', 2, 2400, 160, 80, 720, 1],
+    ['go', 3, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 4, 1, 'road-hopper', 1200], ['er', 5, 1, 'road-hopper', 't', 'boot'],
+    ['gx', 35, 1, 'road-hopper', 30000, [15, 0, 0, 0, 5, 0], [700, 150, 100, 50]],
+    ['go', 40, 2, 'dino-3d', 'catalog', 0, 0], ['ld', 41, 2, 'dino-3d', 400],
+    ['gx', 75, 2, 'dino-3d', 30000, [20, 0, 0, 0, 0, 0], [950, 50, 0, 0]]
+  ], { k: kCurr, p: 'a10000000002', z: 'UTC', w: 80 }))).status, 204);
+
+  // Day 3 (2026-10-22, stays OPEN during first check): more newer v3 traffic including bubble-bop (only on kCurr -> prev: null).
+  s.clock.now = d3;
+  assert.equal((await s.post(envelope3('850000000003', [
+    ['ss', 0], ['pw', 2, -1, -1, -1, 680, 0],
+    ['go', 3, 1, 'bubble-bop', 'catalog', 0, 0], ['ld', 4, 1, 'bubble-bop', 220],
+    ['gx', 65, 1, 'bubble-bop', 60000, [10, 0, 0, 0, 0, 0], [500, 0, 0, 0]]
+  ], { k: kCurr, p: 'a10000000003', z: 'UTC', w: 70 }))).status, 204);
+
+  // Attach provenance for kPrev and kCurr.
+  const relPrev = { k: kPrev, commitSha: '1111111aaaaaaa', ref: 'main', title: 'Previous v3', deployedAt: Math.floor(d1 / 1000), gamesAdded: [], prUrl: 'https://github.com/FarmerCarry/school-games/pull/10' };
+  const relCurr = { k: kCurr, commitSha: '2222222bbbbbbb', ref: 'main', title: 'Current v3', deployedAt: Math.floor(d2 / 1000), gamesAdded: ['bubble-bop'], prUrl: 'https://github.com/FarmerCarry/school-games/pull/11' };
+  assert.equal((await call(s, 'POST', '/v1/admin/releases', relPrev)).status, 200);
+  assert.equal((await call(s, 'POST', '/v1/admin/releases', relCurr)).status, 200);
+
+  // Roll Day 1 and Day 2, leaving Day 3 open (exercises rolled + open merge!).
+  assert.equal((await s.app.store.rollupStep(d3)).rolled, '2026-10-20');
+  assert.equal((await s.app.store.rollupStep(d3 + 300000)).rolled, '2026-10-21');
+
+  // Parameter validation.
+  assert.equal((await call(s, 'GET', '/v1/admin/build')).status, 400, 'missing k');
+  assert.equal((await call(s, 'GET', '/v1/admin/build?k=bad')).status, 400, 'bad k');
+  assert.equal((await call(s, 'GET', `/v1/admin/build?k=${kCurr}&compare=bad`)).status, 400, 'bad compare');
+  assert.equal((await call(s, 'GET', `/v1/admin/build?k=${kCurr}&compare=${kCurr}`)).status, 400, 'compare === k');
+
+  const verifyAuto = ans => {
+    assert.equal(ans.v, 1);
+    assert.equal(ans.build, kCurr);
+    assert.equal(ans.compare, kPrev);
+    assert.deepEqual(ans.range, { from: '2026-10-20', to: '2026-10-22', days: 3 });
+    assert.equal(ans.release.title, 'Current v3');
+    assert.equal(ans.compareRelease.title, 'Previous v3');
+    assert.deepEqual(pick(ans.summary, ['build', 'wire', 'firstDay', 'lastDay', 'sessions', 'opens', 'loads', 'avgLoadMs', 'fcpSamples', 'avgFcpMs', 'lcpSamples', 'avgLcpMs', 'lightSessions', 'lightModeShare']),
+      { build: kCurr, wire: 3, firstDay: '2026-10-21', lastDay: '2026-10-22', sessions: 2, opens: 3, loads: 3, avgLoadMs: 607, fcpSamples: 2, avgFcpMs: 700, lcpSamples: 1, avgLcpMs: 2400, lightSessions: 1, lightModeShare: 0.5 });
+    assert.deepEqual(ans.summary.errors, { t: 1, x: 0, l: 0 });
+    assert.deepEqual(ans.summary.errorSubs, { webgl: 0, script: 0, boot: 1 });
+    assert.equal(ans.compareSummary.build, kPrev);
+    assert.equal(ans.compareSummary.sessions, 1);
+    assert.deepEqual(ans.games.map(g => g.slug), ['bubble-bop', 'dino-3d', 'road-hopper'], 'sorted by slug ASC');
+    const [bb, d3g, rh] = ans.games;
+    assert.equal(bb.prev, null, 'game absent on compare build has prev: null');
+    assert.equal(bb.avgLoadMs, 220);
+    assert.equal(d3g.avgLoadMs, 400);
+    assert.equal(d3g.prev.avgLoadMs, 2800);
+    assert.equal(d3g.prev.p95LoadOpen, true);
+    assert.deepEqual(d3g.prev.errorSubs, { webgl: 1, script: 0, boot: 0 });
+    assert.equal(rh.smoothShare, 0.7);
+    assert.equal(rh.prev.smoothShare, 0.95);
+    assert.equal(rh.avgLoadMs, 1200);
+    assert.equal(rh.prev.avgLoadMs, 300);
+    assert.deepEqual(rh.errorSubs, { webgl: 0, script: 0, boot: 1 });
+  };
+
+  const mixed = (await call(s, 'GET', `/v1/admin/build?k=${kCurr}&from=2026-10-20&to=2026-10-22`)).json();
+  verifyAuto(mixed);
+
+  // Oldest v3 build does NOT auto-compare against legacy wire-2 build!
+  const oldestV3 = (await call(s, 'GET', `/v1/admin/build?k=${kPrev}&from=2026-10-20&to=2026-10-22`)).json();
+  assert.equal(oldestV3.compare, null, 'must not cross-compare wire 3 against wire 2');
+  assert.equal(oldestV3.compareSummary, null);
+  assert.equal(oldestV3.compareRelease, null);
+  assert.ok(oldestV3.games.every(g => g.prev === null));
+
+  // Explicit compare IS honored even across wire versions.
+  const explicit = (await call(s, 'GET', `/v1/admin/build?k=${kPrev}&compare=${kV2}&from=2026-10-20&to=2026-10-22`)).json();
+  assert.equal(explicit.compare, kV2);
+  assert.equal(explicit.compareSummary.wire, 2);
+  assert.equal(explicit.games.find(g => g.slug === 'road-hopper').prev.avgLoadMs, 500);
+
+  // Roll Day 3 too and verify identical answer after all days are rolled!
+  s.clock.now = d3 + DAY_MS;
+  assert.equal((await s.app.store.rollupStep(s.clock.now)).rolled, '2026-10-22');
+  const allRolled = (await call(s, 'GET', `/v1/admin/build?k=${kCurr}&from=2026-10-20&to=2026-10-22`)).json();
+  assert.deepEqual({ ...allRolled, clock: null }, { ...mixed, clock: null }, 'rolled + open merge equals all-rolled exactly');
+});
+
 
 

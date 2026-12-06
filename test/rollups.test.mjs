@@ -70,7 +70,7 @@ function schoolDay({ day, zone, sessions = 120, seed = 7 }) {
       const lcp = r.chance(0.1) ? -1 : r.pick([1400, 2100, 3100, 4600]);
       const inp = r.chance(0.15) ? -1 : r.pick([90, 180, 320, 620]);
       const cls = r.chance(0.15) ? -1 : r.pick([25, 80, 170, 340]);
-      const fcp = lcp === -1 ? -1 : r.int(300, Math.min(lcp, 2500));
+      const fcp = r.chance(0.1) ? -1 : r.int(300, lcp === -1 ? 1500 : Math.min(lcp, 2500));
       ev.push(['pw', 1, lcp, inp, cls, fcp, r.chance(0.25) ? 1 : 0]);
     }
     const visits = r.int(1, 4);
@@ -195,13 +195,16 @@ async function oracle(db, zone, day) {
     assert.deepEqual([s.u, s.a, s.is_new, s.age_days, s.since_days, s.age_b, s.since_b, s.level0, s.np, s.cls], ['', '', null, null, null, null, null, null, null, null]);
     assert.ok(rs.every(x => x.attempt === null) && ks.every(k => ['fv', 'tu', 'ct'].includes(k.kind)));
     // r_day
-    let g = row('r_day', [day, '']);
-    add(g, { sessions: 1, web: s.m === 'web', app: s.m === 'app', v2_sessions: s.wire === 2, clock_r: s.clock === 'r',
-      ...Object.fromEntries(['u', 'p', 'h', 'i'].map(w => ['why_' + w, s.why === w])),
+    const cwvOf = {
       cwv_n: s.lcp_ms !== null, lcp_sum: s.lcp_ms, lcp_good: s.lcp_ms !== null && s.lcp_ms <= 2500, lcp_poor: s.lcp_ms !== null && s.lcp_ms > 4000,
       inp_n: s.inp_ms !== null, inp_sum: s.inp_ms, inp_good: s.inp_ms !== null && s.inp_ms <= 200, inp_poor: s.inp_ms !== null && s.inp_ms > 500,
       cls_n: s.cls_x1000 !== null, cls_sum: s.cls_x1000, cls_good: s.cls_x1000 !== null && s.cls_x1000 <= 100, cls_poor: s.cls_x1000 !== null && s.cls_x1000 > 250,
-      fcp_sum: s.lcp_ms !== null ? s.fcp_ms : 0, light_sessions: s.gfx_light === 1,
+      fcp_n: s.fcp_ms !== null, fcp_sum: s.fcp_ms, light_sessions: s.gfx_light === 1
+    };
+    let g = row('r_day', [day, '']);
+    add(g, { sessions: 1, web: s.m === 'web', app: s.m === 'app', v2_sessions: s.wire === 2, clock_r: s.clock === 'r',
+      ...Object.fromEntries(['u', 'p', 'h', 'i'].map(w => ['why_' + w, s.why === w])),
+      ...cwvOf,
       engaged_ms: engaged, opens: vs.filter(v => v.t_open !== null).length, errors: vs.filter(v => v.err !== null).length,
       unclosed: vs.filter(v => v.closed === 0).length,
       starts: rs.filter(x => x.t0 !== null).length, ends: rs.filter(x => x.code !== null).length, unended: rs.filter(x => x.code === null).length,
@@ -214,6 +217,22 @@ async function oracle(db, zone, day) {
       ld3: v.load_ms !== null && v.load_ms >= 1000 && v.load_ms < 2500,
       ld4: v.load_ms !== null && v.load_ms >= 2500
     });
+    const errOf = v => ({
+      ...Object.fromEntries(ERRORS.map(e => ['error_' + e, v.err === e])),
+      err_webgl: v.err_sub === 'webgl', err_script: v.err_sub === 'script' || v.err_sub === 'reject', err_boot: v.err_sub === 'boot'
+    });
+    // r_build_day
+    if (s.k !== '') {
+      g = row('r_build_day', [day, s.k]);
+      add(g, { sessions: 1, ...cwvOf, engaged_ms: engaged,
+        opens: vs.filter(v => v.t_open !== null).length, loads: vs.filter(v => v.load_ms !== null).length, load_ms: sumOf(vs, v => v.load_ms),
+        errors: vs.filter(v => v.err !== null).length,
+        ...Object.fromEntries([...F, ...IL].map(col => [col, sumOf(vs, v => v[col])])) });
+      for (const v of vs) add(g, { ...ldOf(v), ...errOf(v) });
+      least(g, 'first_s', s.start_s);
+      most(g, 'last_s', s.start_s);
+      most(g, 'wire', s.wire);
+    }
     // r_device_day
     g = row('r_device_day', [day, '', s.cores, s.mem, s.screen]);
     add(g, { sessions: 1 });
@@ -236,13 +255,18 @@ async function oracle(db, zone, day) {
       g = row('r_game_day', [day, '', v.slug]);
       const isOrg = v.t_open !== null && (v.src || '') !== 'surprise';
       add(g, { opens: v.t_open !== null, closes: v.closed, engaged_ms: v.engaged_ms, ...Object.fromEntries([...F, ...IL].map(col => [col, v[col]])),
-        loads: v.load_ms !== null, load_ms: v.load_ms, ...ldOf(v), ...Object.fromEntries(ERRORS.map(e => ['error_' + e, v.err === e])),
-        err_webgl: v.err_sub === 'webgl', err_script: v.err_sub === 'script' || v.err_sub === 'reject', err_boot: v.err_sub === 'boot',
+        loads: v.load_ms !== null, load_ms: v.load_ms, ...ldOf(v), ...errOf(v),
         ...Object.fromEntries(SOURCES.map(src => ['src_' + src, v.src === src])), ...Object.fromEntries([0, 1, 2, 3, 4].map(i => ['plays' + i, v.plays_b === i])),
         fav_opens: v.fav === 1,
         org_opens: isOrg, org_engaged_ms: isOrg ? v.engaged_ms : 0,
         org_b25: isOrg && v.engaged_ms < 25000, org_s2m: isOrg && v.engaged_ms >= 120000 });
       distinct(g, 'sessions', s.id);
+      if (s.k !== '') {
+        const bg = row('r_build_game_day', [day, s.k, v.slug]);
+        add(bg, { opens: v.t_open !== null, engaged_ms: v.engaged_ms, ...Object.fromEntries([...F, ...IL].map(col => [col, v[col]])),
+          loads: v.load_ms !== null, load_ms: v.load_ms, ...ldOf(v), ...errOf(v) });
+        distinct(bg, 'sessions', s.id);
+      }
       if (v.src !== null) {
         const src = row('r_source_day', [day, '', v.src]);
         add(src, { opens: 1, engaged_ms: v.engaged_ms, bounces_25s: v.engaged_ms < 25000 });
@@ -305,7 +329,9 @@ async function oracle(db, zone, day) {
   // The distinct counts, text columns and rounded seconds.
   for (const [table, map] of Object.entries(out)) {
     for (const g of map.values()) {
-      if (table === 'r_game_day' || table === 'r_level_day' || table === 'r_source_day') g.sessions = g.sets.sessions ? g.sets.sessions.size : g.sessions;
+      if (table === 'r_game_day' || table === 'r_level_day' || table === 'r_source_day' || table === 'r_build_game_day') {
+        g.sessions = g.sets.sessions ? g.sets.sessions.size : g.sessions;
+      }
       if (table === 'r_game_day') g.wall_s = Math.round((g.sets.wall || 0) / 1000);
       if (table === 'r_pc_day') g.k = g.sets.sessions.slice().sort((x, y) => y.start_s - x.start_s || y.id - x.id)[0].k;
       delete g.sets;

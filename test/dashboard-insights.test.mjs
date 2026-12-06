@@ -529,15 +529,16 @@ const SHAPES = {
   settings: ['v', 'clock', 'keep', 'storage', 'usage', 'rebuild', 'accepts', 'pcs', 'clearing'],
   settingsClock: [...CLOCK, 'now', 'weekStart', 'weekSource', 'detected', 'factsSince', 'legacyUntil', 'v3Since'],
   game: ['v', 'clock', 'slug', 'range', 'loadBuckets', 'p95LoadMs', 'p95LoadOpen', 'errorSubs', 'daily', 'perfDaily', 'stats', 'flowsIn', 'flowsOut'],
+  build: ['v', 'build', 'compare', 'range', 'release', 'compareRelease', 'summary', 'compareSummary', 'games', 'clock'],
   stats: ['v', 'clock', 'range', 'metrics', 'slug', 'columns', 'rows'],
   pcs: ['v', 'clock', 'range', 'pcs'],
   pcRow: ['p', 'label', 'firstDay', 'lastDay', 'days', 'sessions', 'minutes', 'smoothShare', 'stallShare', 'avgLoadMs',
     'loadBuckets', 'p95LoadMs', 'p95LoadOpen', 'slowInputShare', 'errors', 'cores', 'mem', 'screen', 'frames', 'loads', 'inputs', 'z', 'build', 'flags']
 };
 // What the research server adds to the milestone-2 KPI answer, all of which the tabs read.
-const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'portalVitals.samples', 'portalVitals.inpSamples', 'portalVitals.clsSamples', 'portalVitals.avgLcpMs', 'portalVitals.lightModeShare',
+const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'portalVitals.samples', 'portalVitals.inpSamples', 'portalVitals.clsSamples', 'portalVitals.fcpSamples', 'portalVitals.avgLcpMs', 'portalVitals.lightModeShare',
   'loadBuckets[]', 'p95LoadMs', 'p95LoadOpen', 'perfDaily[].day', 'perfDaily[].build', 'perfDaily[].errors.t', 'perfDaily[].loadBuckets[]', 'perfDaily[].p95LoadMs', 'perfDaily[].p95LoadOpen',
-  'builds[].build', 'builds[].wire', 'builds[].firstDay', 'builds[].lastDay', 'builds[].sessions', 'builds[].opens', 'builds[].smoothShare', 'builds[].avgLoadMs', 'builds[].p95LoadMs', 'builds[].p95LoadOpen',
+  'builds[].build', 'builds[].wire', 'builds[].release', 'builds[].firstDay', 'builds[].lastDay', 'builds[].sessions', 'builds[].opens', 'builds[].smoothShare', 'builds[].avgLoadMs', 'builds[].p95LoadMs', 'builds[].p95LoadOpen', 'builds[].fcpSamples', 'builds[].avgFcpMs', 'builds[].errorSubs.webgl',
   'games[].loadBuckets[]', 'games[].p95LoadMs', 'games[].p95LoadOpen', 'games[].errorSubs.webgl', 'games[].errorSubs.script', 'games[].errorSubs.boot',
   'devices.cores[].loadBuckets[]', 'devices.cores[].p95LoadMs', 'devices.cores[].p95LoadOpen',
   'games[].hearts.on', 'games[].hearts.off',
@@ -595,12 +596,12 @@ test('demo/ has an answer for every period and page the sample shows, in the sha
   const expected = ['live.json', 'settings.json', 'pcs-30.json'];
   for (const p of PERIODS) expected.push(`kpis-${p}.json`, `stats-${p}.json`);
   for (const f of expected) assert.ok(files.includes(f), 'demo/' + f);
-  const games = files.filter(f => /^game-/.test(f)), exports = files.filter(f => /^export-/.test(f));
+  const games = files.filter(f => /^game-/.test(f)), builds = files.filter(f => /^build-/.test(f)), exports = files.filter(f => /^export-/.test(f));
   // Three adaptive games and the three most opened others.
   assert.equal(games.length, 6);
   const D = loadScripts('dictionary.js').SGDictionary;
   assert.deepEqual(exports, D.SERVER_FILES.map(f => `export-${f}.csv`).sort());
-  assert.deepEqual(files.sort(), [...expected, ...games, ...exports].sort(), 'no student, cohort or per-age-group answer is left');
+  assert.deepEqual(files.sort(), [...expected, ...games, ...builds, ...exports].sort(), 'no student, cohort or per-age-group answer is left');
   const read = f => JSON.parse(made[f]);
   const slugs = new Set(GAME_SLUGS);
   const today = read('settings.json').clock.today;
@@ -611,6 +612,16 @@ test('demo/ has an answer for every period and page the sample shows, in the sha
     assert.equal(answer.clock.today, today, f + ': one school day for the whole sample');
     assert.equal(answer.clock.tz, 'Asia/Riyadh', f);
     if (answer.range) assert.ok(RANGE.every(k => k in answer.range), f + ' range');
+  }
+  for (const f of builds) {
+    const b = read(f);
+    keysOf(b, SHAPES.build, f);
+    assert.equal(f, 'build-' + b.build.slice(0, 7) + '.json');
+    assert.ok(Array.isArray(b.games), f + ' games');
+    assert.ok(b.games.every(g => slugs.has(g.slug)), f + ': only known slugs');
+    const diff = I.buildGameDiffs(b);
+    assert.equal(diff.build, b.build, f + ' buildGameDiffs');
+    assert.equal(diff.rows.length, b.games.length, f + ' rows');
   }
   for (const f of files.filter(f => f.startsWith('kpis-'))) {
     const k = read(f), [, period] = /^kpis-(\d+)\.json$/.exec(f), own = paths(k);
@@ -1145,3 +1156,223 @@ test('Phase-2 dashboard fixes: errorBreakdown, open p95, non-LCP portalVitals, d
     assert.ok(TEXT.en.pcFlagHint[k] && ARABIC.test(TEXT.ar.pcFlagHint[k]), 'pcFlagHint ' + k);
   }
 });
+
+test('P0-1 Schema-8 dashboard insights: fcpSamples, release provenance sanitization, buildGameDiffs, and EN/AR RTL hygiene', () => {
+  const { SG_GAME_INFO: INFO } = loadScripts('names.js');
+  const LRI = '\u2066', FSI = '\u2068', PDI = '\u2069';
+
+  // 1. portalVitals.fcpSamples works independently of LCP samples.
+  const fcpOnly = I.portalVitals({
+    portalVitals: {
+      samples: 0, avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null,
+      inpSamples: 0, avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
+      clsSamples: 0, avgCls: null, clsGoodShare: null, clsPoorShare: null,
+      fcpSamples: 18, avgFcpMs: 1120, lightModeShare: null, lightSessions: 0
+    }
+  });
+  assert.equal(fcpOnly.hasAny, true, 'FCP-only portalVitals marks hasAny=true even when LCP samples=0');
+  assert.equal(fcpOnly.samples, 0);
+  assert.equal(fcpOnly.fcpSamples, 18);
+  assert.equal(fcpOnly.avgFcpMs, 1120);
+  assert.equal(fcpOnly.fcpRating, 'good');
+  assert.equal(fcpOnly.lcpRating, null);
+
+  const lcpOnly = I.portalVitals({
+    portalVitals: {
+      samples: 45, avgLcpMs: 1900, lcpGoodShare: 0.85, lcpPoorShare: 0.02,
+      inpSamples: 0, clsSamples: 0, fcpSamples: 0, avgFcpMs: null
+    }
+  });
+  assert.equal(lcpOnly.samples, 45);
+  assert.equal(lcpOnly.fcpSamples, 0);
+  assert.equal(lcpOnly.avgFcpMs, null);
+  assert.equal(lcpOnly.fcpRating, null);
+
+  const legacyPv = I.portalVitals({ portalVitals: { samples: 20, avgLcpMs: 2000, avgFcpMs: 900 } });
+  assert.equal(legacyPv.fcpSamples, null, 'pre-Schema-8 payload without fcpSamples stays null');
+
+  // 2. cleanRelease: valid GitHub URLs, commit fallback, XSS/phishing rejection, trimming & dedupe.
+  assert.equal(I.cleanRelease(null), null);
+  assert.equal(I.cleanRelease({}), null);
+  assert.equal(I.cleanRelease({ commitSha: 'not-hex', prUrl: 'javascript:alert(1)' }), null);
+
+  const fullRel = I.cleanRelease({
+    commitSha: 'ABCDEF1234567890abcdef1234567890abcdef12',
+    ref: 'main\n',
+    title: '  Perf:\r\noptimize   WebGL shadows  ',
+    deployedAt: 1760500000.9,
+    gamesAdded: ['dino-3d', 'bubble-bop', 'dino-3d', '  '],
+    prUrl: 'https://github.com/FarmerCarry/school-games/pull/113'
+  });
+  assert.deepEqual(fullRel, {
+    commitSha: 'abcdef1234567890abcdef1234567890abcdef12',
+    shortSha: 'abcdef1',
+    ref: 'main',
+    title: 'Perf: optimize WebGL shadows',
+    deployedAt: 1760500000,
+    gamesAdded: ['dino-3d', 'bubble-bop'],
+    prUrl: 'https://github.com/FarmerCarry/school-games/pull/113',
+    url: 'https://github.com/FarmerCarry/school-games/pull/113'
+  });
+
+  const commitOnlyRel = I.cleanRelease({ commitSha: '1234abcd', title: 'Hotfix' });
+  assert.equal(commitOnlyRel.prUrl, '');
+  assert.equal(commitOnlyRel.url, 'https://github.com/FarmerCarry/school-games/commit/1234abcd');
+
+  for (const badUrl of [
+    'javascript:alert(1)',
+    'http://github.com/FarmerCarry/school-games/pull/1',
+    'https://github.com.evil.com/FarmerCarry/school-games/pull/1',
+    'https://evil.example/FarmerCarry/school-games/pull/1',
+    'https://github.com/FarmerCarry/school-games/pull/' + '1'.repeat(200)
+  ]) {
+    const cleaned = I.cleanRelease({ title: 'Safe title', prUrl: badUrl });
+    assert.equal(cleaned.prUrl, '', 'rejected unsafe prUrl: ' + badUrl);
+    assert.equal(cleaned.url, '', 'rejected unsafe url: ' + badUrl);
+  }
+
+  // 3. deployBuilds & fleetHealth attach release provenance, fcpSamples/avgFcpMs/errorSubs, prevBuild, deploys[].release, and latestDeploy.
+  const provKpis = {
+    totals: { sessions: 120, gameOpens: 240, errors: 3 },
+    perfDaily: [
+      { day: '2026-10-10', opens: 60, smoothShare: 0.86, avgLoadMs: 900, loads: 40, frames: 1200, errors: { t: 1, x: 1, l: 0 }, build: '2a94e7c000000001' },
+      { day: '2026-10-11', opens: 60, smoothShare: 0.94, avgLoadMs: 450, loads: 40, frames: 1200, errors: { t: 0, x: 0, l: 1 }, build: '5c18c6d000000002' }
+    ],
+    builds: [
+      {
+        build: '5c18c6d000000002', wire: 3, firstDay: '2026-10-11', lastDay: '2026-10-11',
+        sessions: 60, opens: 120, frames: 2400, loads: 80, smoothShare: 0.94, avgLoadMs: 450, p95LoadMs: 900,
+        errors: 1, errorSubs: { webgl: 0, script: 0, boot: 1 }, failRate: 0.0083,
+        lcpSamples: 30, avgLcpMs: 1450, lcpGoodShare: 0.9, inpSamples: 25, inpGoodShare: 0.92,
+        fcpSamples: 34, avgFcpMs: 820,
+        release: { commitSha: '9988776655', title: 'Speed up canvas boot', deployedAt: 1760160000, gamesAdded: ['rail-rush'], prUrl: 'https://github.com/FarmerCarry/school-games/pull/113' }
+      },
+      {
+        build: '2a94e7c000000001', wire: 3, firstDay: '2026-10-10', lastDay: '2026-10-10',
+        sessions: 60, opens: 120, frames: 2400, loads: 80, smoothShare: 0.86, avgLoadMs: 900, p95LoadMs: 1800,
+        errors: 2, errorSubs: { webgl: 1, script: 1, boot: 0 }, failRate: 0.0167,
+        lcpSamples: 30, avgLcpMs: 2100, lcpGoodShare: 0.78, inpSamples: 25, inpGoodShare: 0.88,
+        fcpSamples: 31, avgFcpMs: 1200,
+        release: null
+      }
+    ],
+    games: [], levels: [], devices: { cores: [], memory: [], screen: [] }
+  };
+  const pfh = I.fleetHealth(provKpis, INFO);
+  assert.equal(pfh.builds[0].prevBuild, '2a94e7c000000001');
+  assert.equal(pfh.builds[0].fcpSamples, 34);
+  assert.equal(pfh.builds[0].avgFcpMs, 820);
+  assert.deepEqual(pfh.builds[0].errorSubs, { webgl: 0, script: 0, boot: 1 });
+  assert.equal(pfh.builds[0].release.shortSha, '9988776');
+  assert.equal(pfh.builds[0].release.title, 'Speed up canvas boot');
+  assert.equal(pfh.builds[1].release, null);
+  assert.equal(pfh.deploys.length, 1);
+  assert.equal(pfh.deploys[0].release.shortSha, '9988776');
+  assert.equal(pfh.deploys[0].release.title, 'Speed up canvas boot');
+  assert.equal(pfh.latestDeploy.shortBuild, '5c18c6d');
+  assert.equal(pfh.latestDeploy.status, 'improved');
+
+  // 4. buildGameDiffs(answer): sample floors (frames >= 300, loads >= 10, opens >= 20), directional severity, and deterministic ranking.
+  assert.deepEqual(I.buildGameDiffs(null), {
+    build: '', compare: null, release: null, compareRelease: null,
+    summary: null, compareSummary: null, regressedCount: 0, improvedCount: 0, rows: []
+  });
+  const drillAnswer = {
+    v: 1, build: '5c18c6d000000002', compare: '2a94e7c000000001',
+    release: { commitSha: '9988776655', title: 'Speed up canvas boot' },
+    compareRelease: null,
+    games: [
+      // Regressed slightly (-6pp smooth) AND improved load (-500ms) -> regression severity must NOT be inflated by load improvement!
+      {
+        slug: 'mixed-reg', sessions: 30, opens: 40, frames: 600, loads: 20, smoothShare: 0.86, avgLoadMs: 400,
+        errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 }, failRate: 0,
+        prev: { opens: 40, frames: 600, loads: 20, smoothShare: 0.92, avgLoadMs: 900, failRate: 0 }
+      },
+      // Regressed sharply (-10pp smooth) -> must rank #1 ahead of mixed-reg!
+      {
+        slug: 'heavy-reg', sessions: 30, opens: 40, frames: 600, loads: 20, smoothShare: 0.82, avgLoadMs: 500,
+        errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 }, failRate: 0,
+        prev: { opens: 40, frames: 600, loads: 20, smoothShare: 0.92, avgLoadMs: 500, failRate: 0 }
+      },
+      // Regressed via failRate spike (+4pp to 5%) using prev.errors fallback (no prev.failRate field).
+      {
+        slug: 'fail-reg', sessions: 25, opens: 40, frames: 100, loads: 5, smoothShare: 0.95, avgLoadMs: 400,
+        errors: { t: 0, x: 2, l: 0 }, errorSubs: { webgl: 0, script: 2, boot: 0 }, failRate: 0.05,
+        prev: { opens: 100, frames: 100, loads: 5, smoothShare: 0.95, avgLoadMs: 400, errors: { t: 1, x: 0, l: 0 } }
+      },
+      // Improved via load speedup (-450ms, loads >= 10).
+      {
+        slug: 'fast-imp', sessions: 30, opens: 40, frames: 500, loads: 15, smoothShare: 0.93, avgLoadMs: 450,
+        errors: { t: 0, x: 0, l: 0 }, failRate: 0,
+        prev: { opens: 40, frames: 500, loads: 15, smoothShare: 0.92, avgLoadMs: 900, failRate: 0 }
+      },
+      // Steady (meets floors, tiny deltas).
+      {
+        slug: 'calm-game', sessions: 40, opens: 80, frames: 800, loads: 30, smoothShare: 0.94, avgLoadMs: 420,
+        errors: { t: 0, x: 0, l: 0 }, failRate: 0,
+        prev: { opens: 80, frames: 800, loads: 30, smoothShare: 0.93, avgLoadMs: 450, failRate: 0 }
+      },
+      // Below ALL sample floors (frames 299 < 300, loads 9 < 10, opens 19 < 20) -> low sample, deltas gated to null!
+      {
+        slug: 'tiny-sample', sessions: 10, opens: 19, frames: 299, loads: 9, smoothShare: 0.50, avgLoadMs: 2200,
+        errors: { t: 5, x: 0, l: 0 }, failRate: 0.26,
+        prev: { opens: 19, frames: 299, loads: 9, smoothShare: 0.98, avgLoadMs: 300, failRate: 0 }
+      },
+      // Brand new game (prev === null) -> baseline.
+      {
+        slug: 'brand-new', sessions: 20, opens: 35, frames: 500, loads: 20, smoothShare: 0.96, avgLoadMs: 350,
+        errors: { t: 0, x: 0, l: 0 }, failRate: 0, prev: null
+      }
+    ]
+  };
+  const diff = I.buildGameDiffs(drillAnswer);
+  assert.equal(diff.regressedCount, 3);
+  assert.equal(diff.improvedCount, 1);
+  assert.equal(diff.release.shortSha, '9988776');
+  assert.deepEqual(diff.rows.map(r => [r.slug, r.status]), [
+    ['heavy-reg', 'regressed'],
+    ['fail-reg', 'regressed'],
+    ['mixed-reg', 'regressed'],
+    ['fast-imp', 'improved'],
+    ['calm-game', 'steady'],
+    ['tiny-sample', 'low'],
+    ['brand-new', 'baseline']
+  ]);
+  const tiny = diff.rows.find(r => r.slug === 'tiny-sample');
+  assert.equal(tiny.smoothDelta, null);
+  assert.equal(tiny.loadDeltaMs, null);
+  assert.equal(tiny.failDelta, null);
+  const failReg = diff.rows.find(r => r.slug === 'fail-reg');
+  assert.equal(failReg.smoothDelta, null, 'frames=100 below 300 floor gates smoothDelta');
+  assert.equal(failReg.loadDeltaMs, null, 'loads=5 below 10 floor gates loadDeltaMs');
+  assert.equal(failReg.failDelta, 0.04, 'opens=40 above 20 floor computes failDelta via prev.errors fallback');
+  // Reversed input order produces identical ranking.
+  assert.deepEqual(
+    I.buildGameDiffs({ ...drillAnswer, games: drillAnswer.games.slice().reverse() }).rows.map(r => r.slug),
+    diff.rows.map(r => r.slug)
+  );
+
+  // 5. Bilingual EN/AR & RTL bidi hygiene for all P0-1 provenance & drilldown strings.
+  for (const key of ['releaseCommit', 'deployExpand', 'deployCollapse', 'deployDrillLoading', 'deployDrillNone', 'deployDrillDemoMissing']) {
+    assert.ok(TEXT.en[key] && ARABIC.test(TEXT.ar[key]), key);
+    assert.ok(!/[<>≤≥]/.test(TEXT.ar[key]), 'AR ' + key + ' avoids mirrored </>');
+    assert.ok(!ARABIC_INDIC_DIGITS.test(TEXT.ar[key]), 'AR ' + key + ' uses Western digits');
+  }
+  assert.equal(TEXT.en.deployNote('5c18c6d'), 'Site build ' + LRI + '5c18c6d' + PDI);
+  assert.equal(TEXT.en.deployNote('5c18c6d', '9988776', 'Speed up boot'), 'Site build ' + LRI + '5c18c6d' + PDI + ' · ' + LRI + '9988776' + PDI + ' · Speed up boot');
+  assert.equal(TEXT.ar.deployNote('5c18c6d', '9988776', 'Speed up boot'),
+    'إصدار الموقع ' + LRI + '5c18c6d' + PDI + ' · تعديل ' + LRI + '9988776' + PDI + ' · ' + FSI + 'Speed up boot' + PDI);
+  assert.ok(TEXT.ar.latestDeploy('5c18c6d', TEXT.ar.deployStatus.improved).includes(LRI + '5c18c6d' + PDI));
+  assert.equal(TEXT.en.releaseGamesAdded(1), '+1 game');
+  assert.equal(TEXT.en.releaseGamesAdded(3), '+3 games');
+  assert.equal(TEXT.ar.releaseGamesAdded(1), 'لعبة جديدة');
+  assert.equal(TEXT.ar.releaseGamesAdded(2), 'لعبتان جديدتان');
+  assert.equal(TEXT.ar.releaseGamesAdded(3), LRI + '+3' + PDI + ' ألعاب جديدة');
+  assert.equal(TEXT.ar.releaseGamesAdded(11), LRI + '+11' + PDI + ' لعبة جديدة');
+  assert.equal(TEXT.ar.releaseGamesAdded(103), LRI + '+103' + PDI + ' ألعاب جديدة');
+  assert.ok(TEXT.ar.deployDrillTitle('5c18c6d', '2a94e7c').includes(LRI + '5c18c6d' + PDI));
+  assert.ok(TEXT.ar.deployDrillTitle('5c18c6d', '2a94e7c').includes(LRI + '2a94e7c' + PDI));
+  assert.ok(!ARABIC_INDIC_DIGITS.test(TEXT.ar.deployDrillSummary(2, 1, 14)));
+  assert.ok(!/[<>≤≥]/.test(TEXT.ar.deployDrillShowAll(14)));
+});
+

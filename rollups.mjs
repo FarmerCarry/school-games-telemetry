@@ -20,7 +20,7 @@ import { CODES, ERRORS, SOURCES } from './schema.mjs';
 const series = (prefix, n) => Array.from({ length: n }, (_, i) => prefix + i);
 export const RT = series('rt', 6), IL = series('il', 6), F = series('f', 4), LD = series('ld', 5);
 export const CWV_COLS = ['cwv_n', 'lcp_sum', 'lcp_good', 'lcp_poor', 'inp_n', 'inp_sum', 'inp_good', 'inp_poor',
-  'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_sum', 'light_sessions'];
+  'cls_n', 'cls_sum', 'cls_good', 'cls_poor', 'fcp_n', 'fcp_sum', 'light_sessions'];
 export const ERR_SUB_COLS = ['err_webgl', 'err_script', 'err_boot'];
 export const LOAD_EDGES = [0, 250, 500, 1000, 2500];
 // Bucket-interpolated p95 load time (ms) from LD = [<250, 250-499, 500-999, 1000-2499, >=2500 ms].
@@ -86,6 +86,12 @@ export const ROLLUPS = {
   // Visits with plays_b = 0 per PC and game, so cross-session returning PC opens can be derived
   // even on historical sessions recorded before client plays_b tracking was restored.
   r_pc_game_day: { key: [['day', TEXT], ['p', TEXT], ['slug', TEXT]], sums: ['first_opens'] },
+  // Schema 8: per-deploy daily aggregates (800-day build history & O(days) kpis buildPerf reads).
+  r_build_day: { key: [['day', TEXT], ['k', TEXT]], sums: ['wire', 'first_s', 'last_s', 'sessions', 'engaged_ms', 'opens',
+    'loads', 'load_ms', ...LD, ...F, ...IL, 'errors', ...ERROR_COLUMNS, ...ERR_SUB_COLS, ...CWV_COLS] },
+  // Schema 8: per-deploy, per-game daily performance (on-demand /v1/admin/build regression drilldown).
+  r_build_game_day: { key: [['day', TEXT], ['k', TEXT], ['slug', TEXT]], sums: ['sessions', 'opens', 'engaged_ms',
+    'loads', 'load_ms', ...LD, ...F, ...IL, ...ERROR_COLUMNS, ...ERR_SUB_COLS] },
   // r_stat's d, e, wall_ms, score_*, tier_* and dda_* were only counted by the per-student metrics.
   r_stat: { key: [['day', TEXT], ['a', TEXT], ['metric', TEXT], ['slug', TEXT], ['k1', TEXT], ['k2', TEXT]], sums: ['n',
     'w', 'l', 'q', 'ms', 'win_ms', 'hits', 'misses', 'rt_sum', 'rt_n', 'inputs', 'gap_sum', 'gap_n'],
@@ -158,6 +164,16 @@ const loadBuckets = {
 };
 const health = { ...each([...F, ...IL], c => `TOTAL(v.${c})`), loads: 'TOTAL(v.load_ms IS NOT NULL)', load_ms: 'TOTAL(v.load_ms)', ...loadBuckets };
 const visitTime = { engaged_ms: 'TOTAL(v.engaged_ms)', opens: 'TOTAL(v.t_open IS NOT NULL)' };
+const visitErrors = {
+  ...Object.fromEntries(ERRORS.map(kind => ['error_' + kind, `TOTAL(v.err = '${kind}')`])),
+  err_webgl: "TOTAL(v.err_sub = 'webgl')", err_script: "TOTAL(v.err_sub IN ('script', 'reject'))", err_boot: "TOTAL(v.err_sub = 'boot')"
+};
+const cwvSums = {
+  cwv_n: 'TOTAL(s.lcp_ms IS NOT NULL)', lcp_sum: 'TOTAL(s.lcp_ms)', lcp_good: 'TOTAL(s.lcp_ms <= 2500)', lcp_poor: 'TOTAL(s.lcp_ms > 4000)',
+  inp_n: 'TOTAL(s.inp_ms IS NOT NULL)', inp_sum: 'TOTAL(s.inp_ms)', inp_good: 'TOTAL(s.inp_ms <= 200)', inp_poor: 'TOTAL(s.inp_ms > 500)',
+  cls_n: 'TOTAL(s.cls_x1000 IS NOT NULL)', cls_sum: 'TOTAL(s.cls_x1000)', cls_good: 'TOTAL(s.cls_x1000 <= 100)', cls_poor: 'TOTAL(s.cls_x1000 > 250)',
+  fcp_n: 'TOTAL(s.fcp_ms IS NOT NULL)', fcp_sum: 'TOTAL(s.fcp_ms)', light_sessions: 'TOTAL(s.gfx_light = 1)'
+};
 const hearts = { hearts_on: "TOTAL(k.kind = 'fv' AND k.x = '1')", hearts_off: "TOTAL(k.kind = 'fv' AND k.x = '0')" };
 const unended = { unended: 'TOTAL(r.code IS NULL)' }, duo = { duo: 'TOTAL(r.duo)' };
 // The replay index of milestone 2: 0, 1, 2, 3-4, 5-9, 10+ earlier starts of the round in the session.
@@ -174,11 +190,7 @@ const ROLL_PARTS = {
   r_day: [
     { from: SESSIONS, keys: { a: NO_BAND }, values: {
       sessions: 'COUNT(*)', web: "TOTAL(s.m = 'web')", app: "TOTAL(s.m = 'app')", v2_sessions: 'TOTAL(s.wire = 2)', clock_r: "TOTAL(s.clock = 'r')",
-      ...Object.fromEntries(['u', 'p', 'h', 'i'].map(why => ['why_' + why, `TOTAL(s.why = '${why}')`])),
-      cwv_n: 'TOTAL(s.lcp_ms IS NOT NULL)', lcp_sum: 'TOTAL(s.lcp_ms)', lcp_good: 'TOTAL(s.lcp_ms <= 2500)', lcp_poor: 'TOTAL(s.lcp_ms > 4000)',
-      inp_n: 'TOTAL(s.inp_ms IS NOT NULL)', inp_sum: 'TOTAL(s.inp_ms)', inp_good: 'TOTAL(s.inp_ms <= 200)', inp_poor: 'TOTAL(s.inp_ms > 500)',
-      cls_n: 'TOTAL(s.cls_x1000 IS NOT NULL)', cls_sum: 'TOTAL(s.cls_x1000)', cls_good: 'TOTAL(s.cls_x1000 <= 100)', cls_poor: 'TOTAL(s.cls_x1000 > 250)',
-      fcp_sum: 'TOTAL(CASE WHEN s.lcp_ms IS NOT NULL THEN s.fcp_ms END)', light_sessions: 'TOTAL(s.gfx_light = 1)' } },
+      ...Object.fromEntries(['u', 'p', 'h', 'i'].map(why => ['why_' + why, `TOTAL(s.why = '${why}')`])), ...cwvSums } },
     { from: SESSIONS + VISITS, keys: { a: NO_BAND }, values: { ...visitTime, errors: 'TOTAL(v.err IS NOT NULL)', unclosed: 'TOTAL(v.closed = 0)' } },
     { from: SESSIONS + ROUNDS, keys: { a: NO_BAND }, values: { ...startsEnds, ...unended, ...duo } },
     { from: SESSIONS + marks(['fv', 'ct']), keys: { a: NO_BAND }, values: { ...hearts,
@@ -186,9 +198,7 @@ const ROLL_PARTS = {
   ],
   r_game_day: [
     { from: SESSIONS + VISITS, keys: { a: NO_BAND, slug: 'v.slug' }, values: {
-      sessions: 'COUNT(DISTINCT v.sid)', ...visitTime, closes: 'TOTAL(v.closed)', ...health,
-      ...Object.fromEntries(ERRORS.map(kind => ['error_' + kind, `TOTAL(v.err = '${kind}')`])),
-      err_webgl: "TOTAL(v.err_sub = 'webgl')", err_script: "TOTAL(v.err_sub IN ('script', 'reject'))", err_boot: "TOTAL(v.err_sub = 'boot')",
+      sessions: 'COUNT(DISTINCT v.sid)', ...visitTime, closes: 'TOTAL(v.closed)', ...health, ...visitErrors,
       ...Object.fromEntries(SOURCES.map(src => ['src_' + src, `TOTAL(v.src = '${src}')`])), ...each(PLAYS, (c, i) => `TOTAL(v.plays_b = ${i})`),
       fav_opens: 'TOTAL(v.fav = 1)',
       org_opens: "TOTAL(v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise')",
@@ -224,6 +234,17 @@ const ROLL_PARTS = {
   r_pc_game_day: [
     { from: SESSIONS + VISITS, where: " AND s.p <> '' AND v.t_open IS NOT NULL AND v.plays_b = 0",
       keys: { p: 's.p', slug: 'v.slug' }, values: { first_opens: 'COUNT(*)' } }
+  ],
+  r_build_day: [
+    // Unary +s.k prevents SQLite from scanning st_sessions_k instead of seeking st_sessions_time on start_s.
+    { from: SESSIONS, where: " AND +s.k <> ''", keys: { k: '+s.k' }, values: {
+      wire: 'MAX(s.wire)', first_s: 'MIN(s.start_s)', last_s: 'MAX(s.start_s)', sessions: 'COUNT(*)', ...cwvSums } },
+    { from: SESSIONS + VISITS, where: " AND +s.k <> ''", keys: { k: '+s.k' }, values: {
+      ...visitTime, ...health, errors: 'TOTAL(v.err IS NOT NULL)', ...visitErrors } }
+  ],
+  r_build_game_day: [
+    { from: SESSIONS + VISITS, where: " AND +s.k <> ''", keys: { k: '+s.k', slug: 'v.slug' }, values: {
+      sessions: 'COUNT(DISTINCT v.sid)', ...visitTime, ...health, ...visitErrors } }
   ]
 };
 

@@ -12,7 +12,7 @@ import { JsonText, SENT } from './admin.mjs';
 import { zoneName } from './clock.mjs';
 import { FILES } from './export.mjs';
 import { METRICS } from './rollups.mjs';
-import { WIRES, isSlug, validateBatch } from './schema.mjs';
+import { WIRES, isBuild, isSlug, validateBatch } from './schema.mjs';
 import { SCHEMA_VERSION, utcDay } from './store.mjs';
 
 export const MAX_BODY = 64 * 1024;
@@ -38,10 +38,13 @@ export class HttpError extends Error {
 // forget and link went with schema 5): they answer 404 like any unknown path.
 const ADMIN = {
   kpis: { GET: 'read' }, live: { GET: null }, settings: { GET: null, POST: null },
-  game: { GET: 'read' }, stats: { GET: 'read' }, pcs: { GET: 'read' }, export: { GET: 'export' },
-  rebuild: { POST: 'write' }
+  game: { GET: 'read' }, stats: { GET: 'read' }, pcs: { GET: 'read' },
+  build: { GET: 'read' }, releases: { GET: null, POST: 'write' },
+  export: { GET: 'export' }, rebuild: { POST: 'write' }
 };
 const SETTINGS_FIELDS = new Set(['tz', 'source', 'weekStart', 'keepDays']);
+const RELEASE_FIELDS = new Set(['k', 'commitSha', 'ref', 'title', 'deployedAt', 'gamesAdded', 'prUrl']);
+const MIN_DEPLOYED_AT = 1577836800; // 2020-01-01T00:00:00Z
 
 // Printable ASCII only: header bytes are read as latin1, so any other character could never match.
 export const isAdminToken = token => typeof token === 'string' && /^[\x21-\x7e]{16,}$/.test(token);
@@ -168,12 +171,18 @@ function kpiParams(query, today) {
   return { from, to };
 }
 
-// A query parameter that must match: a game, the r_stat metrics (a comma-separated subset,
-// answered in the contract's order) or an export file.
+// A query parameter that must match: a game, a build hash, the r_stat metrics (a
+// comma-separated subset, answered in the contract's order) or an export file.
 function slugParam(query, name, optional = false) {
   const value = query.get(name);
   if (value === null && optional) return null;
   if (!isSlug(value)) throw new HttpError(400, name);
+  return value;
+}
+function buildParam(query, name, optional = false) {
+  const value = query.get(name);
+  if ((value === null || value === '') && optional) return null;
+  if (!isBuild(value)) throw new HttpError(400, name);
   return value;
 }
 function metricsParam(query) {
@@ -207,6 +216,35 @@ function settingsBody(body) {
   if (weekStart !== undefined && weekStart !== 'sun' && weekStart !== 'mon') throw new HttpError(400, 'weekStart');
   if (keepDays !== undefined && keepDays !== 400 && keepDays !== 760) throw new HttpError(400, 'keepDays');
   return { tz: tz === undefined ? tz : zoneName(tz), source, weekStart, keepDays };
+}
+
+// POST /v1/admin/releases: { k, commitSha?, ref?, title?, deployedAt?, gamesAdded?, prUrl? }.
+// Strictly validates all fields (single-line title, GitHub HTTPS prUrl, catalog slugs) with zero PII.
+function releaseBody(body, nowMs) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'body');
+  const field = Object.keys(body).find(key => !RELEASE_FIELDS.has(key));
+  if (field !== undefined) throw new HttpError(400, 'field');
+  const { k, commitSha = '', ref = '', title = '', deployedAt, gamesAdded = [], prUrl = '' } = body;
+  if (!isBuild(k)) throw new HttpError(400, 'k');
+  if (typeof commitSha !== 'string' || (commitSha !== '' && !/^[0-9a-f]{7,40}$/i.test(commitSha))) throw new HttpError(400, 'commitSha');
+  if (typeof ref !== 'string' || ref.length > 80 || (ref !== '' && !/^[\x21-\x7e]+$/.test(ref))) throw new HttpError(400, 'ref');
+  if (typeof title !== 'string') throw new HttpError(400, 'title');
+  const cleanTitle = title.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (cleanTitle.length > 120) throw new HttpError(400, 'title');
+  const nowSec = Math.floor(nowMs / 1000);
+  const at = deployedAt === undefined ? nowSec : deployedAt;
+  if (!Number.isInteger(at) || at < MIN_DEPLOYED_AT || at > nowSec + 86400) throw new HttpError(400, 'deployedAt');
+  if (!Array.isArray(gamesAdded) || gamesAdded.length > 20 || !gamesAdded.every(isSlug)) throw new HttpError(400, 'gamesAdded');
+  const uniqueGames = [...new Set(gamesAdded)];
+  if (typeof prUrl !== 'string' || prUrl.length > 200) throw new HttpError(400, 'prUrl');
+  let cleanUrl = '';
+  if (prUrl !== '') {
+    let parsed;
+    try { parsed = new URL(prUrl); } catch { throw new HttpError(400, 'prUrl'); }
+    if (parsed.origin !== 'https://github.com' || parsed.username || parsed.password || parsed.href.length > 200) throw new HttpError(400, 'prUrl');
+    cleanUrl = parsed.href;
+  }
+  return { k, commitSha: commitSha.toLowerCase(), ref, title: cleanTitle, deployedAt: at, gamesAdded: uniqueGames, prUrl: cleanUrl };
 }
 
 // An answer as JSON; one that is JSON text already (admin.mjs JsonText, or SENT), or a field
@@ -297,6 +335,13 @@ export function createHandler(options) {
       case 'game GET': { const slug = slugParam(query, 'slug'); return store.game({ ...period(), slug }, t); }
       case 'stats GET': { const metrics = metricsParam(query), slug = slugParam(query, 'slug', true); return store.stats({ ...period(), metrics, slug }, t); }
       case 'pcs GET': { const { from, to } = period(); return store.pcs({ from, to }, t); }
+      case 'build GET': {
+        const k = buildParam(query, 'k'), compare = buildParam(query, 'compare', true);
+        if (compare === k) throw new HttpError(400, 'compare');
+        return store.build({ ...period(), k, compare }, t);
+      }
+      case 'releases GET': return store.releases(t);
+      case 'releases POST': return store.upsertRelease(releaseBody(body, t), t);
       case 'export GET': {
         const file = query.get('file');
         if (!FILES.includes(file)) throw new HttpError(400, 'file');
