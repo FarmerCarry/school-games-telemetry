@@ -50,7 +50,7 @@ window.SG_SCORES = {
   'sandwich-tower': ['نقاط المرحلة الفردية، وفي وضع «إلى القمر» ارتفاع البرج بعدد القطع', 'the points of a solo level; in endless mode, the tower height in pieces'],
   'seek-zoom': ['نجوم المشهد الفائز (من 1 إلى 3)، وعند انتهاء الوقت عدد الأشياء المكتشفة', 'the stars of a won scene (1 to 3); when time runs out, the objects found'],
   'shortcut-factory': ['نقاط المرحلة أو الوضع بلا نهاية', 'the points of the stage or endless run'],
-  'skybound-golf': ['مسافة الضربة', 'the distance of the shot'],
+  'skybound-golf': ['نقاط الحفرة', 'the hole score'],
   'snake-arena': ['طول الثعبان عند نهاية الجولة', 'the snake’s length when the round ended'],
   'splat-catapult': ['نجوم القلعة المنتهية (من 0 إلى 3)', 'the stars of a finished fort (0 to 3)'],
   'splat-strike': ['إصابات الطفل في المباراة', 'the child’s splats in the match'],

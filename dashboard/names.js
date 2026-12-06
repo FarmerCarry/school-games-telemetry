@@ -119,7 +119,7 @@ window.SG_GAME_INFO = {
   "sandwich-tower": {"cats":["arcade","two-player"],"players":2,"input":"one-button","dda":1,"track":1,"tutorial":1,"webgl":0},
   "seek-zoom": {"cats":["puzzle"],"players":1,"input":"pointer","dda":1,"track":1,"tutorial":1,"webgl":0},
   "shortcut-factory": {"cats":["arcade","challenge"],"players":1,"input":"one-button","dda":1,"track":1,"tutorial":0,"webgl":0},
-  "skybound-golf": {"cats":["sports","arcade"],"players":1,"input":"one-button","dda":1,"track":1,"tutorial":1,"webgl":1},
+  "skybound-golf": {"cats":["sports","arcade"],"players":1,"input":"mixed","dda":1,"track":1,"tutorial":1,"webgl":1},
   "snake-arena": {"cats":["battle","arcade"],"players":1,"input":"mixed","dda":0,"track":0,"tutorial":1,"webgl":0},
   "splat-catapult": {"cats":["shooter","puzzle","two-player"],"players":2,"input":"pointer","dda":1,"track":1,"tutorial":0,"webgl":0},
   "splat-strike": {"cats":["shooter","battle"],"players":1,"input":"mixed","dda":1,"track":1,"tutorial":1,"webgl":1},
