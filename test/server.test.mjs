@@ -1004,11 +1004,11 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
     v: 1, range: { from: '2026-10-20', to: '2026-10-21', days: 2, legacyUntil: '', factsSince: '2026-10-20' }, minSessions: 0,
     clock: UTC_CLOCK('2026-10-21'),
     totals: { sessions: 4, engagedMinutes: 2.8, avgEngagedMinutesPerSession: 0.71, gameOpens: 5, roundsStarted: 5, roundsEnded: 5, errors: 1 },
-    portalVitals: noVitals, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false,
+    portalVitals: noVitals, trendWindow: null, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false,
     daily: [{ day: '2026-10-20', sessions: 3, engagedMinutes: 2.8, opens: 4 }, { day: '2026-10-21', sessions: 1, engagedMinutes: 0, opens: 1 }],
     perfDaily: [
-      { day: '2026-10-20', opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300, avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false, slowInputShare: 0, errors: { t: 0, x: 0, l: 0 }, build: 'src' },
-      { day: '2026-10-21', opens: 1, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false, slowInputShare: null, errors: { t: 1, x: 0, l: 0 }, build: '5c18c6d2d1c052ad' }
+      { day: '2026-10-20', opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300, avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false, slowInputShare: 0, errors: { t: 0, x: 0, l: 0 }, errorSubs: noSubs, cwv: null, build: 'src' },
+      { day: '2026-10-21', opens: 1, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false, slowInputShare: null, errors: { t: 1, x: 0, l: 0 }, errorSubs: noSubs, cwv: null, build: '5c18c6d2d1c052ad' }
     ],
     builds: [
       { build: '5c18c6d2d1c052ad', wire: 2, release: null, firstDay: '2026-10-21', lastDay: '2026-10-21', sessions: 1, opens: 1, smoothShare: null, stallShare: null, frames: 0,
@@ -2384,6 +2384,7 @@ test('P1b: wire v3 er accepts 5-elem & 6-elem ERROR_SUBS (rejecting raw strings)
     assert.deepEqual(k.perfDaily[0].loadBuckets, [1, 0, 1, 1, 1], label + ': perfDaily loadBuckets');
     assert.equal(k.perfDaily[0].p95LoadMs, 2500, label + ': perfDaily p95LoadMs lower bound');
     assert.equal(k.perfDaily[0].p95LoadOpen, true, label + ': perfDaily p95LoadOpen');
+    assert.deepEqual(k.perfDaily[0].errorSubs, { webgl: 1, script: 2, boot: 1 }, label + ': kpis perfDaily errorSubs');
     assert.deepEqual(k.devices.cores[0].loadBuckets, [1, 0, 1, 1, 1], label + ': device loadBuckets');
     assert.equal(k.devices.cores[0].p95LoadMs, 2500, label + ': device p95LoadMs lower bound');
     assert.equal(k.devices.cores[0].p95LoadOpen, true, label + ': device p95LoadOpen');
@@ -2920,6 +2921,239 @@ test('P0-1: GET /v1/admin/build returns per-game diffs across rolled and open da
   assert.equal((await s.app.store.rollupStep(s.clock.now)).rolled, '2026-10-22');
   const allRolled = (await call(s, 'GET', `/v1/admin/build?k=${kCurr}&from=2026-10-20&to=2026-10-22`)).json();
   assert.deepEqual({ ...allRolled, clock: null }, { ...mixed, clock: null }, 'rolled + open merge equals all-rolled exactly');
+});
+
+test('P1-C1: Today and 7d anchor 7d-vs-prior trends at `to` with honest priorDays clamping and identical fleet deltas before and after rollup', async () => {
+  const db = openDatabase(':memory:');
+  const base = Date.parse('2026-10-01T09:00:00Z');
+  const store = openStore(db);
+  // Seed history starting Oct 1 (28 days before Oct 28 -> full 21 prior days!).
+  // Prior window (Oct 5): dino-3d 95% smooth, 400ms load, 0 errors; road-hopper 98% smooth.
+  for (let i = 0; i < 6; i++) {
+    await store.ingest(validateBatch(envelope3('c1a00000' + String(i).padStart(4, '0'), [
+      ['ss', 0], ['go', 1, 1, 'dino-3d', 'catalog', 0, 0], ['ld', 2, 1, 'dino-3d', 400],
+      ['gx', 60, 1, 'dino-3d', 58000, z6, [950, 50, 0, 0]],
+      ['go', 65, 2, 'road-hopper', 'catalog', 0, 0], ['ld', 66, 2, 'road-hopper', 300],
+      ['gx', 120, 2, 'road-hopper', 54000, z6, [980, 20, 0, 0]]
+    ], { p: P, z: '' })), base + (i === 0 ? 0 : 4 * DAY_MS) + i * 60000);
+  }
+  // Recent 7d window (Oct 26 + Oct 28): dino-3d drops to 75% smooth, 1200ms load, 2 errors; road-hopper ONLY played on Oct 26 (not Today Oct 28!).
+  for (let i = 0; i < 6; i++) {
+    const dayOff = i < 4 ? 25 * DAY_MS : 27 * DAY_MS; // 4 on Oct 26, 2 on Oct 28 (Today)
+    const ev = [
+      ['ss', 0], ['go', 1, 1, 'dino-3d', 'catalog', 0, 0], ['ld', 2, 1, 'dino-3d', 1200],
+      ...(i < 2 ? [['er', 3, 1, 'dino-3d', 'x', 'webgl']] : []),
+      ['gx', 60, 1, 'dino-3d', 58000, z6, [750, 100, 100, 50]]
+    ];
+    if (i < 4) {
+      ev.push(['go', 65, 2, 'road-hopper', 'catalog', 0, 0], ['ld', 66, 2, 'road-hopper', 300],
+        ['gx', 120, 2, 'road-hopper', 54000, z6, [980, 20, 0, 0]]);
+    }
+    await store.ingest(validateBatch(envelope3('c1b00000' + String(i).padStart(4, '0'), ev, { p: P, z: '' })), base + dayOff + i * 60000);
+  }
+  const at = Date.parse('2026-10-28T12:00:00Z');
+  const check = async label => {
+    const k1 = await store.kpis({ from: '2026-10-28', to: '2026-10-28' }, at);
+    const k7 = await store.kpis({ from: '2026-10-22', to: '2026-10-28' }, at);
+    const k28 = await store.kpis({ from: '2026-10-01', to: '2026-10-28' }, at);
+    // Today (1d), 7d, and 28d all share the exact same 7d-vs-21d trendWindow & fleet aggregate!
+    assert.deepEqual(k1.trendWindow, k28.trendWindow, label + ': Today trendWindow matches 28d');
+    assert.deepEqual(k7.trendWindow, k28.trendWindow, label + ': 7d trendWindow matches 28d');
+    assert.equal(k1.trendWindow.recentDays, 7, label);
+    assert.equal(k1.trendWindow.priorDays, 21, label);
+    assert.equal(k1.games.length, 1, label + ': Today games list still only lists games played today');
+    assert.deepEqual(k1.games[0].trend, k28.games.find(g => g.slug === 'dino-3d').trend, label + ': Today game trend matches 28d');
+    // Fleet aggregate includes road-hopper played on Oct 26 even though road-hopper has 0 opens today!
+    assert.equal(k1.trendWindow.fleet.recent.allOpens, 10, label + ': fleet recent includes all 7d games');
+    // Honest clamping on a shorter history: querying `to = 2026-10-18` (18 days after factsSince Oct 1) -> priorDays = 11!
+    const kShort = await store.kpis({ from: '2026-10-18', to: '2026-10-18' }, at);
+    assert.equal(kShort.trendWindow.recentDays, 7, label);
+    assert.equal(kShort.trendWindow.priorDays, 11, label + ': honest 11-day prior window');
+    assert.equal(kShort.trendWindow.priorFrom, '2026-10-01', label);
+    // Too little history (<7 prior days): `to = 2026-10-10` -> trendWindow: null!
+    const kTooShort = await store.kpis({ from: '2026-10-10', to: '2026-10-10' }, at);
+    assert.equal(kTooShort.trendWindow, null, label + ': <7 prior days yields null trendWindow');
+    return { k1, k7, k28 };
+  };
+  const before = await check('before rollup');
+  const rollAt = Date.parse('2026-10-28T02:00:00Z');
+  for (let i = 0; i < 40 && (await store.rollupStep(rollAt + i * 1000)).rolled; i++);
+  const after = await check('after rollup');
+  assert.deepEqual({ ...after.k1, clock: null }, { ...before.k1, clock: null }, 'Today rolled+open === unrolled');
+  assert.deepEqual({ ...after.k7, clock: null }, { ...before.k7, clock: null }, '7d rolled+open === unrolled');
+  db.close();
+});
+
+test('P1-C2: kpis.perfDaily[] exposes daily Portal CWV (LCP/INP/CLS/FCP/lightSessions) and errorSubs identically before and after rollup', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const d1 = Date.parse('2026-10-19T09:00:00Z'), d2 = Date.parse('2026-10-20T09:00:00Z');
+  await store.ingest(validateBatch(envelope3('c20000000001', [
+    ['ss', 0], ['pw', 1, 1800, 120, 40, 650, 1],
+    ['go', 2, 1, 'dino-3d', 'catalog', 0, 0], ['er', 3, 1, 'dino-3d', 'x', 'webgl'],
+    ['gx', 30, 1, 'dino-3d', 28000, z6, [500, 0, 0, 0]]
+  ], { p: P, z: '', w: 35 })), d1);
+  await store.ingest(validateBatch(envelope3('c20000000002', [
+    ['ss', 0], ['pw', 1, 3200, 260, 120, 950, 0],
+    ['go', 2, 1, 'dino-3d', 'catalog', 0, 0], ['er', 3, 1, 'dino-3d', 't', 'boot'],
+    ['gx', 30, 1, 'dino-3d', 28000, z6, [500, 0, 0, 0]]
+  ], { p: P, z: '', w: 35 })), d1 + 60000);
+  await store.ingest(validateBatch(envelope3('c20000000003', [
+    ['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['gx', 20, 1, 'road-hopper', 19000, z6, [300, 0, 0, 0]]
+  ], { p: P, z: '', w: 25 })), d2);
+
+  const at = d2 + 3600000;
+  const check = async label => {
+    const k = await store.kpis({ from: '2026-10-19', to: '2026-10-20' }, at);
+    assert.deepEqual(k.perfDaily[0].errorSubs, { webgl: 1, script: 0, boot: 1 }, label + ': day 1 errorSubs');
+    assert.deepEqual(k.perfDaily[0].cwv, {
+      lcpSamples: 2, avgLcpMs: 2500, lcpGoodShare: 0.5,
+      inpSamples: 2, avgInpMs: 190, inpGoodShare: 0.5,
+      clsSamples: 2, avgCls: 0.08, clsGoodShare: 0.5,
+      fcpSamples: 2, avgFcpMs: 800, lightSessions: 1
+    }, label + ': day 1 daily CWV');
+    assert.deepEqual(k.perfDaily[1].errorSubs, { webgl: 0, script: 0, boot: 0 }, label + ': day 2 errorSubs');
+    assert.equal(k.perfDaily[1].cwv, null, label + ': day 2 with no pw events has cwv: null');
+    return k;
+  };
+  const before = await check('before rollup');
+  assert.equal((await store.rollupStep(Date.parse('2026-10-20T02:00:00Z'))).rolled, '2026-10-19');
+  const after = await check('after rollup');
+  assert.deepEqual({ ...after, clock: null }, { ...before, clock: null });
+  db.close();
+});
+
+test('P1-C3 & P1-C4: 1.8 MB SQL cache guard skips oversized writes with zero-data-loss fallback across all views, and pcs() runs in <= 2 RTTs', async () => {
+  const db = openDatabase(':memory:');
+  const base = Date.parse('2026-10-19T09:00:00Z');
+  const seed = openStore(db);
+  for (let d = 0; d < 2; d++) {
+    const at = base + d * DAY_MS;
+    await seed.ingest(validateBatch(envelope3('c3000000000' + d, [
+      ['ss', 0], ['pw', 1, 1500, 100, 20, 600, d],
+      ['go', 2, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 3, 1, 'road-hopper', 500],
+      ['rs', 4, 1, 1, 'road-hopper', 'L1', 1, 0], ['re', 30, 1, 1, 'road-hopper', 'w', 'L1', 25000, 10, 2, 5, 1, z6, null],
+      ['gx', 35, 1, 'road-hopper', 33000, z6, [600, 50, 0, 0]]
+    ], { k: d ? '5c18c6d2d1c052ad' : '2a94e7c10b3f8d62', p: P, z: '', w: 40 })), at);
+  }
+  const at = base + DAY_MS + 3600000;
+  assert.equal((await seed.rollupStep(Date.parse('2026-10-20T02:00:00Z'))).rolled, '2026-10-19');
+
+  const q = { from: '2026-10-19', to: '2026-10-20' };
+  const normal = openStore(db, { openCacheMs: 600000 });
+  const ref = {
+    kpis: await normal.kpis(q, at),
+    game: await normal.game({ ...q, slug: 'road-hopper' }, at),
+    gameDevices: await normal.gameDevices({ ...q, slug: 'road-hopper' }, at),
+    stats: await normal.stats({ ...q, metrics: ['flow', 'persist'], slug: null }, at),
+    pcs: await normal.pcs(q, at),
+    build: await normal.build({ ...q, k: '5c18c6d2d1c052ad' }, at)
+  };
+  assert.ok((await db.prepare('SELECT COUNT(*) AS n FROM kpi_cache').first()).n >= 5, 'normal mode populates kpi_cache');
+
+  // Clear cache and test pcs() RTT count on cold miss (<= 2 db.batch calls!) and warm isolate (<= 1!).
+  await db.prepare('DELETE FROM kpi_cache').run();
+  let batches = 0;
+  const origBatch = db.batch.bind(db);
+  db.batch = async stmts => { batches++; return origBatch(stmts); };
+  const freshPcs = openStore(db, { openCacheMs: 600000 });
+  await freshPcs.setup(at);
+  batches = 0;
+  const coldPcs = await freshPcs.pcs(q, at);
+  assert.ok(batches <= 2, `cold pcs() took ${batches} D1 RTTs (expected <= 2)`);
+  assert.deepEqual({ ...coldPcs, clock: null }, { ...ref.pcs, clock: null });
+  batches = 0;
+  const warmPcs = await freshPcs.pcs(q, at);
+  assert.ok(batches <= 1, `warm-isolate pcs() took ${batches} D1 RTTs (expected <= 1)`);
+  assert.deepEqual({ ...warmPcs, clock: null }, { ...ref.pcs, clock: null });
+
+  // Clear cache and test oversized SQL guard (keptSqlMax: 10 bytes): 0 SQL-cached rows written,
+  // every endpoint falls back cleanly to exact byte-identical answers within <= 20 statements!
+  await db.prepare('DELETE FROM kpi_cache').run();
+  const guarded = openStore(db, { keptSqlMax: 10 });
+  let stmtCount = 0;
+  db.batch = async stmts => { stmtCount += stmts.length; return origBatch(stmts); };
+  const strip = x => ({ ...x, clock: null, rows: x.rows?.text ?? x.rows });
+  for (const [name, fn] of [
+    ['kpis', () => guarded.kpis(q, at)],
+    ['game', () => guarded.game({ ...q, slug: 'road-hopper' }, at)],
+    ['gameDevices', () => guarded.gameDevices({ ...q, slug: 'road-hopper' }, at)],
+    ['stats', () => guarded.stats({ ...q, metrics: ['flow', 'persist'], slug: null }, at)],
+    ['pcs', () => guarded.pcs(q, at)],
+    ['build', () => guarded.build({ ...q, k: '5c18c6d2d1c052ad' }, at)]
+  ]) {
+    stmtCount = 0;
+    const got = await fn();
+    assert.ok(stmtCount <= 20, `${name} fallback took ${stmtCount} statements (> 20)`);
+    assert.deepEqual(strip(got), strip(ref[name]), `${name} fallback matches cached answer identically`);
+  }
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM kpi_cache').first()).n, 0, 'oversized guard wrote 0 rows to kpi_cache');
+  db.close();
+});
+
+test('P1-C5: GET /v1/admin/game?slug=...&by=device validates `by`, splits cores/memory/screen/lightMode + webglErrors, clamps >30d, and handles purged facts', async t => {
+  const d1 = Date.parse('2026-10-19T09:00:00Z'), d2 = Date.parse('2026-10-20T09:00:00Z');
+  const s = await start(t, { at: d1 });
+  s.clock.now = d1;
+  // Low-end 2-core 2GB PC with Full graphics (gfx_light = 0): choppy (70%) + WebGL crash.
+  assert.equal((await s.post(envelope3('c50000000001', [
+    ['ss', 0], ['pw', 1, 2100, 150, 30, 800, 0],
+    ['go', 2, 1, 'dino-3d', 'catalog', 0, 0], ['ld', 3, 1, 'dino-3d', 1600],
+    ['er', 4, 1, 'dino-3d', 'x', 'webgl'],
+    ['gx', 30, 1, 'dino-3d', 28000, [10, 0, 0, 0, 5, 5], [700, 100, 150, 50]]
+  ], { d: [2, 2, 1366], p: P, z: '', w: 35 }))).status, 204);
+  // Same 2-core 2GB PC with Light Mode (gfx_light = 1) on day 2: smooth (96%) + 0 errors!
+  s.clock.now = d2;
+  assert.equal((await s.post(envelope3('c50000000002', [
+    ['ss', 0], ['pw', 1, 1400, 90, 10, 500, 1],
+    ['go', 2, 1, 'dino-3d', 'catalog', 0, 0], ['ld', 3, 1, 'dino-3d', 420],
+    ['gx', 30, 1, 'dino-3d', 28000, [20, 0, 0, 0, 0, 0], [960, 40, 0, 0]]
+  ], { d: [2, 2, 1366], p: P, z: '', w: 35 }))).status, 204);
+  // High-end 8-core 8GB PC on day 2: smooth (99%).
+  assert.equal((await s.post(envelope3('c50000000003', [
+    ['ss', 0], ['pw', 1, 1100, 60, 5, 400, 0],
+    ['go', 2, 1, 'dino-3d', 'catalog', 0, 0], ['ld', 3, 1, 'dino-3d', 200],
+    ['gx', 30, 1, 'dino-3d', 28000, [20, 0, 0, 0, 0, 0], [990, 10, 0, 0]]
+  ], { d: [8, 8, 1920], p: '0a0b0c0d0e0f', z: '', w: 35 }))).status, 204);
+
+  s.clock.now = d2 + 3600000;
+  // Invalid `by` value -> 400 { error: 'by' }.
+  const bad = await call(s, 'GET', '/v1/admin/game?slug=dino-3d&from=2026-10-19&to=2026-10-20&by=bad');
+  assert.equal(bad.status, 400);
+  assert.deepEqual(bad.json(), { error: 'by' });
+
+  const verify = ans => {
+    assert.deepEqual(ans.devicesRange, { from: '2026-10-19', to: '2026-10-20', days: 2, clamped: false });
+    assert.equal(ans.devices.cores.length, 2);
+    const c2 = ans.devices.cores.find(x => x.value === 2);
+    assert.equal(c2.sessions, 2);
+    assert.equal(c2.smoothShare, 0.83);
+    assert.equal(c2.errors, 1);
+    assert.equal(c2.webglErrors, 1);
+    const fullGfx = ans.devices.lightMode.find(x => x.value === 0);
+    const lightGfx = ans.devices.lightMode.find(x => x.value === 1);
+    assert.equal(fullGfx.sessions, 2);
+    assert.equal(fullGfx.webglErrors, 1);
+    assert.equal(lightGfx.sessions, 1);
+    assert.equal(lightGfx.smoothShare, 0.96);
+    assert.equal(lightGfx.webglErrors, 0);
+  };
+  const before = (await call(s, 'GET', '/v1/admin/game?slug=dino-3d&from=2026-10-19&to=2026-10-20&by=device')).json();
+  verify(before);
+  // Roll day 1 and confirm identical rolled + open answer!
+  assert.equal((await s.app.store.rollupStep(Date.parse('2026-10-20T02:00:00Z'))).rolled, '2026-10-19');
+  const after = (await call(s, 'GET', '/v1/admin/game?slug=dino-3d&from=2026-10-19&to=2026-10-20&by=device')).json();
+  assert.deepEqual({ ...after, clock: null }, { ...before, clock: null }, 'rolled + open parity for game?by=device');
+
+  // Querying > 30 days clamps devicesRange cleanly (from=2026-08-01..2026-10-20 -> clamped to max(factsSince, to-29d)).
+  const clamped = (await call(s, 'GET', '/v1/admin/game?slug=dino-3d&from=2026-08-01&to=2026-10-20&by=device')).json();
+  assert.equal(clamped.devicesRange.clamped, true);
+  assert.ok(clamped.devicesRange.days <= 30);
+
+  // Querying strictly before factsSince (e.g. purged historical window) returns devicesRange: null with empty arrays.
+  const purged = (await call(s, 'GET', '/v1/admin/game?slug=dino-3d&from=2025-01-01&to=2025-01-30&by=device')).json();
+  assert.equal(purged.devicesRange, null);
+  assert.deepEqual(purged.devices, { cores: [], memory: [], screen: [], lightMode: [] });
 });
 
 

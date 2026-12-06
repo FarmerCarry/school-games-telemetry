@@ -280,6 +280,30 @@
     promise.catch(function () { if (state.cache[url] && state.cache[url].promise === promise) delete state.cache[url]; });
     return promise;
   }
+  // On-demand per-game device-tier & Light Mode loader (live /v1/admin/game?by=device or demo/game-device-<slug>.json).
+  function getGameDevices(slug) {
+    var r = range();
+    var url = state.demo
+      ? 'demo/game-device-' + encodeURIComponent(slug) + '.json'
+      : '/v1/admin/game?slug=' + encodeURIComponent(slug) + '&from=' + encodeURIComponent(r.from) + '&to=' + encodeURIComponent(r.to) + '&by=device';
+    var hit = state.cache[url];
+    if (hit && hit.gen === state.gen) return hit.promise;
+    var token = state.token;
+    var asked = state.demo
+      ? fetch(url, { cache: 'no-cache' }).then(function (res) {
+          if (res.status === 404) throw new Failure('demoMissing', 404);
+          if (!res.ok) throw new Failure('server', res.status);
+          return res.json();
+        }).catch(function (e) { throw e instanceof Failure ? e : new Failure('network'); })
+      : request(url, token);
+    var promise = asked.then(function (json) {
+      if (!state.demo && token !== state.token) throw new Failure('stale');
+      return json;
+    });
+    state.cache[url] = { gen: state.gen, promise: promise };
+    promise.catch(function () { if (state.cache[url] && state.cache[url].promise === promise) delete state.cache[url]; });
+    return promise;
+  }
   // A part a section can do without: resolves to { failed } instead of rejecting.
   function part(promise) {
     return promise.then(function (json) { return json; }, function (f) {
@@ -352,6 +376,7 @@
     state.settings = settings;
     if (settings && settings.clock) setClock(settings.clock);
     renderQuota();
+    refreshActiveAlerts();
     renderFilters();
     if (state.clockOpen) updateClockText();
     else renderClock();
@@ -364,6 +389,7 @@
         state.settings = next;
         if (next && next.clock) setClock(next.clock);
         renderQuota();
+        refreshActiveAlerts();
         renderFilters();
         if (state.clockOpen) updateClockText();
         else renderClock();
@@ -404,6 +430,7 @@
       // An older server has no settings: days stay in UTC.
     }).then(function () {
       renderQuota();
+      refreshActiveAlerts();
       if (state.clockOpen) updateClockText();
       else renderClock();
     });
@@ -1019,14 +1046,35 @@
     C.s('path', { d: ICONS[kind] || ICONS.empty }, svg);
     return svg;
   }
-  // Insight sentences (insights.js), each with its small-sample chip.
+  // Derive an internal hash deep-link for an insight sentence without modifying I.insights() objects.
+  function insightHref(item) {
+    if (!item || !item.key) return '';
+    var k = String(item.key);
+    if (['regression', 'hard', 'easy', 'favourite', 'returning', 'hearts', 'persist'].indexOf(item.kind) >= 0 && SLUG_RE.test(k)) {
+      return '#/game/' + encodeURIComponent(k);
+    }
+    if (item.kind === 'stuck') {
+      var stuckSlug = k.split(' ')[0];
+      return SLUG_RE.test(stuckSlug) ? '#/game/' + encodeURIComponent(stuckSlug) : '';
+    }
+    if (item.kind === 'health') {
+      if (k.indexOf('device ') === 0) return '#/pcs';
+      var hSlug = k.split(' ')[1] || '';
+      return SLUG_RE.test(hSlug) ? '#/game/' + encodeURIComponent(hSlug) : '';
+    }
+    return '';
+  }
+  // Insight sentences (insights.js), each with its small-sample chip and optional drilldown link.
   function sentences(box, list) {
+    var T = t();
     var ol = h('ol', { class: 'insight-list' }, box);
     list.forEach(function (item) {
       var li = h('li', { class: 'insight', 'data-kind': item.kind }, ol);
       icon(li, item.kind);
       var text = h('span', { class: 'insight-text' }, li, item.text);
       if (item.small) { text.appendChild(document.createTextNode(' ')); chip(text, item.tries); }
+      var href = insightHref(item);
+      if (href) { text.appendChild(document.createTextNode(' ')); link(text, href, T.alertsOpen, 'insight-link'); }
     });
     return ol;
   }
@@ -1060,7 +1108,7 @@
   var ctx = {
     I: I, R: R, C: C, h: h,
     t: t, rtl: rtl, lang: function () { return state.lang; }, state: state,
-    get: get, getBuild: getBuild, part: part, failed: failed, request: function (path, method, body) { return request(path, state.token, method, body); },
+    get: get, getBuild: getBuild, getGameDevices: getGameDevices, part: part, failed: failed, request: function (path, method, body) { return request(path, state.token, method, body); },
     requestPage: function (path) { return requestPage(path, state.token); }, store: { load: load, save: save },
     loadScripts: loadScripts,
     range: range, today: today, weekStart: weekStart, demo: function () { return state.demo; },
@@ -1082,20 +1130,131 @@
     },
     render: function (c, view, data) { renderOverview(view, data); }
   };
+  function formatAlertText(item) {
+    var T = t(), d = item.data || {};
+    if (item.category === 'quota') {
+      if (item.kind === 'writesPaused') return T.quotaIngestPaused(I.pct(d.share));
+      if (item.kind === 'writesHigh') return T.quotaWritesHigh(I.pct(d.share));
+      if (item.kind === 'readsHigh') return T.quotaReadsHigh(I.pct(d.share));
+      if (item.kind === 'storageHigh') return T.quotaStorageHigh(I.int(d.bytes / 1e6), I.int((d.limit || 5e8) / 1e6));
+    }
+    if (item.kind === 'deployRegressed') {
+      var parts = [];
+      if (d.smoothDelta != null && Math.round(d.smoothDelta * 100) <= -5) parts.push(T.smooth + ' ' + T.deployDeltaSmooth(Math.round(d.smoothDelta * 100)));
+      if (d.loadDeltaMs != null && d.loadDeltaMs >= 400) parts.push(T.loadTime + ' ' + T.deployDeltaSec(d.loadDeltaMs / 1000));
+      if (d.failDelta != null && d.failDelta >= I.PERF_T.DEPLOY_FAIL_JUMP) parts.push(T.errorRate + ' ' + T.deployDeltaSmooth(Math.round(d.failDelta * 100)));
+      if (d.lcpDeltaMs != null && d.lcpDeltaMs >= 500) parts.push(T.cwvShort.lcp + ' ' + T.deployDeltaSec(d.lcpDeltaMs / 1000));
+      if (d.inpDelta != null && d.inpDelta <= -I.PERF_T.DEPLOY_INP_DROP) parts.push(T.cwvShort.inp + ' ' + T.deployDeltaSmooth(Math.round(d.inpDelta * 100)));
+      return T.alertsDeployReg(d.shortBuild, parts.join(' · '));
+    }
+    if (item.kind === 'perfReg') {
+      var pBits = [];
+      if (d.smoothDropped) pBits.push(T.smooth + ' ' + I.pct(d.recentSmooth) + ' (' + T.deployDeltaSmooth(-Math.round(d.smoothDrop * 100)) + ')');
+      if (d.loadJumped) pBits.push(T.loadTime + ' ' + secondsText(d.recentLoadMs) + ' (' + T.deployDeltaSec(d.loadJumpMs / 1000) + ')');
+      if (d.errorsSpiked) pBits.push(T.errorRate + ' ' + I.pct(d.recentFailRate) + ' (' + T.deployDeltaSmooth(Math.round(d.failJump * 100)) + ')');
+      return gameName(d.slug) + ': ' + pBits.join(' · ');
+    }
+    if (item.kind === 'gameCrit') {
+      var gBits = [];
+      (d.critFlags || []).forEach(function (f) {
+        if (f === 'choppy') gBits.push(T.smooth + ' ' + I.pct(d.smooth));
+        else if (f === 'slowLoad') gBits.push(T.loadTime + ' ' + secondsText(d.loadMs));
+        else if (f === 'fails') gBits.push(T.errorRate + ' ' + I.pct(d.failRate) + ' (' + I.int(d.fails) + ')');
+        else if (f === 'slowInput') gBits.push(T.inputDelay + ' ' + I.pct(d.slowInput));
+      });
+      return gameName(d.slug) + ': ' + gBits.join(' · ');
+    }
+    if (item.kind === 'orgReg') {
+      var oBits = [];
+      if (d.dropped) oBits.push(T.alertsOrgDrop(T.secondsValue(I.short(d.recentAvgSec)), T.secondsValue(I.short(d.priorAvgSec)), I.pct(d.avgDrop)));
+      if (d.jumped) oBits.push(T.bounce25Col + ' ' + I.pct(d.recentBounce25));
+      return gameName(d.slug) + ': ' + oBits.join(' · ');
+    }
+    if (item.kind === 'deviceChoppy') {
+      return T.alertsDeviceChoppy(T.dims[d.dim] || d.dim, I.deviceLabel(d.dim, d.value, state.lang), I.pct(d.smooth), d.sessions);
+    }
+    if (item.kind === 'pcsChoppy') {
+      return T.alertsPcsChoppy(d.count, d.worstSmooth != null ? I.pct(d.worstSmooth) : null);
+    }
+    if (item.kind === 'cwvPoor') {
+      var val = d.metric === 'lcp' ? secondsText(d.avgMs) : d.metric === 'inp' ? T.msValue(d.avgMs) : I.decimal(d.avgCls, 3);
+      return T.alertsCwvPoor(T.cwvMetrics[d.metric] || d.metric, val, d.goodShare != null ? I.pct(d.goodShare) : null);
+    }
+    return '';
+  }
+  function renderActiveAlerts(host, k, fhCached, healthCached) {
+    if (!host) return;
+    host.textContent = '';
+    var pcsView = state.views && state.views.pcs && state.views.pcs.data && state.views.pcs.data.pcs;
+    var alerts = I.activeAlerts(k, {
+      settings: state.settings, info: INFO, fleetHealth: fhCached, pcHealth: healthCached,
+      pcs: pcsView && !pcsView.failed ? pcsView : null, demo: state.demo
+    });
+    if (!alerts.total) { host.hidden = true; return; }
+    host.hidden = false;
+    var T = t(), collapsed = !!state.choice.alertsCollapsed;
+    var sec = h('section', { class: 'section alerts-strip' + (alerts.critCount ? ' has-crit' : ' has-warn'), id: 'active-alerts', 'aria-labelledby': 'active-alerts-h' }, host);
+    var head = h('div', { class: 'alerts-head' }, sec);
+    var headLeft = h('div', { class: 'alerts-head-left' }, head);
+    h('h2', { class: 'alerts-title', id: 'active-alerts-h' }, headLeft, T.alertsTitle);
+    var counts = h('div', { class: 'alerts-counts' }, headLeft);
+    if (alerts.critCount > 0) flagChip(counts, T.alertsCrit(alerts.critCount), 'crit');
+    if (alerts.warnCount > 0) flagChip(counts, T.alertsWarn(alerts.warnCount), 'warn');
+    var toggle = h('button', { type: 'button', class: 'btn-quiet alerts-toggle', 'aria-expanded': String(!collapsed),
+      'aria-controls': 'active-alerts-list', 'data-focus': 'alerts:toggle' }, head, collapsed ? T.alertsShow : T.alertsHide);
+    toggle.addEventListener('click', function () {
+      state.choice.alertsCollapsed = !collapsed;
+      keepFocus(function () { renderActiveAlerts(host, k, fhCached, healthCached); });
+    });
+    if (collapsed) return;
+    var listEl = h('ul', { class: 'alerts-list', id: 'active-alerts-list' }, sec);
+    var shown = state.expanded.alerts ? alerts.items : alerts.items.slice(0, 4);
+    shown.forEach(function (it) {
+      var li = h('li', { class: 'alert-row is-' + (it.severity === 'crit' ? 'critical' : 'warn'), 'data-alert-kind': it.kind }, listEl);
+      var badges = h('span', { class: 'alert-badges' }, li);
+      flagChip(badges, T.alertsSev[it.severity] || it.severity, it.severity);
+      h('span', { class: 'alert-cat' }, badges, T.alertsCat[it.category] || it.category);
+      h('span', { class: 'alert-msg' }, li, formatAlertText(it));
+      var act = link(li, it.href, T.alertsOpen, 'alert-link');
+      if (it.category === 'deploy' && it.build) {
+        act.addEventListener('click', function () { state.choice.openBuild = it.build; });
+      }
+    });
+    if (alerts.total > 4) {
+      var foot = h('div', { class: 'alerts-foot' }, sec);
+      var openAll = !!state.expanded.alerts;
+      var more = h('button', { type: 'button', class: 'btn-quiet more', 'aria-expanded': String(openAll), 'data-focus': 'more:alerts' },
+        foot, openAll ? T.showFewer : T.alertsShowAll(alerts.total));
+      more.addEventListener('click', function () {
+        state.expanded.alerts = !openAll;
+        keepFocus(function () { renderActiveAlerts(host, k, fhCached, healthCached); });
+      });
+    }
+  }
+  function refreshActiveAlerts() {
+    var host = $('activeAlertsHost');
+    if (!host || state.route.tab !== 'overview') return;
+    var k = viewKpis();
+    var hasPlay = !!(k && I.shown(k.totals) && k.totals.sessions);
+    renderActiveAlerts(host, hasPlay ? k : null);
+  }
   function renderOverview(view, data) {
     var T = t(), k = data.kpis;
+    var hasPlay = !!(k && I.shown(k.totals) && k.totals.sessions);
+    var fh = hasPlay ? I.fleetHealth(k, INFO) : null;
+    var health = hasPlay ? I.pcHealth(k) : null;
+    var alertsHost = h('div', { id: 'activeAlertsHost' }, view);
+    renderActiveAlerts(alertsHost, hasPlay ? k : null, fh, health);
     var head = section(view, 'insights-section', T.insightsTitle, T.introOverview);
     var box = h('div', { id: 'insights', class: 'card insights-card' }, head);
     sentences(box, I.insights(k, { lang: state.lang, name: gameName, today: today() }));
     var nums = section(view, 'numbers', T.numbersTitle);
     renderTiles(h('div', { id: 'tiles', class: 'tiles' }, nums), k);
     renderQuality(nums, k);
-    if (!k || !I.shown(k.totals) || !k.totals.sessions) {
+    if (!hasPlay) {
       note(view, k && I.shown(k.totals) ? T.emptyHint : T.oldServer, 'empty');
       return;
     }
-    var fh = I.fleetHealth(k, INFO);
-    var health = I.pcHealth(k);
     renderFleetHealth(view, k, fh);
     renderDaily(view, k);
     renderWhen(view, data.hours);
@@ -1210,6 +1369,9 @@
     note(c.foot, T.nightlyNote);
   }
 
+  function gameHref(slug) { return '#/game/' + encodeURIComponent(slug); }
+  function gameLinkCell(slug) { return { node: link(null, gameHref(slug), gameName(slug), 'game-link') }; }
+
   function renderFavourites(parent, k) {
     var T = t(), sec = section(parent, 'favourites', T.favTitle);
     var grid = h('div', { class: 'grid-2 grid-wide' }, sec);
@@ -1221,7 +1383,7 @@
     else draw(function () {
       if (c.chart.hidden) return;
       C.barList(c.chart, { name: T.favTitle, rtl: rtl(), color: 'var(--s1)', max: max, sub: false, rows: rows.map(function (g) {
-        return { label: gameName(g.slug), value: g.opens, valueText: T.nOpens(g.opens),
+        return { label: gameName(g.slug), href: gameHref(g.slug), value: g.opens, valueText: T.nOpens(g.opens),
           tip: { title: gameName(g.slug), rows: [
             { value: T.nOpens(g.opens), label: g.share != null ? '(' + I.pct(g.share) + ')' : '', color: 'var(--s1)', swatch: 'bar' },
             { value: T.nSessions(g.sessions) }, { value: minutesText(g.engagedMinutes), label: T.ofPlay }] } };
@@ -1230,7 +1392,7 @@
     moreButton(c.foot, 'fav', fav.rows.length);
     C.table(c.table, T.favTitle, [{ label: T.game }, { label: T.opens, num: true }, { label: T.share, num: true },
       { label: T.playSessions, num: true }, { label: T.playTime, num: true }],
-    fav.rows.map(function (g) { return [gameName(g.slug), I.int(g.opens), I.pct(g.share), I.int(g.sessions), minutesText(g.engagedMinutes)]; }));
+    fav.rows.map(function (g) { return [gameLinkCell(g.slug), I.int(g.opens), I.pct(g.share), I.int(g.sessions), minutesText(g.engagedMinutes)]; }));
     // Favourite categories: minutes per category; a game in two categories counts in both.
     var cats = R.categories(k.games, INFO);
     var cc = card(grid, 'cat-card', T.catTitle, T.catSub, true);
@@ -1259,13 +1421,13 @@
     else draw(function () {
       if (c.chart.hidden) return;
       C.barList(c.chart, { name: T.stuckTitle, rtl: rtl(), color: 'var(--s3)', max: 1, track: true, rows: rows.map(function (l) {
-        return { label: levelName(l), value: l.rate, valueText: I.pct(l.rate), sub: T.xOfY(l.quits, l.starts), chip: l.small ? chipText(l.starts) : null,
+        return { label: levelName(l), href: gameHref(l.slug), value: l.rate, valueText: I.pct(l.rate), sub: T.xOfY(l.quits, l.starts), chip: l.small ? chipText(l.starts) : null,
           tip: { title: levelName(l), note: l.small ? chipText(l.starts, true) : null, rows: [
             { value: I.pct(l.rate), label: T.leftUnfinished, color: 'var(--s3)', swatch: 'bar' }, { value: T.xOfY(l.quits, l.starts) }] } };
       }) });
     }, c.chart);
     C.table(c.table, T.stuckTitle, [{ label: T.game }, { label: T.level }, { label: T.leftUnfinished, num: true }, { label: T.tries, num: true }],
-      stuck.rows.map(function (l) { return [gameName(l.slug), I.levelLabel(l.id, state.lang), I.pct(l.rate), T.xOfY(l.quits, l.starts)]; }));
+      stuck.rows.map(function (l) { return [gameLinkCell(l.slug), I.levelLabel(l.id, state.lang), I.pct(l.rate), T.xOfY(l.quits, l.starts)]; }));
   }
 
   // The difficulty grid (also on the Games tab and a game's page): every game, how its
@@ -1287,9 +1449,12 @@
     h('span', { role: 'columnheader', class: 'diff-bar' }, head, T.howRoundsEnd);
     h('span', { role: 'columnheader', class: 'diff-cell' }, head, T.verdictCol);
     var barItems = [];
+    var linkGames = !o.slugs;
     top(o.id || 'diff', grid.rows).forEach(function (r) {
       var row = h('div', { class: 'diff-row mark', role: 'row', 'data-slug': r.slug }, table);
-      var nameCell = h('span', { role: 'rowheader', class: 'diff-game' }, row, gameName(r.slug));
+      var nameCell = h('span', { role: 'rowheader', class: 'diff-game' }, row);
+      if (linkGames) link(nameCell, gameHref(r.slug), gameName(r.slug), 'game-link');
+      else nameCell.textContent = gameName(r.slug);
       if (r.small) { nameCell.appendChild(document.createTextNode(' ')); chip(nameCell, r.tries); }
       var barCell = h('span', { role: 'cell', class: 'diff-bar' }, row);
       var oc = r.outcomes, total = oc.ended || 0;
@@ -1324,7 +1489,7 @@
       .concat([{ label: T.verdictCol }]);
     C.table(c.table, T.diffTitle, columns, grid.rows.map(function (r) {
       var oc = r.outcomes;
-      return [gameName(r.slug), I.int(r.tries), I.pct(r.winRate)].concat(OUTCOMES.map(function (x) { return oc.ended ? I.pct(oc[x[0]] / oc.ended) : '—'; }))
+      return [linkGames ? gameLinkCell(r.slug) : gameName(r.slug), I.int(r.tries), I.pct(r.winRate)].concat(OUTCOMES.map(function (x) { return oc.ended ? I.pct(oc[x[0]] / oc.ended) : '—'; }))
         .concat([verdictText(r.verdict, true)]);
     }));
     return c;
@@ -1348,14 +1513,14 @@
     else draw(function () {
       if (c.chart.hidden) return;
       C.barList(host, { name: T.backTitle, rtl: rtl(), color: 'var(--s1)', max: 1, track: true, rows: rows.map(function (g) {
-        return { label: gameName(g.slug), value: g.share, valueText: I.pct(g.share), sub: T.backDetail(g.back, g.opens),
+        return { label: gameName(g.slug), href: gameHref(g.slug), value: g.share, valueText: I.pct(g.share), sub: T.backDetail(g.back, g.opens),
           tip: { title: gameName(g.slug), rows: [{ value: I.pct(g.share), label: T.playedBefore, color: 'var(--s1)', swatch: 'bar' },
             { value: T.backDetail(g.back, g.opens) }] } };
       }) });
     }, c.chart);
     moreButton(c.foot, 'back', back.rows.length);
     C.table(c.table, T.backTitle, [{ label: T.game }, { label: T.playedBefore, num: true }, { label: T.opens, num: true }, { label: T.firstTime, num: true }],
-      back.rows.map(function (g) { return [gameName(g.slug), I.pct(g.share), I.int(g.opens), I.int(g.opens - g.back)]; }));
+      back.rows.map(function (g) { return [gameLinkCell(g.slug), I.pct(g.share), I.int(g.opens), I.int(g.opens - g.back)]; }));
   }
   ctx.whenHeatmap = whenHeatmap;
 
@@ -1451,20 +1616,21 @@
   function sampleChip(parent, text, low) {
     return h('span', { class: 'sample-chip' + (low ? ' is-low' : '') }, parent, text);
   }
-  function deltaBadge(parent, kind, delta) {
+  function deltaBadge(parent, kind, delta, priorDays) {
     if (delta == null || !isFinite(delta)) return null;
-    var T = t(), cls = 'tile-delta', text = '';
+    var T = t(), pDays = priorDays || 21, cls = 'tile-delta', text = '';
+    var stableTxt = pDays === 21 ? T.deltaStable : T.deltaStableFor(pDays);
     if (kind === 'smooth') {
       var pp = Math.round(delta * 100);
-      if (Math.abs(pp) < 1) { cls += ' is-flat'; text = T.deltaStable; }
-      else { cls += pp > 0 ? ' is-good' : pp <= -5 ? ' is-crit' : ' is-warn'; text = T.delta7d((pp > 0 ? '+' : '') + pp + 'pp'); }
+      if (Math.abs(pp) < 1) { cls += ' is-flat'; text = stableTxt; }
+      else { cls += pp > 0 ? ' is-good' : pp <= -5 ? ' is-crit' : ' is-warn'; text = T.delta7d((pp > 0 ? '+' : '') + pp + 'pp', pDays); }
     } else if (kind === 'load') {
-      if (Math.abs(delta) < 100) { cls += ' is-flat'; text = T.deltaStable; }
-      else { cls += delta < 0 ? ' is-good' : delta >= 400 ? ' is-crit' : ' is-warn'; text = T.delta7d((delta > 0 ? '+' : '') + I.decimal(delta / 1000, 1) + 's'); }
+      if (Math.abs(delta) < 100) { cls += ' is-flat'; text = stableTxt; }
+      else { cls += delta < 0 ? ' is-good' : delta >= 400 ? ' is-crit' : ' is-warn'; text = T.delta7d((delta > 0 ? '+' : '') + I.decimal(delta / 1000, 1) + 's', pDays); }
     } else if (kind === 'fail') {
       var fp = Math.round(delta * 1000) / 10;
-      if (Math.abs(fp) < 0.2) { cls += ' is-flat'; text = T.deltaStable; }
-      else { cls += fp < 0 ? ' is-good' : fp >= 2 ? ' is-crit' : ' is-warn'; text = T.delta7d((fp > 0 ? '+' : '') + I.decimal(fp, 1) + 'pp'); }
+      if (Math.abs(fp) < 0.2) { cls += ' is-flat'; text = stableTxt; }
+      else { cls += fp < 0 ? ' is-good' : fp >= 2 ? ' is-crit' : ' is-warn'; text = T.delta7d((fp > 0 ? '+' : '') + I.decimal(fp, 1) + 'pp', pDays); }
     }
     return h('span', { class: cls }, parent, text);
   }
@@ -1481,6 +1647,7 @@
       var stLabel = ld.status && ld.status !== 'baseline' ? (T.deployStatus[ld.status] || '') : '';
       var chipCls = 'latest-deploy-chip' + (ld.status === 'improved' ? ' is-improved' : ld.status === 'regressed' ? ' is-regressed' : '');
       var chipLink = link(actions, '#/pcs', T.latestDeploy(ld.shortBuild, stLabel), chipCls);
+      if (ld.status === 'regressed') chipLink.addEventListener('click', function () { state.choice.openBuild = ld.build; });
       var tipParts = [];
       if (ld.release && ld.release.title) tipParts.push(ld.release.title);
       if (ld.release && ld.release.shortSha) tipParts.push(ld.release.shortSha);
@@ -1489,10 +1656,11 @@
     }
     var jump = h('button', { type: 'button', class: 'btn-link section-jump' }, actions, T.fleetHealthJump);
     jump.addEventListener('click', function () { var el = $('health'); if (el) el.scrollIntoView({ behavior: 'smooth' }); });
-    h('p', { class: 'section-intro' }, sec, T.fleetHealthSub);
+    var pDays = dl.priorDays || 21;
+    h('p', { class: 'section-intro' }, sec, pDays !== 21 ? T.fleetHealthSubPrior(pDays) : T.fleetHealthSub);
     if (fh.regressions.length) {
       var banner = h('div', { class: 'perf-reg-banner', role: 'status' }, sec);
-      h('strong', { class: 'perf-reg-title' }, banner, T.perfRegAlert + ':');
+      h('strong', { class: 'perf-reg-title' }, banner, (pDays !== 21 ? T.perfRegAlertPrior(pDays) : T.perfRegAlert) + ':');
       var list = h('span', { class: 'perf-reg-list' }, banner);
       fh.regressions.slice(0, 4).forEach(function (r) {
         var item = h('span', { class: 'perf-reg-item' }, list);
@@ -1509,7 +1677,7 @@
     var tSmooth = tile(tiles, 'fleet-smooth', T.smooth, o.smooth == null ? '—' : I.pct(o.smooth), '', smoothHint, o.smooth);
     var mSmooth = h('div', { class: 'tile-meta' }, tSmooth.el);
     if (o.frames) sampleChip(mSmooth, T.nFrames(o.frames), o.frames < I.PERF_T.MIN_FRAMES);
-    deltaBadge(mSmooth, 'smooth', dl.smoothDelta);
+    deltaBadge(mSmooth, 'smooth', dl.smoothDelta, pDays);
 
     var fleetP95 = o.p95LoadMs != null ? p95LoadText(o.p95LoadMs, o.p95LoadOpen) : null;
     var loadHint = fleetP95 ? T.p95LoadTip(fleetP95) : T.loadHint;
@@ -1517,7 +1685,7 @@
     loadMiniBar(tLoad.el, o.loadBuckets, o.p95LoadMs, o.p95LoadOpen);
     var mLoad = h('div', { class: 'tile-meta' }, tLoad.el);
     if (o.loads) sampleChip(mLoad, T.nLoads(o.loads), o.loads < I.PERF_T.MIN_LOADS);
-    deltaBadge(mLoad, 'load', dl.loadDeltaMs);
+    deltaBadge(mLoad, 'load', dl.loadDeltaMs, pDays);
 
     var tInput = tile(tiles, 'fleet-input', T.inputDelay, o.slowInput == null ? '—' : I.pct(o.slowInput), '', T.inputHint, o.slowInput);
     var mInput = h('div', { class: 'tile-meta' }, tInput.el);
@@ -1528,7 +1696,7 @@
     var tFail = tile(tiles, 'fleet-fails', T.errorRate, failVal, '', failHint, o.failRate);
     var mFail = h('div', { class: 'tile-meta' }, tFail.el);
     errorChips(mFail, o.errors, o.errorSubs);
-    deltaBadge(mFail, 'fail', dl.failDelta);
+    deltaBadge(mFail, 'fail', dl.failDelta, pDays);
 
     // Portal Core Web Vitals + Light Mode compact sub-row.
     renderPortalVitals(sec, fh.vitals);
@@ -1557,12 +1725,16 @@
       });
     }
   }
-  // Daily Smooth% & Avg Load Time charts with vertical deploy-version markers (Overview, PCs, Game).
+  // Daily Smooth%, Avg Load Time, Error Rate + Causes, and Portal CWV charts with deploy markers.
   function perfTrendCharts(parent, perfDaily, idPrefix, opts) {
     var T = t(), o = opts || {};
     var days = (perfDaily || []).filter(Boolean);
     if (!days.length) return;
-    var hasAny = days.some(function (d) {
+    var hasCwvLcp = days.some(function (d) { return d.cwv && d.cwv.avgLcpMs != null; });
+    var hasCwvInp = days.some(function (d) { return d.cwv && d.cwv.avgInpMs != null; });
+    var hasCwvCls = days.some(function (d) { return d.cwv && d.cwv.avgCls != null; });
+    var hasCwv = hasCwvLcp || hasCwvInp || hasCwvCls;
+    var hasAny = hasCwv || days.some(function (d) {
       var e = d.errors || {};
       return d.smoothShare != null || d.avgLoadMs != null || ((e.t || 0) + (e.x || 0) + (e.l || 0)) > 0;
     });
@@ -1611,6 +1783,20 @@
       var sha = rel && rel.shortSha && rel.shortSha !== shortHash ? rel.shortSha : '';
       return T.deployNote(shortHash, sha, rel && rel.title ? rel.title : '');
     };
+    var dayNotes = function (d, i) {
+      var notes = [];
+      var b = d.build || (o.buildByDay && o.buildByDay[d.day]) || (markerByIndex[i] && markerByIndex[i].build);
+      if (b) notes.push(deployTipNote(b));
+      if (partialLast && i === days.length - 1) notes.push(T.partialTodayNote);
+      return notes.join(' · ') || null;
+    };
+    var errCauseLabel = function (p) {
+      if (p.kind === 'webgl') return T.errorSubCauses.webgl;
+      if (p.kind === 'boot') return T.errorSubCauses.boot;
+      if (p.kind === 'x') return p.sub ? T.errorSubCauses.script : T.errorCauses.x;
+      return T.errorCauses[p.kind] || p.kind;
+    };
+    var errCauseColor = { webgl: 'var(--critical)', x: 'var(--critical)', boot: 'var(--warning)', t: 'var(--warning)', l: 'var(--s2)' };
     var todayDay = today(), partialLast = days.length >= 2 && days[days.length - 1].day === todayDay;
     var tick = function (day) { return days.length <= 7 ? dayText(day, { weekday: 'short', day: 'numeric' }) : shortDay(day); };
     var grid = h('div', { class: 'grid-2' }, wrap);
@@ -1619,14 +1805,10 @@
     var cSmooth = card(grid, idPrefix + '-smooth', T.dailySmooth, null, true);
     var smoothPts = days.map(function (d, i) {
       var v = d.smoothShare != null ? Math.round(d.smoothShare * 1000) / 10 : null;
-      var notes = [];
-      var b = d.build || (o.buildByDay && o.buildByDay[d.day]) || (markerByIndex[i] && markerByIndex[i].build);
-      if (b) notes.push(deployTipNote(b));
-      if (partialLast && i === days.length - 1) notes.push(T.partialTodayNote);
       var rows = v == null ? [] : [{ value: I.pct(d.smoothShare), label: T.smooth, color: 'var(--s1)', swatch: 'line' }];
       if (d.frames) rows.push({ value: T.nFrames(d.frames) });
       return { title: longDay(d.day), tick: tick(d.day), value: v,
-        tip: v == null ? { title: longDay(d.day), note: T.noNumbers } : { title: longDay(d.day), rows: rows, note: notes.join(' · ') || null } };
+        tip: v == null ? { title: longDay(d.day), note: T.noNumbers } : { title: longDay(d.day), rows: rows, note: dayNotes(d, i) } };
     });
     draw(function () {
       if (cSmooth.chart.hidden) return;
@@ -1645,20 +1827,16 @@
     var loadPts = days.map(function (d, i) {
       var v = d.avgLoadMs != null ? d.avgLoadMs : null;
       var e = d.errors || { t: 0, x: 0, l: 0 }, errN = (e.t || 0) + (e.x || 0) + (e.l || 0);
-      var notes = [];
-      var b = d.build || (o.buildByDay && o.buildByDay[d.day]) || (markerByIndex[i] && markerByIndex[i].build);
-      if (b) notes.push(deployTipNote(b));
-      if (partialLast && i === days.length - 1) notes.push(T.partialTodayNote);
       var rows = v == null ? [] : [{ value: secondsText(v), label: T.loadTime, color: 'var(--s1)', swatch: 'line' }];
       var dayP95 = I.p95Load(d.loadBuckets, d.p95LoadMs, d.p95LoadOpen);
       if (dayP95.ms != null) rows.push({ value: T.p95LoadShort(p95LoadText(dayP95.ms, dayP95.open)) });
       if (d.loads) rows.push({ value: T.nLoads(d.loads) });
       if (errN > 0) {
-        var cause = ['x', 't', 'l'].filter(function (k) { return e[k] > 0; }).map(function (k) { return e[k] + ' ' + T.errorCauses[k]; }).join(', ');
+        var cause = I.errorBreakdown(e, d.errorSubs).map(function (p) { return p.count + ' ' + errCauseLabel(p); }).join(', ');
         rows.push({ value: I.int(errN), label: T.dailyErrors + (cause ? ' (' + cause + ')' : ''), color: 'var(--critical)', swatch: 'bar' });
       }
       return { title: longDay(d.day), tick: tick(d.day), value: v,
-        tip: v == null && !errN ? { title: longDay(d.day), note: T.noNumbers } : { title: longDay(d.day), rows: rows, note: notes.join(' · ') || null } };
+        tip: v == null && !errN ? { title: longDay(d.day), note: T.noNumbers } : { title: longDay(d.day), rows: rows, note: dayNotes(d, i) } };
     });
     var maxLoad = Math.max.apply(null, loadPts.map(function (p) { return p.value || 0; }).concat([0]));
     var loadAxisStep = maxLoad >= 300 ? 100 : maxLoad >= 50 ? 50 : 10;
@@ -1676,6 +1854,127 @@
         var e = d.errors || { t: 0, x: 0, l: 0 };
         return [longDay(d.day), secondsText(d.avgLoadMs), I.int(d.loads || 0), I.int((e.t || 0) + (e.x || 0) + (e.l || 0))];
       }));
+
+    // Chart 3: Daily Error Rate (%) with mutually exclusive error-cause breakdown & 3% target ref line.
+    var errTotals = { t: 0, x: 0, l: 0 }, errSubTotals = { webgl: 0, script: 0, boot: 0 };
+    var errPts = days.map(function (d, i) {
+      var e = d.errors || { t: 0, x: 0, l: 0 }, es = d.errorSubs || { webgl: 0, script: 0, boot: 0 };
+      var errN = (e.t || 0) + (e.x || 0) + (e.l || 0), opens = d.opens || 0;
+      errTotals.t += e.t || 0; errTotals.x += e.x || 0; errTotals.l += e.l || 0;
+      errSubTotals.webgl += es.webgl || 0; errSubTotals.script += es.script || 0; errSubTotals.boot += es.boot || 0;
+      var rate = opens > 0 ? errN / opens : (errN > 0 ? 1 : null);
+      var pctVal = rate != null ? Math.round(rate * 1000) / 10 : null;
+      var rows = rate == null ? [] : [{ value: I.pct(rate), label: T.errorRate + ' (' + I.int(errN) + ' / ' + T.nOpens(opens) + ')', color: 'var(--critical)', swatch: 'line' }];
+      if (errN > 0) {
+        I.errorBreakdown(e, es).forEach(function (p) {
+          rows.push({ value: I.int(p.count), label: errCauseLabel(p), color: errCauseColor[p.kind] || 'var(--critical)', swatch: 'bar' });
+        });
+      }
+      return { title: longDay(d.day), tick: tick(d.day), value: pctVal,
+        tip: rate == null ? { title: longDay(d.day), note: T.noNumbers } : { title: longDay(d.day), rows: rows, note: dayNotes(d, i) } };
+    });
+    var cErr = card(grid, idPrefix + '-errors', T.dailyErrorRate, null, true);
+    var maxErrPct = Math.max.apply(null, errPts.map(function (p) { return p.value || 0; }).concat([0]));
+    draw(function () {
+      if (cErr.chart.hidden) return;
+      C.lineChart(cErr.chart, {
+        points: errPts, color: 'var(--critical)', rtl: rtl(), name: T.dailyErrorRate, height: 185,
+        max: Math.max(maxErrPct, 4), minStep: maxErrPct >= 10 ? 2 : 0.5,
+        axis: function (v) { return (v < 10 && v % 1 ? I.decimal(v, 1) : Math.round(v)) + '%'; },
+        format: function (v) { return (v > 0 && v < 1 ? '<1%' : Math.round(v) + '%'); },
+        refLine: { value: 3, label: '3%' }, markers: markers, partialLast: partialLast,
+        emptyText: T.noNumbers, keysHint: T.keysDays
+      });
+    }, cErr.chart);
+    if ((errTotals.t + errTotals.x + errTotals.l) > 0) errorChips(cErr.foot, errTotals, errSubTotals);
+    C.table(cErr.table, T.dailyErrorRate,
+      [{ label: T.day }, { label: T.errorRate, num: true }, { label: T.fails, num: true }, { label: T.opens, num: true }, { label: T.errorCausesCol }],
+      days.slice().reverse().map(function (d) {
+        var e = d.errors || { t: 0, x: 0, l: 0 }, errN = (e.t || 0) + (e.x || 0) + (e.l || 0), opens = d.opens || 0;
+        var rate = opens > 0 ? errN / opens : (errN > 0 ? 1 : null);
+        var causes = errN > 0 ? I.errorBreakdown(e, d.errorSubs).map(function (p) { return I.int(p.count) + ' ' + errCauseLabel(p); }).join(', ') : '—';
+        return [longDay(d.day), I.pct(rate), I.int(errN), I.int(opens), causes];
+      }));
+
+    // Chart 4: Daily Portal Web Vitals (LCP / INP / CLS single-axis segmented switcher + Google Good ref line).
+    if (hasCwv) {
+      var cCwv = card(grid, idPrefix + '-cwv', T.dailyCwv, null, true);
+      var cwvItems = [];
+      if (hasCwvLcp) cwvItems.push({ value: 'lcp', text: T.cwvShort.lcp });
+      if (hasCwvInp) cwvItems.push({ value: 'inp', text: T.cwvShort.inp });
+      if (hasCwvCls) cwvItems.push({ value: 'cls', text: T.cwvShort.cls });
+      var cwvKey = idPrefix + '-cwv-m';
+      var activeMetric = cwvItems.length > 1 ? choice(cCwv.tools, cwvKey, cwvItems, cwvItems[0].value, T.dailyCwv) : cwvItems[0].value;
+      // Place metric switcher before the Show table button for balanced card header order.
+      if (cCwv.tools.children.length > 1) cCwv.tools.insertBefore(cCwv.tools.lastElementChild, cCwv.tools.firstElementChild);
+      var cwvSpec = {
+        lcp: {
+          val: function (w) { return w && w.avgLcpMs != null ? w.avgLcpMs : null; },
+          ref: { value: 2500, label: '2.5 s' }, floor: 2800, minStep: 100,
+          axis: function (v) { return I.decimal(v / 1000, 1) + 's'; },
+          format: function (v) { return secondsText(v); }
+        },
+        inp: {
+          val: function (w) { return w && w.avgInpMs != null ? w.avgInpMs : null; },
+          ref: { value: 200, label: '200 ms' }, floor: 250, minStep: 50,
+          axis: function (v) { return I.int(v) + 'ms'; },
+          format: function (v) { return T.msValue(v); }
+        },
+        cls: {
+          val: function (w) { return w && w.avgCls != null ? w.avgCls : null; },
+          ref: { value: 0.1, label: '0.10' }, floor: 0.12, minStep: 0.05,
+          axis: function (v) { return I.decimal(v, 2); },
+          format: function (v) { return I.decimal(v, 3); }
+        }
+      }[activeMetric];
+      var cwvPts = days.map(function (d, i) {
+        var w = d.cwv, v = cwvSpec.val(w), rows = [];
+        if (w) {
+          var addVital = function (k, txt, good, nSamp) {
+            if (txt == null) return;
+            var lbl = T.cwvMetrics[k] + (good != null ? ' · ' + T.cwvGoodShare(I.pct(good)) : '') + (nSamp ? ' (' + T.cwvSamples(nSamp) + ')' : '');
+            rows.push(k === activeMetric
+              ? { value: txt, label: lbl, color: 'var(--s1)', swatch: 'line' }
+              : { value: txt, label: lbl });
+          };
+          var order = activeMetric === 'inp' ? ['inp', 'lcp', 'cls'] : activeMetric === 'cls' ? ['cls', 'lcp', 'inp'] : ['lcp', 'inp', 'cls'];
+          order.forEach(function (k) {
+            if (k === 'lcp' && w.avgLcpMs != null) addVital('lcp', secondsText(w.avgLcpMs), w.lcpGoodShare, w.lcpSamples);
+            if (k === 'inp' && w.avgInpMs != null) addVital('inp', T.msValue(w.avgInpMs), w.inpGoodShare, w.inpSamples);
+            if (k === 'cls' && w.avgCls != null) addVital('cls', I.decimal(w.avgCls, 3), w.clsGoodShare, w.clsSamples);
+          });
+          if (w.avgFcpMs != null) rows.push({ value: secondsText(w.avgFcpMs), label: T.cwvMetrics.fcp });
+          if (w.lightSessions > 0) rows.push({ value: T.lightModeHint(w.lightSessions) });
+        }
+        return { title: longDay(d.day), tick: tick(d.day), value: v,
+          tip: !rows.length ? { title: longDay(d.day), note: T.noNumbers } : { title: longDay(d.day), rows: rows, note: dayNotes(d, i) } };
+      });
+      var maxCwv = Math.max.apply(null, cwvPts.map(function (p) { return p.value || 0; }).concat([0]));
+      draw(function () {
+        if (cCwv.chart.hidden) return;
+        C.lineChart(cCwv.chart, {
+          points: cwvPts, color: 'var(--s1)', rtl: rtl(), name: T.dailyCwv + ' (' + T.cwvShort[activeMetric] + ')', height: 185,
+          max: Math.max(maxCwv, cwvSpec.floor), minStep: cwvSpec.minStep,
+          axis: cwvSpec.axis, format: cwvSpec.format,
+          refLine: cwvSpec.ref, markers: markers, partialLast: partialLast,
+          emptyText: T.noNumbers, keysHint: T.keysDays
+        });
+      }, cCwv.chart);
+      C.table(cCwv.table, T.dailyCwv,
+        [{ label: T.day }, { label: T.cwvShort.lcp, num: true }, { label: T.cwvShort.inp, num: true }, { label: T.cwvShort.cls, num: true }, { label: T.playSessions, num: true }],
+        days.slice().reverse().map(function (d) {
+          var w = d.cwv;
+          if (!w) return [longDay(d.day), '—', '—', '—', '0'];
+          var samp = Math.max(w.lcpSamples || 0, w.inpSamples || 0, w.clsSamples || 0, w.fcpSamples || 0);
+          return [
+            longDay(d.day),
+            w.avgLcpMs == null ? '—' : secondsText(w.avgLcpMs) + (w.lcpGoodShare != null ? ' (' + I.pct(w.lcpGoodShare) + ')' : ''),
+            w.avgInpMs == null ? '—' : T.msValue(w.avgInpMs) + (w.inpGoodShare != null ? ' (' + I.pct(w.inpGoodShare) + ')' : ''),
+            w.avgCls == null ? '—' : I.decimal(w.avgCls, 3) + (w.clsGoodShare != null ? ' (' + I.pct(w.clsGoodShare) + ')' : ''),
+            I.int(samp)
+          ];
+        }));
+    }
   }
   // PC health deep-dive: daily perf trends with deploy markers + per-game clickable table.
   function renderHealth(parent, k, fhCached, healthCached) {
@@ -1737,6 +2036,7 @@
     return flag;
   }
   ctx.flagChip = flagChip;
+  ctx.deltaBadge = deltaBadge;
   ctx.errorChips = errorChips;
   ctx.loadMiniBar = loadMiniBar;
   ctx.LOAD_COLORS = LOAD_COLORS;

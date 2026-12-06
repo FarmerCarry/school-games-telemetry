@@ -63,22 +63,57 @@ const GAME_FLOWS_IN = 'SELECT json_group_array(json_array("from", n)) AS rows FR
   `FROM (${FLOW_FROM}) f JOIN r_stat x ON x.day = f.day AND x.a IN ${A_LIST} AND x.metric = 'flow' AND x.slug = f.slug AND x.k1 = ?3 AND x.k2 = '' ` +
   'GROUP BY 1 ORDER BY 1)';
 
+const DEFAULT_KEPT_SQL_MAX = 1800000;
+// Single-evaluation kpi_cache guard: LIMIT 1 prevents SQLite from pushing LENGTH() down and
+// running the inner aggregate twice, while LENGTH(CAST(val AS BLOB)) enforces D1's 2 MB cell cap.
+const keptSqlInsert = (keySlot, rvSlot, expr, maxBytes = DEFAULT_KEPT_SQL_MAX) =>
+  `INSERT INTO kpi_cache (key, made, rows) SELECT ${keySlot}, ${rvSlot}, val FROM (` +
+  `SELECT ${expr} AS val WHERE NOT EXISTS (SELECT 1 FROM kpi_cache WHERE key = ${keySlot}) LIMIT 1` +
+  `) WHERE LENGTH(CAST(val AS BLOB)) <= ${maxBytes}`;
+
 // The r_stat metrics ?2 (a JSON array) over the rolled days of the list ?1, all games or
 // the game ?3: only the sums those metrics have, made and kept in kpi_cache by SQL (key ?4,
-// rv ?5) unless kept already, then read back.
-const statsKept = (one, sums) => `INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, (${STAT_ROWS(['metric', 'slug', 'k1', 'k2'],
-  `x.day IN ${IN_JSON(1)} AND x.a IN ${A_LIST} AND x.metric IN ${IN_JSON(2)}${one ? ' AND x.slug = ?3' : ''}`, sums)}) ` +
-  'WHERE NOT EXISTS (SELECT 1 FROM kpi_cache WHERE key = ?4)';
+// rv ?5) unless kept already or over maxBytes, then read back.
+const statsDirect = (one, sums) => STAT_ROWS(['metric', 'slug', 'k1', 'k2'],
+  `x.day IN ${IN_JSON(1)} AND x.a IN ${A_LIST} AND x.metric IN ${IN_JSON(2)}${one ? ' AND x.slug = ?3' : ''}`, sums);
+const statsKept = (one, sums, maxBytes = DEFAULT_KEPT_SQL_MAX) =>
+  keptSqlInsert('?4', '?5', `(${statsDirect(one, sums)})`, maxBytes);
 
-// PCs (not '' : v2 and unknown PCs) over the rolled days ?1..?2 (or the open days); the PCs'
-// own rows (?1, a JSON array of codes); and the dominant build among active PCs in range
-// (most PCs, tie-broken by latest last_s then build hash).
+// PCs (not '' : v2 and unknown PCs) over the rolled days ?1..?2 (or the open days) as compact
+// positional JSON arrays (23/32 args) so SQL caches them in kpi_cache in RTT 1; the PCs' own rows
+// (?1, a JSON array of codes) and dominant active build run together in RTT 2.
 const PC_SUMS = ['sessions', 'engaged_ms', 'opens', 'loads', 'load_ms', 'errors', 'f0', 'f1', 'f2', 'f3',
   'il0', 'il1', 'il2', 'il3', 'il4', 'il5', ...LD];
-const PC_DAYS = src => `SELECT x.p AS p, COUNT(*) AS days, ${sums('x', PC_SUMS)} FROM ${src.from} WHERE ${src.days} AND x.p <> '' GROUP BY 1`;
+const PC_COLS = ['p', 'days', ...PC_SUMS];
+const PC_AT = Object.fromEntries(PC_COLS.map((c, i) => [c, i]));
+const PC_LD = LD.map(c => PC_AT[c]);
+const PC_DAYS_JSON = src => asArrays(
+  `SELECT x.p AS p, COUNT(*) AS days, ${sums('x', PC_SUMS)} FROM ${src.from} WHERE ${src.days} AND x.p <> '' GROUP BY 1`,
+  PC_COLS);
 const PC_INFO = L => `SELECT p, z, k, cores, mem, screen, date(${L('first_s')}, 'unixepoch') AS first_day, ` +
   `date(${L('last_s')}, 'unixepoch') AS last_day FROM st_pcs WHERE p IN ${IN_JSON(1)}`;
 const PC_BUILD = `SELECT k FROM st_pcs WHERE p IN ${IN_JSON(1)} AND last_s >= ?2 AND k <> '' GROUP BY k ORDER BY COUNT(*) DESC, MAX(last_s) DESC, k LIMIT 1`;
+
+// On-demand per-game device-tier & Light Mode breakdown (GET /v1/admin/game?slug=...&by=device):
+// uses st_sessions_time index seek + st_visits PK seek (zero table scans), clamped to <= 30 days.
+const GAME_DEVICE_MAX_DAYS = 30;
+const GAME_DEVICE_COLS = ['cores', 'mem', 'screen', 'light', 'sessions', 'opens', 'f0', 'f1', 'f2', 'f3',
+  'il_slow', 'il_all', 'loads', 'load_ms', ...LD, 'errors', 'err_webgl'];
+const GD = Object.fromEntries(GAME_DEVICE_COLS.map((c, i) => [c, i]));
+const GD_LD = LD.map(c => GD[c]);
+const GAME_DEVICES_SQL = asArrays(
+  'SELECT s.cores AS cores, s.mem AS mem, s.screen AS screen, IFNULL(s.gfx_light, 0) AS light, ' +
+  'COUNT(DISTINCT v.sid) AS sessions, CAST(TOTAL(v.t_open IS NOT NULL) AS INTEGER) AS opens, ' +
+  'CAST(TOTAL(v.f0) AS INTEGER) AS f0, CAST(TOTAL(v.f1) AS INTEGER) AS f1, CAST(TOTAL(v.f2) AS INTEGER) AS f2, CAST(TOTAL(v.f3) AS INTEGER) AS f3, ' +
+  'CAST(TOTAL(IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_slow, ' +
+  'CAST(TOTAL(IFNULL(v.il0, 0) + IFNULL(v.il1, 0) + IFNULL(v.il2, 0) + IFNULL(v.il3, 0) + IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_all, ' +
+  'CAST(TOTAL(v.load_ms IS NOT NULL) AS INTEGER) AS loads, CAST(TOTAL(v.load_ms) AS INTEGER) AS load_ms, ' +
+  'CAST(TOTAL(v.load_ms < 250) AS INTEGER) AS ld0, CAST(TOTAL(v.load_ms >= 250 AND v.load_ms < 500) AS INTEGER) AS ld1, ' +
+  'CAST(TOTAL(v.load_ms >= 500 AND v.load_ms < 1000) AS INTEGER) AS ld2, CAST(TOTAL(v.load_ms >= 1000 AND v.load_ms < 2500) AS INTEGER) AS ld3, ' +
+  'CAST(TOTAL(v.load_ms >= 2500) AS INTEGER) AS ld4, ' +
+  "CAST(TOTAL(v.err IS NOT NULL) AS INTEGER) AS errors, CAST(TOTAL(v.err_sub = 'webgl') AS INTEGER) AS err_webgl " +
+  'FROM st_sessions s JOIN st_visits v ON v.sid = s.id WHERE s.start_s >= ?1 AND s.start_s < ?2 AND v.slug = ?3 GROUP BY 1, 2, 3, 4',
+  GAME_DEVICE_COLS);
 
 // Per-deploy build drilldown (/v1/admin/build) & release provenance (/v1/admin/releases).
 // All build rows come back as compact positional JSON arrays (keeping kpi_cache writes in SQL
@@ -143,6 +178,7 @@ export const SENT = Symbol('sent');
 // renewed() (after statements that forget kept parts ran).
 export function adminViews(ctx) {
   const { sql, bound, run, ensure, spans, wide, partKeys, lookup, keepParts } = ctx;
+  const keptSqlMax = ctx.keptSqlMax ?? DEFAULT_KEPT_SQL_MAX;
 
   // Runs the tasks ([statement, take(result)]) in one batch.
   async function perform(tasks, now, options) {
@@ -158,12 +194,29 @@ export function adminViews(ctx) {
   const range = (from, to) => ({ from, to, days: daysBetween(from, to) });
   const answer = (now, fields) => ({ v: 1, ...fields, clock: ctx.clock(now) });
 
+  // Resolves SQL-cached parts from a batch result, falling back to direct uncached SQL if an
+  // oversized (> keptSqlMax) payload skipped kpi_cache to respect D1's 2 MB cell cap.
+  async function resolveParts(results, made, fallbackSql, now) {
+    const missing = [], texts = [];
+    for (const m of made) {
+      const rows = results[m.at].results[0]?.rows;
+      if (rows !== undefined) texts.push([m.which, m.entry, rows]);
+      else missing.push(m);
+    }
+    if (missing.length) {
+      const fb = await run(missing.map(m => bound(fallbackSql(m), m.values)), now);
+      missing.forEach((m, i) => texts.push([m.which, null, fb[i].results[0].rows]));
+    }
+    const cacheable = texts.filter(([, entry]) => entry).map(([, entry, rows]) => [entry, rows]);
+    if (cacheable.length) await keepParts(cacheable, now, { here: true });
+    return texts;
+  }
+
   // GET /v1/admin/game?slug: one game's page: minutes and opens per day, its r_stat rows over
   // the rolled days, and the games before and after it. A game's part over the rolled days
   // (scope null: with its r_stat rows and flows) or a scope's facts: one statement that
-  // makes and keeps it in kpi_cache (key ?5, rv ?6) unless kept already (keep: it has a
-  // key), as the JSON text of its lists, so it never passes through the Worker on its way
-  // in. Made once per scope.
+  // makes and keeps it in kpi_cache (key ?5, rv ?6) unless kept already or over keptSqlMax,
+  // as the JSON text of its lists, so it never passes through the Worker on its way in.
   const gameMade = new Map();
   function gamePart(scope, keep) {
     const key = [scope ? scope.day : '', keep].join(' ');
@@ -172,8 +225,7 @@ export function adminViews(ctx) {
       if (gameMade.size >= 16) gameMade.clear();
       const lists = [['days', GAME_DAYS(source('r_game_day', 'x', scope, true))], ...(scope ? [] : [['stats', GAME_STATS], ['flowsIn', GAME_FLOWS_IN]])];
       const part = 'json_object(' + lists.map(([name, list]) => `'${name}', json((${list}))`).join(', ') + ')';
-      gameMade.set(key, text = keep ? `INSERT INTO kpi_cache (key, made, rows) SELECT ?5, ?6, ${part} WHERE NOT EXISTS (SELECT 1 FROM kpi_cache WHERE key = ?5)`
-        : `SELECT ${part} AS rows`);
+      gameMade.set(key, text = keep ? keptSqlInsert('?5', '?6', part, keptSqlMax) : `SELECT ${part} AS rows`);
     }
     return text;
   }
@@ -184,19 +236,19 @@ export function adminViews(ctx) {
     const metrics = json(GAME_METRICS), rolledDays = period.rolled ? json(dayList(...period.rolled)) : '[]';
     // A part is the JSON text of its lists, made (and kept) by SQL, parsed when used.
     const work = [], made = [];
-    const make = (scope, entry) => {
+    const make = (scope, entry, which) => {
       const values = [...(scope ? period.bounds : [rolledDays, null]), slug, metrics, entry?.key ?? '', ctx.conf().rv];
       work.push(bound(gamePart(scope, !!entry), values));
       if (entry) work.push(bound('SELECT rows FROM kpi_cache WHERE key = ?1', [entry.key]));
-      made.push([entry, work.length - 1]);
+      made.push({ which, scope, entry, values, at: work.length - 1 });
     };
-    if (period.rolled && !closed) make(null, keys.closed);
-    if (period.open && !open) make(period.scope, keys.open);
+    if (period.rolled && !closed) make(null, keys.closed, 'closed');
+    if (period.open && !open) make(period.scope, keys.open, 'open');
     if (work.length) {
-      const results = await run(work, now), texts = made.map(([entry, at]) => [entry, results[at].results[0].rows]);
-      if (period.rolled && !closed) closed = texts[0][1];
-      if (period.open && !open) open = texts.at(-1)[1];
-      await keepParts(texts.filter(([entry]) => entry), now, { here: true });
+      const results = await run(work, now);
+      for (const [which, , rows] of await resolveParts(results, made, m => gamePart(m.scope, false), now)) {
+        if (which === 'closed') closed = rows; else open = rows;
+      }
     }
     const parts = [closed, open].filter(Boolean).map(part => JSON.parse(part)), closedPart = closed ? parts[0] : null;
     const byDay = new Map(), totalLd = [0, 0, 0, 0, 0], totalSubs = { webgl: 0, script: 0, boot: 0 };
@@ -239,6 +291,79 @@ export function adminViews(ctx) {
     });
   }
 
+  // GET /v1/admin/game?slug=...&by=device: on-demand per-game device-tier & Light Mode breakdown,
+  // clamped to <= 30 days of raw session facts (and >= factsSince) with SQL-side kpi_cache.
+  const GAME_DEVICES_KEPT = keptSqlInsert('?4', '?5', `(${GAME_DEVICES_SQL})`, keptSqlMax);
+  async function gameDevices({ slug, from, to }, now = Date.now()) {
+    await ensure(now);
+    const factsSince = ctx.conf().factsSince || '';
+    const clampFrom = addDays(to, -(GAME_DEVICE_MAX_DAYS - 1));
+    let devFrom = from > clampFrom ? from : clampFrom;
+    if (factsSince && devFrom < factsSince) devFrom = factsSince;
+    if (devFrom > to) {
+      return answer(now, {
+        slug, range: range(from, to), devicesRange: null,
+        devices: { cores: [], memory: [], screen: [], lightMode: [] }
+      });
+    }
+    const period = spans(devFrom, to, now);
+    const keys = partKeys(['game-device', slug, devFrom, to], period.rolled, period.open, now, { raw: true });
+    let closed = keys.closed && ctx.keptHere(keys.closed.key, now);
+    let open = keys.open && ctx.keptHere(keys.open.key, now);
+    const work = [], made = [];
+    const make = (bounds, entry, which) => {
+      const values = [bounds[0], bounds[1], slug, entry?.key ?? '', ctx.conf().rv];
+      work.push(bound(entry ? GAME_DEVICES_KEPT : GAME_DEVICES_SQL, values));
+      if (entry) work.push(bound('SELECT rows FROM kpi_cache WHERE key = ?1', [entry.key]));
+      made.push({ which, entry, values, at: work.length - 1 });
+    };
+    if (period.rolled && !closed) {
+      const rolledBounds = [ctx.bounds(period.rolled[0]).lo, ctx.bounds(period.rolled[1]).hi];
+      make(rolledBounds, keys.closed, 'closed');
+    }
+    if (period.open && !open) make(period.bounds, keys.open, 'open');
+    if (work.length) {
+      const results = await run(work, now);
+      for (const [which, , rows] of await resolveParts(results, made, () => GAME_DEVICES_SQL, now)) {
+        if (which === 'closed') closed = rows; else open = rows;
+      }
+    }
+    const rawRows = [closed, open].filter(Boolean).flatMap(part => JSON.parse(part));
+    const dims = [[GD.cores, 'cores'], [GD.mem, 'memory'], [GD.screen, 'screen'], [GD.light, 'lightMode']];
+    const devices = {};
+    for (const [colIdx, name] of dims) {
+      const byVal = new Map();
+      for (const row of rawRows) {
+        const key = row[colIdx];
+        let into = byVal.get(key);
+        if (!into) byVal.set(key, into = row.slice(4));
+        else for (let i = 4; i < GAME_DEVICE_COLS.length; i++) into[i - 4] += row[i];
+      }
+      devices[name] = [...byVal.keys()].sort((a, b) => a - b).map(value => {
+        const v = byVal.get(value);
+        const sessions = v[GD.sessions - 4], opens = v[GD.opens - 4];
+        const f0 = v[GD.f0 - 4], f1 = v[GD.f1 - 4], f2 = v[GD.f2 - 4], f3 = v[GD.f3 - 4], frames = f0 + f1 + f2 + f3;
+        const ilSlow = v[GD.il_slow - 4], inputs = v[GD.il_all - 4];
+        const loads = v[GD.loads - 4], loadMs = v[GD.load_ms - 4];
+        const loadBuckets = GD_LD.map(idx => v[idx - 4]), p95 = p95Load(loadBuckets);
+        const errors = v[GD.errors - 4], webglErrors = v[GD.err_webgl - 4];
+        return {
+          value, sessions, opens, frames,
+          smoothShare: ratio(f0, frames), stallShare: ratio(f3, frames),
+          loads, avgLoadMs: loads ? Math.round(loadMs / loads) : null,
+          loadBuckets, p95LoadMs: p95.ms, p95LoadOpen: p95.open,
+          slowInputShare: ratio(ilSlow, inputs), inputs,
+          errors, webglErrors, failRate: ratio(errors, opens)
+        };
+      });
+    }
+    return answer(now, {
+      slug, range: range(from, to),
+      devicesRange: { from: devFrom, to, days: daysBetween(devFrom, to), clamped: devFrom > from },
+      devices
+    });
+  }
+
   // GET /v1/admin/stats: r_stat rows of the metrics over the rolled days of the period
   // (up to last night), summed over its days; every game, or one.
   async function stats({ from, to, metrics, slug = null }, now = Date.now()) {
@@ -251,9 +376,15 @@ export function adminViews(ctx) {
     let closed = keys.closed && ctx.keptHere(keys.closed.key, now);
     if (keys.closed && !closed) {
       const values = [json(dayList(...period.rolled)), json(metrics), slug, keys.closed.key, ctx.conf().rv];
-      const results = await run([bound(statsKept(!!slug, sums), values), bound('SELECT rows FROM kpi_cache WHERE key = ?1', [keys.closed.key])], now);
-      closed = results[1].results[0].rows;
-      await keepParts([[keys.closed, closed]], now, { here: true });
+      const results = await run([bound(statsKept(!!slug, sums, keptSqlMax), values), bound('SELECT rows FROM kpi_cache WHERE key = ?1', [keys.closed.key])], now);
+      closed = results[1].results[0]?.rows;
+      if (closed === undefined) {
+        // Oversized (> keptSqlMax): skipped kpi_cache; read directly without caching.
+        const [direct] = await run([bound(statsDirect(!!slug, sums), values)], now);
+        closed = direct.results[0].rows;
+      } else {
+        await keepParts([[keys.closed, closed]], now, { here: true });
+      }
     }
     return answer(now, { range: { ...range(from, to), rolledThrough: ctx.conf().rolledThrough }, metrics, slug,
       columns: ['metric', 'slug', 'k1', 'k2', ...sums], rows: new JsonText(closed || '[]') });
@@ -261,50 +392,73 @@ export function adminViews(ctx) {
 
   // GET /v1/admin/pcs: every PC with a code that played in the period: days, sessions,
   // minutes, picture smoothness, loading, slow responses, failures; its zone, hardware,
-  // sample counts, build and flags.
+  // sample counts, build and flags. Collapsed to <= 2 D1 RTTs (SQL-cached RTT 1 + info/build RTT 2).
+  const pcsMade = new Map();
+  function pcsPart(scope, keep) {
+    const key = [scope ? scope.day : '', keep].join(' ');
+    let text = pcsMade.get(key);
+    if (!text) {
+      if (pcsMade.size >= 16) pcsMade.clear();
+      const part = `(${PC_DAYS_JSON(source('r_pc_day', 'x', scope))})`;
+      pcsMade.set(key, text = keep ? keptSqlInsert('?3', '?4', part, keptSqlMax) : `SELECT ${part} AS rows`);
+    }
+    return text;
+  }
   async function pcs({ from, to }, now = Date.now()) {
     await ensure(now);
-    const period = spans(from, to, now), keys = partKeys(['pcs', from, to], period.rolled, period.open, now);
-    let { closed, open } = await kept(keys, now);
-    const lo = ctx.bounds(from).lo, tasks = [];
-    const make = scope => {
-      const part = { days: [] };
-      tasks.push([bound(PC_DAYS(source('r_pc_day', 'x', scope)), scope ? period.bounds : period.rolled), r => { part.days = r.results; }]);
-      return part;
+    const period = spans(from, to, now), keys = partKeys(['pcs', from, to], period.rolled, period.open, now, { raw: true });
+    let closed = keys.closed && ctx.keptHere(keys.closed.key, now);
+    let open = keys.open && ctx.keptHere(keys.open.key, now);
+    // RTT 1: fetch or build & SQL-cache rolled and open parts in a single D1 batch.
+    const work = [], made = [];
+    const make = (scope, entry, which) => {
+      const values = [...(scope ? period.bounds : period.rolled), entry?.key ?? '', ctx.conf().rv];
+      work.push(bound(pcsPart(scope, !!entry), values));
+      if (entry) work.push(bound('SELECT rows FROM kpi_cache WHERE key = ?1', [entry.key]));
+      made.push({ which, scope, entry, values, at: work.length - 1 });
     };
-    const fresh = [];
-    if (period.rolled && !closed) fresh.push([keys.closed, closed = make(null)]);
-    if (period.open && !open) fresh.push([keys.open, open = make(period.scope)]);
-    await perform(tasks, now);
-    await keepParts(fresh, now);
-    const by = new Map();
-    for (const row of [closed, open].filter(Boolean).flatMap(part => part.days)) {
-      const into = by.get(row.p);
-      if (!into) { by.set(row.p, { ...row }); continue; }
-      for (const key of ['days', ...PC_SUMS]) into[key] += row[key];
+    if (period.rolled && !closed) make(null, keys.closed, 'closed');
+    if (period.open && !open) make(period.scope, keys.open, 'open');
+    if (work.length) {
+      const results = await run(work, now);
+      for (const [which, , rows] of await resolveParts(results, made, m => pcsPart(m.scope, false), now)) {
+        if (which === 'closed') closed = rows; else open = rows;
+      }
     }
+    const by = new Map();
+    for (const part of [closed, open].filter(Boolean)) {
+      for (const row of JSON.parse(part)) {
+        const p = row[0], into = by.get(p);
+        if (!into) { by.set(p, row.slice()); continue; }
+        for (let i = 1; i < PC_COLS.length; i++) into[i] += row[i];
+      }
+    }
+    // RTT 2: PC hardware/zone metadata and dominant active build in a single D1 batch.
     const info = new Map();
     let build = null;
     if (by.size) {
-      const activePcs = json([...by.keys()]);
+      const lo = ctx.bounds(from).lo, activePcs = json([...by.keys()]);
       await perform([[bound(PC_INFO(wide(now).local), [activePcs]), r => { for (const row of r.results) info.set(row.p, row); }],
         [bound(PC_BUILD, [activePcs, lo]), r => { build = r.results[0]?.k ?? null; }]], now);
     }
     return answer(now, {
       range: range(from, to),
-      pcs: [...by.values()].sort((a, b) => natural(a.p, b.p)).map(x => {
-        const pc = info.get(x.p) || {}, frames = x.f0 + x.f1 + x.f2 + x.f3, il = x.il0 + x.il1 + x.il2 + x.il3 + x.il4 + x.il5;
-        const loadBuckets = LD.map(c => x[c] || 0), p95 = p95Load(loadBuckets);
-        const smoothShare = ratio(x.f0, frames), flags = [];
+      pcs: [...by.values()].sort((a, b) => natural(a[0], b[0])).map(x => {
+        const p = x[PC_AT.p], pc = info.get(p) || {};
+        const f0 = x[PC_AT.f0], f3 = x[PC_AT.f3], frames = f0 + x[PC_AT.f1] + x[PC_AT.f2] + f3;
+        const ilSlow = x[PC_AT.il4] + x[PC_AT.il5];
+        const il = x[PC_AT.il0] + x[PC_AT.il1] + x[PC_AT.il2] + x[PC_AT.il3] + ilSlow;
+        const loadBuckets = PC_LD.map(idx => x[idx] || 0), p95 = p95Load(loadBuckets);
+        const loads = x[PC_AT.loads], smoothShare = ratio(f0, frames), flags = [];
         if (smoothShare !== null && frames >= CHOPPY_MIN_FRAMES && Math.round(smoothShare * 100) < CHOPPY_PCT) flags.push('choppy');
         if (build && pc.k && pc.k !== build) flags.push('old');
-        return { p: x.p, label: x.p.slice(0, 4).toUpperCase(), firstDay: pc.first_day ?? null, lastDay: pc.last_day ?? null, days: x.days,
-          sessions: x.sessions, minutes: minutes(x.engaged_ms), smoothShare,
-          stallShare: ratio(x.f3, frames), avgLoadMs: x.loads ? Math.round(x.load_ms / x.loads) : null,
-          loadBuckets, p95LoadMs: p95.ms, p95LoadOpen: p95.open, slowInputShare: ratio(x.il4 + x.il5, il),
-          errors: x.errors, z: pc.z ?? '', build: pc.k ?? '',
+        return { p, label: p.slice(0, 4).toUpperCase(), firstDay: pc.first_day ?? null, lastDay: pc.last_day ?? null, days: x[PC_AT.days],
+          sessions: x[PC_AT.sessions], minutes: minutes(x[PC_AT.engaged_ms]), smoothShare,
+          stallShare: ratio(f3, frames), avgLoadMs: loads ? Math.round(x[PC_AT.load_ms] / loads) : null,
+          loadBuckets, p95LoadMs: p95.ms, p95LoadOpen: p95.open, slowInputShare: ratio(ilSlow, il),
+          errors: x[PC_AT.errors], z: pc.z ?? '', build: pc.k ?? '',
           cores: pc.cores ?? null, mem: pc.mem ?? null, screen: pc.screen ?? null,
-          frames, loads: x.loads, inputs: il, flags };
+          frames, loads, inputs: il, flags };
       })
     });
   }
@@ -372,9 +526,7 @@ export function adminViews(ctx) {
       if (buildMade.size >= 16) buildMade.clear();
       const part = `json_object('summary', json((${BUILD_SUMMARY(source('r_build_day', 'x', scope, true))})), ` +
         `'games', json((${BUILD_GAMES(source('r_build_game_day', 'x', scope, true))})))`;
-      buildMade.set(key, text = keep
-        ? `INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, ${part} WHERE NOT EXISTS (SELECT 1 FROM kpi_cache WHERE key = ?4)`
-        : `SELECT ${part} AS rows`);
+      buildMade.set(key, text = keep ? keptSqlInsert('?4', '?5', part, keptSqlMax) : `SELECT ${part} AS rows`);
     }
     return text;
   }
@@ -414,21 +566,20 @@ export function adminViews(ctx) {
     const targets = compareK ? [k, compareK] : [k], targetsJson = json(targets);
     const rolledDays = period.rolled ? json(dayList(...period.rolled)) : '[]';
     const work = [], made = [];
-    const make = (scope, entry) => {
+    const make = (scope, entry, which) => {
       const values = [...(scope ? period.bounds : [rolledDays, null]), targetsJson, entry?.key ?? '', ctx.conf().rv];
       work.push(bound(buildPart(scope, !!entry), values));
       if (entry) work.push(bound('SELECT rows FROM kpi_cache WHERE key = ?1', [entry.key]));
-      made.push([entry, work.length - 1]);
+      made.push({ which, scope, entry, values, at: work.length - 1 });
     };
-    if (period.rolled && !closed) make(null, keys.closed);
-    if (period.open && !open) make(period.scope, keys.open);
+    if (period.rolled && !closed) make(null, keys.closed, 'closed');
+    if (period.open && !open) make(period.scope, keys.open, 'open');
     const relAt = work.length;
     work.push(bound(RELEASES_BY_K, [targetsJson]));
     const results = await run(work, now);
-    const texts = made.map(([entry, at]) => [entry, results[at].results[0].rows]);
-    if (period.rolled && !closed) closed = texts[0][1];
-    if (period.open && !open) open = texts.at(-1)[1];
-    if (texts.length) await keepParts(texts.filter(([entry]) => entry), now, { here: true });
+    for (const [which, , rows] of await resolveParts(results, made, m => buildPart(m.scope, false), now)) {
+      if (which === 'closed') closed = rows; else open = rows;
+    }
     const relByK = new Map();
     for (const row of results[relAt].results) relByK.set(row.k, row);
 
@@ -507,5 +658,5 @@ export function adminViews(ctx) {
     return answer(now, { pending: results[2].results[0].n });
   }
 
-  return { game, stats, pcs, build, releases, upsertRelease, rebuild };
+  return { game, gameDevices, stats, pcs, build, releases, upsertRelease, rebuild };
 }

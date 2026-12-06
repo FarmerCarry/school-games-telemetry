@@ -65,8 +65,9 @@ const MINUTE_MS = 60000;
 const SETTINGS_MS = 5 * MINUTE_MS;
 const CLOSED_KEEP_MS = 3600000;
 const KEPT_CAP = 24;
-// Kept KPI rows stay well under D1's 2 MB limit for a value.
+// Kept KPI rows stay well under D1's 2 MB limit for a value (1 MB JS writes, 1.8 MB SQL-side writes).
 const KEPT_MAX = 1000000;
+export const KEPT_SQL_MAX = 1800000;
 // X-Batch-Every: the seconds a PC waits between batches, by today's rows written.
 const BATCH_EVERY = [[60000, 60], [80000, 180], [Infinity, 300]];
 // Every value the rollups' a can hold, as an SQL list (r_stat rows are found by day and a).
@@ -735,15 +736,24 @@ function mergedPcRepeats(scope) {
     `SELECT slug, p, TOTAL(n) AS n FROM (${parts.join(' UNION ALL ')}) GROUP BY 1, 2` +
     ') GROUP BY 1 HAVING repeat_opens > 0)';
 }
+// Direct uncached PC repeat count fallback when an oversized (>1.8 MB) closed part skips kpi_cache.
+function directPcRepeats(scope) {
+  const parts = ['SELECT slug, p, first_opens AS n FROM r_pc_game_day WHERE day BETWEEN ?3 AND ?4'];
+  if (scope) parts.push(`SELECT slug, p, first_opens AS n FROM (${rollupSelect('r_pc_game_day', scope)})`);
+  return 'SELECT json_group_array(json_array(slug, repeat_opens)) AS rows FROM (' +
+    'SELECT slug, CAST(TOTAL(CASE WHEN n > 1 THEN n - 1 ELSE 0 END) AS INTEGER) AS repeat_opens FROM (' +
+    `SELECT slug, p, TOTAL(n) AS n FROM (${parts.join(' UNION ALL ')}) GROUP BY 1, 2` +
+    ') GROUP BY 1 HAVING repeat_opens > 0)';
+}
 // The rest, as JSON: the engaged ms per day by the wire version of the session's PC ('3',
 // '2': the old portal), the PCs (their codes) that played, per-game recent-7d vs prior-21d
 // organic + perf windows (for engagement & performance regression alerts), daily fleet perf
-// aggregates, dominant deploy build hash per day (for vertical deploy-version markers),
-// and per-deploy build performance, portal Web Vitals & release provenance (from r_build_day).
+// aggregates (including error subcategories), dominant deploy build hash per day (for vertical
+// deploy-version markers), and per-deploy build performance, portal Web Vitals & release provenance.
 const extras = (kinds, pcs, windows, perfDays, builds, buildPerf) => `SELECT (SELECT json_group_array(json_array(day, k2, ms)) FROM (${kinds})) AS kinds, ` +
   `(SELECT json_group_array(p) FROM (${pcs})) AS pcs, ` +
   `(SELECT json_group_array(json_array(slug, rec, opens, ms, b25, all_opens, f0, f_all, loads, load_ms, errs)) FROM (${windows})) AS windows, ` +
-  `(SELECT json_group_array(json_array(day, opens, f0, f_all, f3, loads, load_ms, il_slow, il_all, et, ex, el, ld0, ld1, ld2, ld3, ld4)) FROM (${perfDays})) AS perfDays, ` +
+  `(SELECT json_group_array(json_array(day, opens, f0, f_all, f3, loads, load_ms, il_slow, il_all, et, ex, el, ld0, ld1, ld2, ld3, ld4, ew, es, eb)) FROM (${perfDays})) AS perfDays, ` +
   `(SELECT json_group_array(json_array(day, k, n)) FROM (${builds})) AS builds, ` +
   `(SELECT json_group_array(json_array(k, min_day, max_day, sessions, lcp_n, lcp_sum, lcp_good, inp_n, inp_good, opens, f0, f_all, f3, loads, load_ms, errs, ld0, ld1, ld2, ld3, ld4, wire, first_start_s, max_start_s, fcp_n, fcp_sum, ew, es, eb, json(rel))) FROM (${buildPerf})) AS buildPerf`;
 const EXTRAS = ['kinds', 'pcs', 'windows', 'perfDays', 'builds', 'buildPerf'];
@@ -785,49 +795,54 @@ const CLOSED_EXTRAS = extras(
     'CAST(TOTAL(il4 + il5) AS INTEGER) AS il_slow, CAST(TOTAL(il0 + il1 + il2 + il3 + il4 + il5) AS INTEGER) AS il_all, ' +
     'CAST(TOTAL(error_t) AS INTEGER) AS et, CAST(TOTAL(error_x) AS INTEGER) AS ex, CAST(TOTAL(error_l) AS INTEGER) AS el, ' +
     LD.map(c => `CAST(TOTAL(${c}) AS INTEGER) AS ${c}`).join(', ') +
+    ', CAST(TOTAL(err_webgl) AS INTEGER) AS ew, CAST(TOTAL(err_script) AS INTEGER) AS es, CAST(TOTAL(err_boot) AS INTEGER) AS eb' +
     ' FROM r_game_day WHERE day BETWEEN ?3 AND ?4 GROUP BY 1',
   'SELECT day, k, sessions AS n FROM r_build_day WHERE day BETWEEN ?3 AND ?4',
   buildPerfFrom('r_build_day', 'b.day BETWEEN ?3 AND ?4'));
-const openExtras = scope => extras(
-  `SELECT ${scope.day} AS day, ${WIRE_KIND} AS k2, TOTAL(v.engaged_ms) AS ms FROM st_sessions s LEFT JOIN st_visits v ON v.sid = s.id ` +
-  'WHERE s.start_s >= ?1 AND s.start_s < ?2 GROUP BY 1, 2',
-  "SELECT DISTINCT s.p AS p FROM st_sessions s WHERE s.start_s >= ?1 AND s.start_s < ?2 AND s.p <> ''",
-  `SELECT v.slug AS slug, CASE WHEN ${scope.day} >= ?5 THEN 1 ELSE 0 END AS rec, ` +
-  "CAST(TOTAL(v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise') AS INTEGER) AS opens, " +
-  "CAST(TOTAL(CASE WHEN v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise' THEN v.engaged_ms END) AS INTEGER) AS ms, " +
-  "CAST(TOTAL(v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise' AND v.engaged_ms < 25000) AS INTEGER) AS b25, " +
-  'CAST(TOTAL(v.t_open IS NOT NULL) AS INTEGER) AS all_opens, CAST(TOTAL(v.f0) AS INTEGER) AS f0, ' +
-  'CAST(TOTAL(IFNULL(v.f0, 0) + IFNULL(v.f1, 0) + IFNULL(v.f2, 0) + IFNULL(v.f3, 0)) AS INTEGER) AS f_all, ' +
-  'CAST(TOTAL(v.load_ms IS NOT NULL) AS INTEGER) AS loads, CAST(TOTAL(v.load_ms) AS INTEGER) AS load_ms, ' +
-  'CAST(TOTAL(v.err IS NOT NULL) AS INTEGER) AS errs ' +
-  `FROM st_sessions s JOIN st_visits v ON v.sid = s.id WHERE s.start_s >= ?1 AND s.start_s < ?2 ` +
-  `AND ${scope.day} >= ?4 AND ${scope.day} <= ?6 GROUP BY 1, 2`,
-  `SELECT ${scope.day} AS day, CAST(TOTAL(v.t_open IS NOT NULL) AS INTEGER) AS opens, CAST(TOTAL(v.f0) AS INTEGER) AS f0, ` +
-  'CAST(TOTAL(IFNULL(v.f0, 0) + IFNULL(v.f1, 0) + IFNULL(v.f2, 0) + IFNULL(v.f3, 0)) AS INTEGER) AS f_all, CAST(TOTAL(v.f3) AS INTEGER) AS f3, ' +
-  'CAST(TOTAL(v.load_ms IS NOT NULL) AS INTEGER) AS loads, CAST(TOTAL(v.load_ms) AS INTEGER) AS load_ms, ' +
-  'CAST(TOTAL(IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_slow, ' +
-  'CAST(TOTAL(IFNULL(v.il0, 0) + IFNULL(v.il1, 0) + IFNULL(v.il2, 0) + IFNULL(v.il3, 0) + IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_all, ' +
-  "CAST(TOTAL(v.err = 't') AS INTEGER) AS et, CAST(TOTAL(v.err = 'x') AS INTEGER) AS ex, CAST(TOTAL(v.err = 'l') AS INTEGER) AS el, " +
-  'CAST(TOTAL(v.load_ms < 250) AS INTEGER) AS ld0, CAST(TOTAL(v.load_ms >= 250 AND v.load_ms < 500) AS INTEGER) AS ld1, ' +
-  'CAST(TOTAL(v.load_ms >= 500 AND v.load_ms < 1000) AS INTEGER) AS ld2, CAST(TOTAL(v.load_ms >= 1000 AND v.load_ms < 2500) AS INTEGER) AS ld3, ' +
-  'CAST(TOTAL(v.load_ms >= 2500) AS INTEGER) AS ld4 ' +
-  'FROM st_sessions s JOIN st_visits v ON v.sid = s.id WHERE s.start_s >= ?1 AND s.start_s < ?2 GROUP BY 1',
-  `SELECT ${scope.day} AS day, +s.k AS k, COUNT(*) AS n FROM st_sessions s WHERE s.start_s >= ?1 AND s.start_s < ?2 AND +s.k <> '' GROUP BY 1, 2`,
-  buildPerfFrom(`(${rollupSelect('r_build_day', scope)})`, ''));
+const openExtras = (scope, trendScope) => {
+  const tScope = trendScope || scope;
+  return extras(
+    `SELECT ${scope.day} AS day, ${WIRE_KIND} AS k2, TOTAL(v.engaged_ms) AS ms FROM st_sessions s LEFT JOIN st_visits v ON v.sid = s.id ` +
+    'WHERE s.start_s >= ?1 AND s.start_s < ?2 GROUP BY 1, 2',
+    "SELECT DISTINCT s.p AS p FROM st_sessions s WHERE s.start_s >= ?1 AND s.start_s < ?2 AND s.p <> ''",
+    `SELECT v.slug AS slug, CASE WHEN ${tScope.day} >= ?5 THEN 1 ELSE 0 END AS rec, ` +
+    "CAST(TOTAL(v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise') AS INTEGER) AS opens, " +
+    "CAST(TOTAL(CASE WHEN v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise' THEN v.engaged_ms END) AS INTEGER) AS ms, " +
+    "CAST(TOTAL(v.t_open IS NOT NULL AND IFNULL(v.src, '') <> 'surprise' AND v.engaged_ms < 25000) AS INTEGER) AS b25, " +
+    'CAST(TOTAL(v.t_open IS NOT NULL) AS INTEGER) AS all_opens, CAST(TOTAL(v.f0) AS INTEGER) AS f0, ' +
+    'CAST(TOTAL(IFNULL(v.f0, 0) + IFNULL(v.f1, 0) + IFNULL(v.f2, 0) + IFNULL(v.f3, 0)) AS INTEGER) AS f_all, ' +
+    'CAST(TOTAL(v.load_ms IS NOT NULL) AS INTEGER) AS loads, CAST(TOTAL(v.load_ms) AS INTEGER) AS load_ms, ' +
+    'CAST(TOTAL(v.err IS NOT NULL) AS INTEGER) AS errs ' +
+    `FROM st_sessions s JOIN st_visits v ON v.sid = s.id WHERE s.start_s >= ?7 AND s.start_s < ?8 ` +
+    `AND ${tScope.day} >= ?4 AND ${tScope.day} <= ?6 GROUP BY 1, 2`,
+    `SELECT ${scope.day} AS day, CAST(TOTAL(v.t_open IS NOT NULL) AS INTEGER) AS opens, CAST(TOTAL(v.f0) AS INTEGER) AS f0, ` +
+    'CAST(TOTAL(IFNULL(v.f0, 0) + IFNULL(v.f1, 0) + IFNULL(v.f2, 0) + IFNULL(v.f3, 0)) AS INTEGER) AS f_all, CAST(TOTAL(v.f3) AS INTEGER) AS f3, ' +
+    'CAST(TOTAL(v.load_ms IS NOT NULL) AS INTEGER) AS loads, CAST(TOTAL(v.load_ms) AS INTEGER) AS load_ms, ' +
+    'CAST(TOTAL(IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_slow, ' +
+    'CAST(TOTAL(IFNULL(v.il0, 0) + IFNULL(v.il1, 0) + IFNULL(v.il2, 0) + IFNULL(v.il3, 0) + IFNULL(v.il4, 0) + IFNULL(v.il5, 0)) AS INTEGER) AS il_all, ' +
+    "CAST(TOTAL(v.err = 't') AS INTEGER) AS et, CAST(TOTAL(v.err = 'x') AS INTEGER) AS ex, CAST(TOTAL(v.err = 'l') AS INTEGER) AS el, " +
+    'CAST(TOTAL(v.load_ms < 250) AS INTEGER) AS ld0, CAST(TOTAL(v.load_ms >= 250 AND v.load_ms < 500) AS INTEGER) AS ld1, ' +
+    'CAST(TOTAL(v.load_ms >= 500 AND v.load_ms < 1000) AS INTEGER) AS ld2, CAST(TOTAL(v.load_ms >= 1000 AND v.load_ms < 2500) AS INTEGER) AS ld3, ' +
+    'CAST(TOTAL(v.load_ms >= 2500) AS INTEGER) AS ld4, ' +
+    "CAST(TOTAL(v.err_sub = 'webgl') AS INTEGER) AS ew, CAST(TOTAL(v.err_sub IN ('script', 'reject')) AS INTEGER) AS es, CAST(TOTAL(v.err_sub = 'boot') AS INTEGER) AS eb " +
+    'FROM st_sessions s JOIN st_visits v ON v.sid = s.id WHERE s.start_s >= ?1 AND s.start_s < ?2 GROUP BY 1',
+    `SELECT ${scope.day} AS day, +s.k AS k, COUNT(*) AS n FROM st_sessions s WHERE s.start_s >= ?1 AND s.start_s < ?2 AND +s.k <> '' GROUP BY 1, 2`,
+    buildPerfFrom(`(${rollupSelect('r_build_day', scope)})`, ''));
+};
 // The closed part of a KPI answer, made and kept in kpi_cache by SQL (key ?5, rv ?6) unless
-// it is kept already, so that it never passes through the Worker: the groups, PC repeat map
-// and extras as one JSON object. Over the frozen days ?1..?2 (legacy) and the rolled days
-// ?3..?4 (?7..?9 for trend windows split at ?8).
-// (SQLite computes the values only for a row that passes the WHERE.)
-const keptBySql = (key, json) => `INSERT INTO kpi_cache (key, made, rows) SELECT ${key}, ?6, ${json} ` +
-  `WHERE NOT EXISTS (SELECT 1 FROM kpi_cache WHERE key = ${key})`;
-const closedPart = legacy => keptBySql('?5', 'json_object(' + GROUPS.map((name, i) => `'${name}', json((${CLOSED_GROUPS[legacy ? 1 : 0][i]}))`)
+// it is kept already or exceeds maxBytes (D1's 2 MB row limit), so that it never passes through
+// the Worker: LIMIT 1 prevents SQLite from pushing LENGTH() down and evaluating the aggregate twice.
+const keptBySql = (key, json, maxBytes = KEPT_SQL_MAX) =>
+  `INSERT INTO kpi_cache (key, made, rows) SELECT ${key}, ?6, val FROM (` +
+  `SELECT ${json} AS val WHERE NOT EXISTS (SELECT 1 FROM kpi_cache WHERE key = ${key}) LIMIT 1` +
+  `) WHERE LENGTH(CAST(val AS BLOB)) <= ${maxBytes}`;
+const closedPart = (legacy, maxBytes = KEPT_SQL_MAX) => keptBySql('?5', 'json_object(' + GROUPS.map((name, i) => `'${name}', json((${CLOSED_GROUPS[legacy ? 1 : 0][i]}))`)
   .concat(`'pc_games', json((${CLOSED_PC_GAMES}))`)
-  .concat(`'extras', json((SELECT json_object(${EXTRAS.map(k => `'${k}', json(${k})`).join(', ')}) FROM (${CLOSED_EXTRAS})))`).join(', ') + ')');
-const CLOSED_PARTS = [false, true].map(closedPart);
-// The closed part's extras (kept under ?3) and the facts' (the scope's [?1, ?2)).
-const mergedExtras = scope => "SELECT (SELECT rows -> '$.extras' FROM kpi_cache WHERE key = ?3) AS kept" +
-  (scope ? `, x.* FROM (${openExtras(scope)}) x` : '');
+  .concat(`'extras', json((SELECT json_object(${EXTRAS.map(k => `'${k}', json(${k})`).join(', ')}) FROM (${CLOSED_EXTRAS})))`).join(', ') + ')', maxBytes);
+const CLOSED_PARTS = [false, true].map(legacy => closedPart(legacy, KEPT_SQL_MAX));
+// The closed part's extras (kept under ?3) and the facts' (the scope's [?1, ?2), plus ?7..?8 for trend windows).
+const mergedExtras = (scope, trendScope) => "SELECT (SELECT rows -> '$.extras' FROM kpi_cache WHERE key = ?3) AS kept" +
+  (scope ? `, x.* FROM (${openExtras(scope, trendScope)}) x` : '');
 // The kept parts of an answer (their keys: the JSON array ?1).
 const KEPT_ONLY = 'SELECT key, rows FROM kpi_cache WHERE key IN (SELECT value FROM json_each(?1))';
 // Keeps parts made with rv ?1: n of them, each a key and its JSON text (?2, ?3, then ?4,
@@ -886,12 +901,14 @@ const arrays = result => JSON.parse(result.results[0].rows);
 // the Node host does), guards (the thresholds of GUARDS), exportLimits (smaller export
 // pages), for tests. The store's work is all in SQL on db; JavaScript folds one batch's
 // events and assembles small answers.
-export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0, guards = {}, exportLimits = {} } = {}) {
+export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0, guards = {}, exportLimits = {}, keptSqlMax = KEPT_SQL_MAX } = {}) {
   let ready = null, sweptMinute = -1, conf = null;
   const sql = text => db.prepare(text);
   // A statement with exactly as many values as it has parameters.
   const bound = (text, values) => sql(text).bind(...values.slice(0, slots(text)));
   const limits = { ...GUARDS, ...guards };
+  const sqlMax = Math.max(0, Math.floor(Number(keptSqlMax) || 0));
+  const closedParts = sqlMax === KEPT_SQL_MAX ? CLOSED_PARTS : [false, true].map(legacy => closedPart(legacy, sqlMax));
 
   /* ---------------------------------------------- usage and settings */
   // D1 usage of this instance, per UTC day, until it is flushed (at most once a minute).
@@ -1472,7 +1489,7 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
   // that a refresh, on any instance, sends kept text.
   async function kpis({ from, to }, now = Date.now()) {
     await ensure(now);
-    const { legacyUntil, rv } = conf;
+    const { legacyUntil, factsSince, rv } = conf;
     const legacy = legacyUntil && from <= legacyUntil ? [from, legacyUntil < to ? legacyUntil : to] : null;
     const { rolled, bounds, scope } = spans(from, to, now);
     const answerKey = partKeys(['kpis-answer', from, to], null, true, now, { raw: true }).open;
@@ -1480,26 +1497,55 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       const { found } = await lookup([answerKey], now);
       if (found.has(answerKey.key)) return new JsonText(withClock(found.get(answerKey.key), now));
     }
-    // One batch: the closed part, made and kept unless it is kept already; then the groups,
-    // PC repeat opens and extras of the whole answer. An empty range is '1'..'0'.
-    const daysCount = Math.round((Date.parse(to + 'T00:00:00Z') - Date.parse(from + 'T00:00:00Z')) / DAY_MS) + 1;
-    const hasTrend = daysCount >= 14;
-    const recFrom = hasTrend ? addDays(to, -6) : '1';
-    const priFrom = hasTrend ? (from > addDays(to, -27) ? from : addDays(to, -27)) : '1';
-    const closedWinFrom = hasTrend && rolled ? (priFrom > rolled[0] ? priFrom : rolled[0]) : '1';
-    const closedWinTo = hasTrend && rolled ? rolled[1] : '0';
-    const none = ['1', '0'], closedKey = legacy || rolled ? JSON.stringify(['kpis', from, to, legacy, rolled, rv]) : '', work = [];
-    if (closedKey) work.push(bound(CLOSED_PARTS[legacyUntil ? 1 : 0], [...(legacy || none), ...(rolled || none), closedKey, rv, closedWinFrom, recFrom, closedWinTo]));
-    const merged = mergedStatements(scope), at = work.length;
-    const values = [...(bounds || [0, 0]), closedKey, hasTrend ? priFrom : '1', recFrom, hasTrend ? to : '0'];
+    // Anchor the 7d-vs-21d trend window at `to` regardless of `from` (so Today/7d keep regressions
+    // visible right after a deploy), clamping the prior window honestly to available history.
+    const recFrom = addDays(to, -6), priTo = addDays(to, -7), rawPriFrom = addDays(to, -27);
+    const histFloor = legacyUntil ? addDays(legacyUntil, 1) : (factsSince && to >= factsSince ? factsSince : '');
+    const effPriFrom = histFloor && histFloor > rawPriFrom ? histFloor : rawPriFrom;
+    const priorDays = effPriFrom <= priTo ? Math.round((Date.parse(priTo + 'T00:00:00Z') - Date.parse(effPriFrom + 'T00:00:00Z')) / DAY_MS) + 1 : 0;
+    const hasTrend = priorDays >= 7;
+    const trendMeta = hasTrend ? { recentFrom: recFrom, recentTo: to, recentDays: 7, priorFrom: effPriFrom, priorTo: priTo, priorDays } : null;
+    const trendPeriod = hasTrend ? spans(effPriFrom, to, now) : null;
+    const trendRolled = trendPeriod?.rolled || null;
+    const closedWinFrom = trendRolled ? trendRolled[0] : '1';
+    const closedWinTo = trendRolled ? trendRolled[1] : '0';
+    const none = ['1', '0'];
+    const closedKey = legacy || rolled || trendRolled ? JSON.stringify(['kpis', from, to, legacy, rolled, trendRolled, rv]) : '';
+    const closedArgs = [...(legacy || none), ...(rolled || none), closedKey, rv, closedWinFrom, hasTrend ? recFrom : '1', closedWinTo];
+    const work = [];
+    if (closedKey) work.push(bound(closedParts[legacyUntil ? 1 : 0], closedArgs));
+    const trendScope = trendPeriod?.scope || null;
+    const merged = mergedStatements(scope, trendScope), at = work.length;
+    const values = [...(bounds || [0, 0]), closedKey, hasTrend ? effPriFrom : '1', hasTrend ? recFrom : '1', hasTrend ? to : '0', ...(trendPeriod?.bounds || [0, 0])];
     work.push(...merged.groups.map(text => bound(text, values)), bound(merged.pcRepeats, values), bound(merged.extras, values));
     const results = await run(work, now);
     const groups = Object.fromEntries(GROUPS.map((name, i) => [name, arrays(results[at + i])]));
-    const pcRepeats = new Map(arrays(results[at + GROUPS.length]));
+    let pcRepeats = new Map(arrays(results[at + GROUPS.length]));
     const row = results[at + GROUPS.length + 1].results[0], extras = [];
-    if (row.kept) extras.push(JSON.parse(row.kept));
+    if (row.kept) {
+      extras.push(JSON.parse(row.kept));
+    } else if (closedKey) {
+      // Oversized closed part (> keptSqlMax): skipped kpi_cache to stay under D1's 2 MB row limit.
+      // Run a direct uncached fallback batch (7 statements, total <= 15) so answers remain exact.
+      const fb = await run([
+        ...CLOSED_GROUPS[legacyUntil ? 1 : 0].map(text => bound(text, closedArgs)),
+        bound(directPcRepeats(scope), [...(bounds || [0, 0]), ...(rolled || none)]),
+        bound(CLOSED_EXTRAS, closedArgs)
+      ], now);
+      for (let i = 0; i < GROUPS.length; i++) {
+        const name = GROUPS[i], closedRows = arrays(fb[i]);
+        if (!groups[name].length) { groups[name] = closedRows; continue; }
+        if (!closedRows.length) continue;
+        const kLen = KPI[name].keys.length;
+        const flat = NESTED[name] ? flattenRows : rows => rows;
+        const mergedMap = sumRows([...flat(closedRows), ...flat(groups[name])], kLen);
+        groups[name] = [...mergedMap.values()].map(e => [...e.key, ...e.v]);
+      }
+      pcRepeats = new Map(arrays(fb[GROUPS.length]));
+      extras.push(extrasOf(fb[GROUPS.length + 1].results[0]));
+    }
     if (scope) extras.push(extrasOf(row));
-    const answer = assemble(from, to, groups, extras, pcRepeats, hasTrend);
+    const answer = assemble(from, to, groups, extras, pcRepeats, trendMeta);
     if (answerKey) {
       const text = JSON.stringify(answer);
       await keepParts([[answerKey, text]], now);
@@ -1512,14 +1558,18 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     }
     return answer;
   }
-  // The SQL of the merged groups/extras per open scope.
+  // The SQL of the merged groups/extras per open scope (and optional distinct trendScope).
   const mergedTexts = new Map();
-  function mergedStatements(scope) {
-    const key = scope ? scope.day : '';
+  function mergedStatements(scope, trendScope) {
+    const key = (scope ? scope.day : '') + '|' + (trendScope && trendScope !== scope ? trendScope.day : '');
     let texts = mergedTexts.get(key);
     if (!texts) {
       if (mergedTexts.size >= 8) mergedTexts.clear();
-      mergedTexts.set(key, texts = { groups: GROUPS.map(name => mergedGroup(name, scope)), pcRepeats: mergedPcRepeats(scope), extras: mergedExtras(scope) });
+      mergedTexts.set(key, texts = {
+        groups: GROUPS.map(name => mergedGroup(name, scope)),
+        pcRepeats: mergedPcRepeats(scope),
+        extras: mergedExtras(scope, trendScope)
+      });
     }
     return texts;
   }
@@ -1541,7 +1591,8 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
 
   // The answer from its groups (one row per key from SQL GROUP BY), its extras (the closed
   // part's and the open part's), and cross-session PC repeat opens per game.
-  function assemble(from, to, groups, parts, pcRepeats, hasTrend) {
+  function assemble(from, to, groups, parts, pcRepeats, trendMeta) {
+    const hasTrend = !!trendMeta;
     const dayRows = NESTED.days ? flattenRows(groups.days) : groups.days;
     const gameRows = NESTED.games ? flattenRows(groups.games) : groups.games;
     const levelRows = groups.levels, sourceRows = groups.sources, deviceRows = groups.devices;
@@ -1576,12 +1627,13 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
         b.opens += opens; b.ms += ms; b.b25 += b25;
         b.allOpens += allOpens; b.f0 += f0; b.fAll += fAll; b.loads += loads; b.loadMs += loadMs; b.errs += errs;
       }
-      for (const [day, opens, f0, fAll, f3, loads, loadMs, ilSlow, ilAll, et, ex, el, ld0 = 0, ld1 = 0, ld2 = 0, ld3 = 0, ld4 = 0] of extras.perfDays || []) {
+      for (const [day, opens, f0, fAll, f3, loads, loadMs, ilSlow, ilAll, et, ex, el, ld0 = 0, ld1 = 0, ld2 = 0, ld3 = 0, ld4 = 0, ew = 0, es = 0, eb = 0] of extras.perfDays || []) {
         let d = perfByDay.get(day);
         if (!d) perfByDay.set(day, d = { opens: 0, f0: 0, fAll: 0, f3: 0, loads: 0, loadMs: 0, ilSlow: 0, ilAll: 0,
-          et: 0, ex: 0, el: 0, ld: [0, 0, 0, 0, 0] });
+          et: 0, ex: 0, el: 0, ew: 0, es: 0, eb: 0, ld: [0, 0, 0, 0, 0] });
         d.opens += opens; d.f0 += f0; d.fAll += fAll; d.f3 += f3; d.loads += loads; d.loadMs += loadMs;
         d.ilSlow += ilSlow; d.ilAll += ilAll; d.et += et; d.ex += ex; d.el += el;
+        d.ew += ew; d.es += es; d.eb += eb;
         d.ld[0] += ld0; d.ld[1] += ld1; d.ld[2] += ld2; d.ld[3] += ld3; d.ld[4] += ld4;
       }
       for (const [day, k, n] of extras.builds || []) {
@@ -1673,16 +1725,30 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       const day = utcDay(t), v = byDay.get(day), p = perfByDay.get(day);
       daily.push({ day, sessions: v ? v[D.sessions] : 0, engagedMinutes: minutes(v ? v[D.engaged_ms] : 0), opens: v ? v[D.opens] : 0 });
       const dayP95 = p ? p95Load(p.ld) : { ms: null, open: false };
+      let dayCwv = null;
+      if (v) {
+        const dl = v[D.cwv_n], di = v[D.inp_n], dc = v[D.cls_n], df = v[D.fcp_n], dlt = v[D.light_sessions];
+        if (dl > 0 || di > 0 || dc > 0 || df > 0 || dlt > 0) {
+          dayCwv = {
+            lcpSamples: dl, avgLcpMs: dl > 0 ? Math.round(v[D.lcp_sum] / dl) : null, lcpGoodShare: ratio(v[D.lcp_good], dl),
+            inpSamples: di, avgInpMs: di > 0 ? Math.round(v[D.inp_sum] / di) : null, inpGoodShare: ratio(v[D.inp_good], di),
+            clsSamples: dc, avgCls: dc > 0 ? round(v[D.cls_sum] / (dc * 1000), 3) : null, clsGoodShare: ratio(v[D.cls_good], dc),
+            fcpSamples: df, avgFcpMs: df > 0 ? Math.round(v[D.fcp_sum] / df) : null, lightSessions: dlt
+          };
+        }
+      }
       perfDaily.push(p ? {
         day, opens: p.opens, smoothShare: ratio(p.f0, p.fAll), stallShare: ratio(p.f3, p.fAll), frames: p.fAll,
         avgLoadMs: p.loads ? Math.round(p.loadMs / p.loads) : null, loads: p.loads,
         loadBuckets: p.ld, p95LoadMs: dayP95.ms, p95LoadOpen: dayP95.open,
         slowInputShare: ratio(p.ilSlow, p.ilAll),
-        errors: { t: p.et, x: p.ex, l: p.el }, build: topBuild(buildsByDay.get(day))
+        errors: { t: p.et, x: p.ex, l: p.el }, errorSubs: { webgl: p.ew, script: p.es, boot: p.eb },
+        cwv: dayCwv, build: topBuild(buildsByDay.get(day))
       } : {
         day, opens: 0, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0,
         loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, p95LoadOpen: false, slowInputShare: null,
-        errors: { t: 0, x: 0, l: 0 }, build: topBuild(buildsByDay.get(day))
+        errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 },
+        cwv: dayCwv, build: topBuild(buildsByDay.get(day))
       });
     }
     const modes = [];
@@ -1697,6 +1763,17 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
       loads: b.loads, avgLoadMs: b.loads ? Math.round(b.loadMs / b.loads) : null,
       errors: b.errs, failRate: ratio(b.errs, b.allOpens)
     });
+    let trendWindow = null;
+    if (trendMeta) {
+      const allR = blankWin(), allP = blankWin();
+      const addWin = (dst, src) => {
+        dst.opens += src.opens; dst.ms += src.ms; dst.b25 += src.b25;
+        dst.allOpens += src.allOpens; dst.f0 += src.f0; dst.fAll += src.fAll;
+        dst.loads += src.loads; dst.loadMs += src.loadMs; dst.errs += src.errs;
+      };
+      for (const w of winBySlug.values()) { addWin(allR, w.r); addWin(allP, w.p); }
+      trendWindow = { ...trendMeta, fleet: { recent: winStat(allR), prior: winStat(allP) } };
+    }
     const sortedGameRows = gameRows.length > 1 ? gameRows.slice().sort((a, b) => natural(a[0], b[0])) : gameRows;
     const fleetLoadBuckets = [0, 0, 0, 0, 0], games = new Array(sortedGameRows.length);
     for (let gi = 0; gi < sortedGameRows.length; gi++) {
@@ -1823,7 +1900,7 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     // The clock goes last, when the answer is sent (withClock).
     return {
       v: 1, range: { from, to, days: daily.length, legacyUntil: conf.legacyUntil, factsSince: conf.factsSince },
-      minSessions: MIN_SESSIONS, totals, portalVitals, loadBuckets: fleetLoadBuckets, p95LoadMs: fleetP95.ms, p95LoadOpen: fleetP95.open,
+      minSessions: MIN_SESSIONS, totals, portalVitals, trendWindow, loadBuckets: fleetLoadBuckets, p95LoadMs: fleetP95.ms, p95LoadOpen: fleetP95.open,
       daily, perfDaily, builds, games, levels, sources, devices, modes, quality
     };
   }
@@ -1904,7 +1981,7 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
   // What the admin views and the export pages (admin.mjs, export.mjs) use of the store.
   const ctx = {
     sql, bound, run, ensure, spans, wide, partKeys, lookup, keepParts, clock, keptHere: keptPart,
-    conf: () => conf, bounds: day => dayBounds(conf.tz, day),
+    keptSqlMax: sqlMax, conf: () => conf, bounds: day => dayBounds(conf.tz, day),
     // What follows statements that raise rv and forget every kept part, once they ran.
     renewed: () => { kept.clear(); conf.at = -Infinity; }
   };

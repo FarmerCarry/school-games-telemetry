@@ -648,16 +648,24 @@ Conventions:
     "fcpSamples": 2240, "avgFcpMs": 710,       // fcpSamples counted independently of LCP samples (r_day.fcp_n)
     "lightModeShare": 0.19, "lightSessions": 486
   },
+  "trendWindow": {                             // 7d-vs-prior comparison window anchored at `to` (even on Today/7d; null if <7 prior days)
+    "recentFrom": "2026-11-18", "recentTo": "2026-11-24", "recentDays": 7,
+    "priorFrom": "2026-10-28", "priorTo": "2026-11-17", "priorDays": 21,
+    "fleet": { "recent": { ... }, "prior": { ... } }
+  },
   "loadBuckets": [210, 840, 2610, 2490, 145],  // fleet load histogram (<250..>=2500 ms)
   "p95LoadMs": 2380, "p95LoadOpen": false,     // 2500 + p95LoadOpen: true when p95 lands in >=2500 ms
   "daily": [                                   // every day of the range, oldest first
     { "day": "2026-11-23", "sessions": 120, "engagedMinutes": 1117.5, "opens": 320 },
     { "day": "2026-11-24", "sessions": 1, "engagedMinutes": 3.2, "opens": 1 }
   ],
-  "perfDaily": [                               // per-day fleet health & dominant deploy build (from r_build_day)
+  "perfDaily": [                               // per-day fleet health, error subcategories, portal CWV & dominant deploy build
     { "day": "2026-11-23", "opens": 320, "smoothShare": 0.9312, "stallShare": 0.001, "frames": 3102400,
       "avgLoadMs": 910, "loads": 315, "loadBuckets": [12, 44, 132, 120, 7], "p95LoadMs": 2310, "p95LoadOpen": false,
-      "slowInputShare": 0.038, "errors": { "t": 1, "x": 1, "l": 0 }, "build": "5c18c6d2d1c052ad" }
+      "slowInputShare": 0.038, "errors": { "t": 1, "x": 1, "l": 0 }, "errorSubs": { "webgl": 0, "script": 1, "boot": 0 },
+      "cwv": { "lcpSamples": 98, "avgLcpMs": 1650, "lcpGoodShare": 0.8571, "inpSamples": 86, "avgInpMs": 110, "inpGoodShare": 0.8953,
+        "clsSamples": 98, "avgCls": 0.031, "clsGoodShare": 1, "fcpSamples": 98, "avgFcpMs": 702, "lightSessions": 14 }, // or null
+      "build": "5c18c6d2d1c052ad" }
   ],
   "builds": [                                  // up to 8 deploys from r_build_day + releases, newest-first by wire and global first-seen time
     { "build": "5c18c6d2d1c052ad", "wire": 3,
@@ -805,10 +813,13 @@ Anything else is `400 {"error": "<field>"}`; another media type `415`.
   (two). Keeping more is refused with `400 {"error": "storage"}` when the database,
   growing in proportion, would pass the storage guard.
 
-#### `GET /v1/admin/game?slug&from&to`
+#### `GET /v1/admin/game?slug&from&to[&by=device]`
 
 One game's page. `stats`, `flowsIn` and `flowsOut` cover the rolled days only (up to
-last night); `daily` and `perfDaily` also cover today.
+last night); `daily` and `perfDaily` also cover today. With `by=device`, returns an
+on-demand per-device & Light Mode performance breakdown over raw session facts clamped to
+at most the latest 30 days of the requested period (`devicesRange: { from, to, days, clamped }`
+or `null` when facts are outside retention; `devices: { cores, memory, screen, lightMode }`).
 
 ```jsonc
 { "v": 1, "slug": "bubble-bop", "range": { "from": "2026-09-28", "to": "2026-10-27", "days": 30 },
@@ -817,7 +828,7 @@ last night); `daily` and `perfDaily` also cover today.
   "daily": [ { "day": "2026-09-28", "minutes": 21.1, "opens": 13 } ],   // every day of the period
   "perfDaily": [ { "day": "2026-09-28", "opens": 13, "smoothShare": 0.931, "stallShare": 0.001, "frames": 118400,
     "avgLoadMs": 680, "loads": 13, "loadBuckets": [1, 4, 6, 2, 0], "p95LoadMs": 2012, "p95LoadOpen": false,
-    "slowInputShare": 0.032, "errors": { "t": 0, "x": 0, "l": 0 } } ],
+    "errors": { "t": 0, "x": 0, "l": 0 }, "errorSubs": { "webgl": 0, "script": 0, "boot": 0 } } ],
   "stats": { "columns": ["metric", "k1", "k2", "n", "w", "l", "q", "ms", "win_ms", "hits", "misses", "rt_sum", "rt_n", "inputs", "gap_sum", "gap_n"],
     "rows": [["fatigue", "0", "", 479, 364, 80, 35, 11041230, 0, 12303, 3065, 8208490, 11083, 13905, 0, 0]] },   // this game's r_stat rows
   "flowsIn": [ { "from": "", "n": 76 }, { "from": "rail-rush", "n": 10 } ],   // the game before it ('': it came first)

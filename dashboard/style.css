@@ -707,6 +707,66 @@ table.data .time, table.data .build { font-variant-numeric: tabular-nums; }
 table.dictionary .dict-meaning { min-width: 16em; }
 table.dictionary .dict-name { white-space: nowrap; }
 
+/* ---- Active Alerts strip, clickable bar/insight drilldowns, game callout & device drawer --------- */
+.alerts-strip {
+  margin-top: 0;
+  margin-bottom: 18px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-inline-start: 4px solid var(--warning);
+}
+.alerts-strip.has-crit { border-inline-start-color: var(--critical); }
+.alerts-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.alerts-head-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.alerts-title { margin: 0; font-size: 15px; font-weight: 600; }
+.alerts-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.alerts-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.alert-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--grid);
+  font-size: 13.5px;
+}
+.alert-row.is-critical { border-color: color-mix(in srgb, var(--critical) 32%, var(--grid)); }
+.alert-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.alert-cat {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.alert-msg { min-width: 0; overflow-wrap: anywhere; }
+.alert-link { font-size: 13px; font-weight: 500; white-space: nowrap; }
+.alerts-foot { margin-top: 8px; }
+
+.bars a.bar-link { cursor: pointer; text-decoration: none; }
+.bars a.bar-link:hover .bar-label, .bars a.bar-link:focus .bar-label { text-decoration: underline; fill: var(--accent); }
+.bars a.bar-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.insight-link { font-size: 12.5px; font-weight: 500; margin-inline-start: 4px; white-space: nowrap; }
+.card-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+
+.game-reg-banner { flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 12px; }
+.game-reg-items { margin: 0; padding-inline-start: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 13.5px; }
+
+.game-dev-card { margin-top: 14px; }
+.game-dev-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.game-dev-head .card-title { margin: 0; }
+.game-dev-body { margin-top: 12px; }
+.game-dev-grid { margin-top: 8px; }
+.game-dev-panel .panel-title { margin: 0 0 8px; font-size: 14px; }
+table.game-dev-table th, table.game-dev-table td { padding: 6px 8px; font-size: 13px; }
+
 /* ---- small screens --------------------------------------------------------------------------------- */
 @media (max-width: 879px) {
   .filters { position: static; }
@@ -733,6 +793,8 @@ table.dictionary .dict-name { white-space: nowrap; }
   .tile-number { font-size: 26px; }
   .tiles > .tile:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .insight { font-size: 14.5px; }
+  .alert-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .alert-badges { grid-column: 1 / -1; }
   .signin { padding: 24px 0; }
   .signin-card { padding: 20px; }
   .diff-head { display: none; }
@@ -741,19 +803,19 @@ table.dictionary .dict-name { white-space: nowrap; }
   .diff-game, .diff-bar { grid-column: 1 / -1; }
   .diff-cell { display: flex; flex-direction: column; gap: 2px; }
   .verdict { font-size: 12.5px; }
-  table.health thead, table.scorecard thead, table.deploys thead, table.duo-table thead, table.pcs thead, table.drill-table thead { display: none; }
-  table.health, table.health tbody, table.health tr, table.scorecard, table.scorecard tbody, table.scorecard tr, table.deploys, table.deploys tbody, table.deploys tr, table.duo-table, table.duo-table tbody, table.duo-table tr, table.pcs, table.pcs tbody, table.pcs tr, table.drill-table, table.drill-table tbody, table.drill-table tr { display: block; }
-  table.health tr, table.scorecard tr, table.deploys tr, table.duo-table tr, table.pcs tr, table.drill-table tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 12px; padding: 10px 0; border-bottom: 1px solid var(--grid); }
+  table.health thead, table.scorecard thead, table.deploys thead, table.duo-table thead, table.pcs thead, table.drill-table thead, table.game-dev-table thead { display: none; }
+  table.health, table.health tbody, table.health tr, table.scorecard, table.scorecard tbody, table.scorecard tr, table.deploys, table.deploys tbody, table.deploys tr, table.duo-table, table.duo-table tbody, table.duo-table tr, table.pcs, table.pcs tbody, table.pcs tr, table.drill-table, table.drill-table tbody, table.drill-table tr, table.game-dev-table, table.game-dev-table tbody, table.game-dev-table tr { display: block; }
+  table.health tr, table.scorecard tr, table.deploys tr, table.duo-table tr, table.pcs tr, table.drill-table tr, table.game-dev-table tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 12px; padding: 10px 0; border-bottom: 1px solid var(--grid); }
   table.deploys tr.deploy-drill-row { display: block; padding: 0; }
   table.deploys tr.deploy-drill-row > td { display: block; padding: 10px; }
-  table.health th, table.health td, table.scorecard th, table.scorecard td, table.deploys th, table.deploys td, table.duo-table th, table.duo-table td, table.pcs th, table.pcs td, table.drill-table th, table.drill-table td { border: 0; padding: 2px 0; }
-  table.health th[scope="row"], table.health td.flags, table.scorecard th[scope="row"], table.scorecard td.flags, table.deploys th[scope="row"], table.deploys td.deploy-status-cell, table.duo-table th[scope="row"], table.pcs th[scope="row"], table.pcs td.flags, table.drill-table th[scope="row"], table.drill-table td.deploy-status-cell { grid-column: 1 / -1; }
-  table.health td.num, table.scorecard td.num, table.deploys td.num, table.duo-table td.num, table.pcs td.num, table.drill-table td.num { text-align: start; padding-top: 4px; white-space: normal; }
+  table.health th, table.health td, table.scorecard th, table.scorecard td, table.deploys th, table.deploys td, table.duo-table th, table.duo-table td, table.pcs th, table.pcs td, table.drill-table th, table.drill-table td, table.game-dev-table th, table.game-dev-table td { border: 0; padding: 2px 0; }
+  table.health th[scope="row"], table.health td.flags, table.scorecard th[scope="row"], table.scorecard td.flags, table.deploys th[scope="row"], table.deploys td.deploy-status-cell, table.duo-table th[scope="row"], table.pcs th[scope="row"], table.pcs td.flags, table.drill-table th[scope="row"], table.drill-table td.deploy-status-cell, table.game-dev-table th[scope="row"] { grid-column: 1 / -1; }
+  table.health td.num, table.scorecard td.num, table.deploys td.num, table.duo-table td.num, table.pcs td.num, table.drill-table td.num, table.game-dev-table td.num { text-align: start; padding-top: 4px; white-space: normal; }
   table.health td.num .err-chips, table.scorecard td.num .err-chips, table.drill-table td.num .err-chips { justify-content: flex-start; }
   .engine-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cwv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
   .tiles-health { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  table.health td.num::before, table.scorecard td.num::before, table.deploys td.num::before, table.duo-table td.num::before, table.pcs td.num::before, table.pcs td[data-label]::before, table.drill-table td.num::before { content: attr(data-label); display: block; font-weight: 400; color: var(--ink-2); font-size: 12px; }
+  table.health td.num::before, table.scorecard td.num::before, table.deploys td.num::before, table.duo-table td.num::before, table.pcs td.num::before, table.pcs td[data-label]::before, table.drill-table td.num::before, table.game-dev-table td.num::before { content: attr(data-label); display: block; font-weight: 400; color: var(--ink-2); font-size: 12px; }
   table.dictionary thead { display: none; }
   table.dictionary, table.dictionary tbody, table.dictionary tr, table.dictionary th, table.dictionary td { display: block; }
   table.dictionary tr { padding: 10px 0; border-bottom: 1px solid var(--grid); }
