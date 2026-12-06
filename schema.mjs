@@ -65,6 +65,7 @@ const GAMES = new Set(GAME_SLUGS);
 export const isGameSlug = v => GAMES.has(v);
 // Round ids follow the v1 rules: from the game's own list, never typed text or a code.
 export const isId = v => typeof v === 'string' && ID.test(v) && !/[0-9]{3}/.test(v) && !reserved(v);
+export const isBuild = v => typeof v === 'string' && VERSION.test(v);
 const isHex = (v, n) => typeof v === 'string' && v.length === n && /^[0-9a-f]+$/.test(v);
 
 // Field validators return the cleaned value, or undefined when the field is malformed.

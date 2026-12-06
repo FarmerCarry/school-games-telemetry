@@ -308,7 +308,7 @@ test('the usage meter adds up every result\'s rows and writes them at most once 
 // milestone 2 did: an index on their day would cost every v2 batch a row written); kpi_cache when a roll
 // forgets its old parts.
 const SCANS = [[/FROM st_pcs WHERE last_s >= /, 'st_pcs'], [/^DELETE FROM st_pcs WHERE last_s /, 'st_pcs'], [/^DELETE FROM batches WHERE day < /, 'batches'],
-  [/^DELETE FROM kpi_cache WHERE made /, 'kpi_cache']];
+  [/^DELETE FROM kpi_cache\b/, 'kpi_cache']];
 
 test('every write, pre-read, roll, admin read and purge finds its rows by key: none scans a fact or rollup table', async () => {
   const db = openDatabase(':memory:'), seen = new Map();
@@ -339,8 +339,12 @@ test('every write, pre-read, roll, admin read and purge finds its rows by key: n
   await store.kpis({ from: '2026-10-18', to: '2026-10-21' }, night + 4 * MIN);
   await store.settings(night + 4 * MIN);
   await store.purge(night + 5 * MIN);
-  // The research reads (rolled and open days), every export file (its first page and a later one), the recount, and the upgrade's clearing.
+  // The research reads (rolled and open days), build drilldown, releases, every export file, the recount, and the upgrade's clearing.
   const q = { from: '2026-10-18', to: '2026-10-21' }, at = night + 6 * MIN;
+  await store.upsertRelease({ k: fixture.k, commitSha: 'abcdef1234567', ref: 'main', title: 'Test deploy', deployedAt: R0, gamesAdded: ['road-hopper'], prUrl: 'https://github.com/FarmerCarry/school-games/pull/1' }, at);
+  await store.releases(at);
+  await store.build({ k: fixture.k, compare: null, ...q }, at);
+  await store.build({ k: fixture.k, compare: 'src', ...q }, at);
   await store.game({ slug: 'road-hopper', ...q }, at);
   await store.game({ slug: 'road-hopper', from: '2026-10-12', to: '2026-10-21' }, at);
   for (const slug of [null, 'road-hopper']) await store.stats({ ...q, metrics: ['sesslen', 'flow'], slug }, at);
@@ -352,6 +356,7 @@ test('every write, pre-read, roll, admin read and purge finds its rows by key: n
   assert.deepEqual((await openStore(db).rollupStep(at + MIN)).cleared, ['2026-10-19', '2026-10-20']);
   await store.rebuild(at + 2 * MIN);
   const r_stat_reads = new Set();
+  let checkedBuildFirstIdx = false;
   for (const [text, params] of seen) {
     if (!/^(?:SELECT|INSERT|UPDATE|DELETE|WITH)/.test(text) || /sqlite_master/.test(text)) continue;
     const plan = db.sqlite.prepare('EXPLAIN QUERY PLAN ' + text).all(...params).map(row => row.detail);
@@ -365,22 +370,32 @@ test('every write, pre-read, roll, admin read and purge finds its rows by key: n
       assert.ok(plan.some(step => /^SEARCH x USING PRIMARY KEY \(day=\? AND a=\? AND metric=\? AND slug=\?/.test(step)), text.slice(0, 120) + '\n' + plan.join('\n'));
       r_stat_reads.add(/metric = 'flow' AND x\.slug = f\.slug/.test(text) ? 'flow' : 'sesslen');
     }
+    // Global first_start_s uses O(log N) covering indexes r_build_day_k and st_sessions_k (zero table scans).
+    if (/FROM r_build_day b2 WHERE b2\.k = g\.k/.test(text)) {
+      assert.ok(plan.some(step => /SEARCH b2 USING COVERING INDEX r_build_day_k/.test(step)), text.slice(0, 120) + '\n' + plan.join('\n'));
+      assert.ok(plan.some(step => /SEARCH s2 USING COVERING INDEX st_sessions_k/.test(step)), text.slice(0, 120) + '\n' + plan.join('\n'));
+      checkedBuildFirstIdx = true;
+    }
     // Sessions are found by their start.
     if (/FROM st_sessions s/.test(text) && /start_s >= \?1/.test(text)) {
       assert.ok(plan.some(step => /SEARCH s USING (?:COVERING )?INDEX st_sessions_time/.test(step)), text.slice(0, 120) + '\n' + plan.join('\n'));
     }
   }
   assert.deepEqual([...r_stat_reads].sort(), ['flow', 'sesslen']);
+  assert.ok(checkedBuildFirstIdx, 'verified covering index seeks on r_build_day_k and st_sessions_k');
   // Every kind of write and pre-read was checked.
   for (const statement of ['INSERT INTO st_sessions', 'INSERT INTO st_visits', 'INSERT INTO st_rounds', 'INSERT INTO st_pcs',
     'INSERT OR IGNORE INTO st_marks', 'UPDATE roll_days SET', 'UPDATE settings SET', 'INSERT INTO live', 'DELETE FROM live', 'INSERT INTO batches',
-    'INSERT INTO usage', 'SELECT s.id, s.start_s,', 'INSERT INTO r_stat', 'DELETE FROM r_day', 'INSERT INTO roll_days',
+    'INSERT INTO usage', 'SELECT s.id, s.start_s,', 'INSERT INTO r_stat', 'INSERT INTO r_build_day', 'INSERT INTO r_build_game_day',
+    'DELETE FROM r_day', 'INSERT INTO roll_days',
     'INSERT INTO kpi_cache (key, made, rows) SELECT ?5', "SELECT (SELECT rows -> '$.extras' FROM kpi_cache",
     'SELECT key, rows FROM kpi_cache', 'DELETE FROM st_rounds', 'DELETE FROM r_stat WHERE day = ?1 AND (', 'UPDATE roll_days SET rows',
-    // The research reads: a game, r_stat and the PCs.
+    // The research reads: a game, r_stat, PCs, build drilldown, and releases.
     "INSERT INTO kpi_cache (key, made, rows) SELECT ?5, ?6, json_object('days'", "SELECT json_object('days'",
     'INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, (SELECT json_group_array(json_array(metric, slug', 'SELECT x.p AS p', 'SELECT p, z, k',
-    'SELECT k FROM st_pcs',
+    'SELECT k FROM st_pcs', 'SELECT json_group_array(json_array(k, wire',
+    "INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, json_object('summary'", "SELECT json_object('summary'",
+    'INSERT INTO releases', 'SELECT k, commit_sha',
     // Export pages of every file.
     ...["SELECT IFNULL(s.s, '') || ',' || IFNULL(s.p", "SELECT IFNULL(s.s, '') || ',' || IFNULL(v.n", "SELECT IFNULL(s.s, '') || ',' || IFNULL(r.n",
       "SELECT IFNULL(s.s, '') || ',' || IFNULL(date(", "SELECT IFNULL(x.day", 'WITH d AS (SELECT p, sessions'].map(text => 'WITH page AS MATERIALIZED (' + text),

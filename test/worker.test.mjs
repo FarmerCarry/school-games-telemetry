@@ -425,6 +425,8 @@ test('every invocation stays inside D1\'s free limits: the upgrade alone (503), 
   const research = [['game', '/v1/admin/game?slug=game-0&' + period],
     ['stats', '/v1/admin/stats?metrics=hour,sesslen,games,visitlen,flow,persist,fatigue,tier&' + period],
     ['stats of a game', '/v1/admin/stats?metrics=persist,fatigue&slug=game-0&' + period], ['pcs', '/v1/admin/pcs?' + period],
+    ['build', '/v1/admin/build?k=5c18c6d2d1c052ad&' + period],
+    ['build compare', '/v1/admin/build?k=5c18c6d2d1c052ad&compare=src&' + period],
     ...['sessions', 'visits', 'rounds', 'events', 'daily_games', 'pcs'].map(file => ['export ' + file, `/v1/admin/export?file=${file}&` + period])];
   let instance = 0;
   const fresh = () => { const env = { ...next, RATE_PER_MIN: String(700 + ++instance) }; return [env, counted(env)]; };
@@ -432,6 +434,8 @@ test('every invocation stays inside D1\'s free limits: the upgrade alone (503), 
     headers: { Authorization: 'Bearer ' + TOKEN, ...(body ? { 'Content-Type': 'application/json' } : {}) } });
   for (const [label, work, limit, sql] of [['kpis', () => admin(next, '/v1/admin/kpis?from=2026-07-23&to=2026-10-20'), 20, /FROM agg_days.*FROM r_day/],
     ['live', () => admin(next, '/v1/admin/live'), 20], ['settings', () => admin(next, '/v1/admin/settings'), 20], ['settings POST', setZone, 20],
+    ['releases GET', () => admin(next, '/v1/admin/releases'), 20],
+    ['releases POST', action('POST', '/v1/admin/releases', { k: '5c18c6d2d1c052ad', commitSha: 'abcdef1234567', ref: 'main', title: 'Deploy', gamesAdded: ['road-hopper'] }), 20],
     ...research.map(([name, pathname]) => [name, async () => { const [env, measure] = fresh(); const counts = await measure(() => admin(env, pathname)); return counts; }, 20]),
     ['recount', action('POST', '/v1/admin/rebuild', {}), 20],
     ['5-minute cron', () => scheduled(next, '*/5 * * * *'), 35, /^DELETE FROM r_stat WHERE day/], ['purge', () => scheduled(next, '23 3 * * *'), 25]]) {
@@ -757,7 +761,8 @@ test('the CPU each admin answer and export page spends in JavaScript (outside SQ
   const work = {
     kpis: q => store.kpis(q, now), game: q => store.game({ ...q, slug: 'road-hopper' }, now),
     stats: q => store.stats({ ...q, metrics: ['fatigue', 'persist', 'flow'], slug: null }, now),
-    pcs: q => store.pcs(q, now), live: () => store.live(now), settings: () => store.settings(now),
+    pcs: q => store.pcs(q, now), build: q => store.build({ ...q, k: '5c18c6d2d1c052ad' }, now),
+    live: () => store.live(now), settings: () => store.settings(now),
     'export rounds': q => store.exportPage({ file: 'rounds', ...q }, now), 'export sessions': q => store.exportPage({ file: 'sessions', ...q }, now),
     'export daily_games': q => store.exportPage({ file: 'daily_games', ...q }, now)
   };
@@ -779,7 +784,7 @@ test('the CPU each admin answer and export page spends in JavaScript (outside SQ
   }
   // The KPI answer comes from SQL about once, and no part of an answer goes back to D1 through the Worker.
   for (const name of ['kpis']) assert.ok(ratios[name] < 1.5, `${name}: ${ratios[name].toFixed(2)} times its answer through the binding`);
-  for (const name of ['game', 'stats']) assert.ok(back[name] < 0.25, `${name}: ${back[name].toFixed(2)} times its answer sent back to D1`);
+  for (const name of ['game', 'stats', 'build']) assert.ok(back[name] < 0.25, `${name}: ${back[name].toFixed(2)} times its answer sent back to D1`);
   // Cold uncached kpis now assembles all 64 visible catalog games (~312 levels, ~180 KB JSON);
   // keep it strictly below Cloudflare Workers' 10 ms free-tier CPU ceiling.
   const limit = name => name === 'kpis' ? 8 : name.startsWith('export') ? 3 : 5;

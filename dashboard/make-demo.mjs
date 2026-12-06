@@ -7,10 +7,11 @@
  * simulate.mjs's school (wire version 3, anonymous play, Asia/Riyadh) plays 90 days into
  * a database in memory, the store rolls each night up as the cron would, and the real
  * Node server (app.mjs) answers every request the dashboard makes in demo mode: the KPIs
- * and the research metrics for each period, "playing now", the settings, the PCs, six
- * games' pages and one morning of each research file. The files are those answers,
- * unchanged, so they always have the server's exact shapes; the clock is pinned (NOW),
- * so the same code always writes the same files. Nothing here is real.
+ * and the research metrics for each period, "playing now", the settings, the PCs, three
+ * seeded release provenance records and their per-build drilldowns, six games' pages and
+ * one morning of each research file. The files are those answers, unchanged, so they always
+ * have the server's exact shapes; the clock is pinned (NOW), so the same code always writes
+ * the same files. Nothing here is real.
  * (A development script: .assetsignore keeps it out of the deployed files.)
  */
 import fs from 'node:fs';
@@ -33,6 +34,29 @@ const DDA_GAMES = ['bubble-bop', 'dino-3d', 'road-hopper'];
 const TOKEN = 'demo-admin-token-0123456789';
 const DAY_MS = 86400000;
 const addDays = (day, n) => new Date(Date.parse(day + 'T00:00:00Z') + n * DAY_MS).toISOString().slice(0, 10);
+
+// Synthetic release provenance for the three v3 builds simulated by simulate.mjs
+// (baseline -> regressed deploy 16d before today -> recovery deploy 5d before today).
+const DEMO_RELEASES = [
+  {
+    k: '2a94e7c10b3f8d62', daysAgo: 89, hourUtc: '04:15:00Z',
+    commitSha: '9fcbd3069ed795894b21a0e8c3d7f512a6b48e01', ref: 'main',
+    title: 'Two-tier portal thumbs and offline cache baseline',
+    gamesAdded: [], prUrl: 'https://github.com/FarmerCarry/school-games/pull/108'
+  },
+  {
+    k: '3f71b40a9e2d6c15', daysAgo: 16, hourUtc: '04:10:00Z',
+    commitSha: '77a774f82c19e6b3d4a509f1c8e2b73a5d104f29', ref: 'main',
+    title: 'Add Free Kick and Penalty Cup with dynamic 3D lighting',
+    gamesAdded: ['free-kick', 'penalty-cup'], prUrl: 'https://github.com/FarmerCarry/school-games/pull/111'
+  },
+  {
+    k: '5c18c6d2d1c052ad', daysAgo: 5, hourUtc: '04:10:00Z',
+    commitSha: 'c895249e17b3a4f602d8e5c914a7b0f3e628d105', ref: 'main',
+    title: 'Perf: tree-shake Three.js and stream offline SW cache',
+    gamesAdded: [], prUrl: 'https://github.com/FarmerCarry/school-games/pull/113'
+  }
+];
 
 // The sample: { 'kpis-30.json': text, ..., 'export-rounds.csv': text }. The JSON
 // files are the answers as the server wrote them; each export file is the lines of its
@@ -57,16 +81,28 @@ export async function makeDemo({ now = NOW, days = OPTIONS.days, sessions = OPTI
   const out = {};
   try {
     const base = 'http://127.0.0.1:' + (await app.listen(0, '127.0.0.1')).port;
-    const fetchOk = async route => {
-      const res = await fetch(base + route, { headers: { Authorization: 'Bearer ' + TOKEN } });
+    const fetchOk = async (route, init = {}) => {
+      const headers = { Authorization: 'Bearer ' + TOKEN, ...(init.headers || {}) };
+      const res = await fetch(base + route, { ...init, headers });
       if (res.status !== 200) throw new Error(route + ': ' + res.status + ' ' + await res.text());
       return res;
     };
+    const postJson = async (route, body) => (await fetchOk(route, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    })).json();
     const get = async (file, route) => {
       const text = await (await fetchOk(route)).text();
       out[file] = text.endsWith('\n') ? text : text + '\n';
       return JSON.parse(text);
     };
+    for (const rel of DEMO_RELEASES) {
+      const offset = Math.min(Math.max(0, days - 1), rel.daysAgo);
+      const deployedAt = Math.floor(Date.parse(addDays(today, -offset) + 'T' + rel.hourUtc) / 1000);
+      await postJson('/v1/admin/releases', {
+        k: rel.k, commitSha: rel.commitSha, ref: rel.ref, title: rel.title,
+        deployedAt, gamesAdded: rel.gamesAdded, prUrl: rel.prUrl
+      });
+    }
     const span = period => ({ from: addDays(today, 1 - period), to: today });
     const q = (period, extra = '') => `from=${span(period).from}&to=${span(period).to}${extra}`;
     // The settings first: the page reads them before anything else.
@@ -79,6 +115,9 @@ export async function makeDemo({ now = NOW, days = OPTIONS.days, sessions = OPTI
       await get(`stats-${period}.json`, '/v1/admin/stats?' + q(period, '&metrics=' + METRICS.join(',')));
     }
     await get('pcs-30.json', '/v1/admin/pcs?' + q(30));
+    for (const rel of DEMO_RELEASES) {
+      await get(`build-${rel.k.slice(0, 7)}.json`, `/v1/admin/build?k=${encodeURIComponent(rel.k)}&` + q(30));
+    }
     const others = kpis30.games.filter(g => !DDA_GAMES.includes(g.slug)).sort((a, b) => b.opens - a.opens || (a.slug < b.slug ? -1 : 1));
     for (const slug of [...DDA_GAMES, ...others.slice(0, 3).map(g => g.slug)]) await get(`game-${slug}.json`, `/v1/admin/game?slug=${slug}&` + q(30));
     // Today's play so far in each research file, every page of it.

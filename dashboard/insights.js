@@ -579,6 +579,7 @@
     const samples = pv ? num(pv.samples) || 0 : 0;
     const inpSamples = pv && num(pv.inpSamples) !== null ? num(pv.inpSamples) : null;
     const clsSamples = pv && num(pv.clsSamples) !== null ? num(pv.clsSamples) : null;
+    const fcpSamples = pv && num(pv.fcpSamples) !== null ? num(pv.fcpSamples) : null;
     const rate = (v, good, poor) => v === null ? null : v <= good ? 'good' : v <= poor ? 'warn' : 'poor';
     const shareRating = (goodShare, poorShare, avgVal, goodMax, warnMax) => {
       if (typeof goodShare === 'number' && typeof poorShare === 'number') {
@@ -598,17 +599,41 @@
     const clsPoorShare = pv ? num(pv.clsPoorShare) : null;
     const lightModeShare = pv ? num(pv.lightModeShare) : null;
     const lightSessions = pv ? num(pv.lightSessions) || 0 : 0;
-    const hasAny = samples > 0 || (inpSamples || 0) > 0 || (clsSamples || 0) > 0 ||
+    const hasAny = samples > 0 || (inpSamples || 0) > 0 || (clsSamples || 0) > 0 || (fcpSamples || 0) > 0 ||
       avgLcpMs !== null || avgInpMs !== null || avgCls !== null || avgFcpMs !== null ||
       lightSessions > 0 || lightModeShare !== null;
     return {
-      samples, inpSamples, clsSamples, hasAny,
+      samples, inpSamples, clsSamples, fcpSamples, hasAny,
       avgLcpMs, lcpRating: shareRating(lcpGoodShare, lcpPoorShare, avgLcpMs, 2500, 4000), lcpGoodShare, lcpPoorShare,
       avgInpMs, inpRating: shareRating(inpGoodShare, inpPoorShare, avgInpMs, 200, 500), inpGoodShare, inpPoorShare,
       avgCls, clsRating: shareRating(clsGoodShare, clsPoorShare, avgCls, 0.1, 0.25), clsGoodShare, clsPoorShare,
       avgFcpMs, fcpRating: rate(avgFcpMs, 1800, 3000),
       lightModeShare, lightSessions
     };
+  }
+
+  // Sanitize optional release provenance from /v1/admin/kpis or /v1/admin/build (strict GitHub HTTPS URL check).
+  const GITHUB_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s"'<>]*)?$/;
+  const SHA_RE = /^[0-9a-f]{7,40}$/i;
+  function cleanRelease(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const rawSha = typeof raw.commitSha === 'string' ? raw.commitSha.trim() : '';
+    const commitSha = SHA_RE.test(rawSha) ? rawSha.toLowerCase() : '';
+    const shortSha = commitSha ? commitSha.slice(0, 7) : '';
+    const ref = typeof raw.ref === 'string' ? raw.ref.replace(/[\r\n]+/g, ' ').trim().slice(0, 80) : '';
+    const title = typeof raw.title === 'string' ? raw.title.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+    const dAt = num(raw.deployedAt);
+    const deployedAt = dAt !== null && dAt > 0 ? Math.floor(dAt) : null;
+    const gamesAdded = [];
+    for (const s of list(raw.gamesAdded)) {
+      const slug = typeof s === 'string' ? s.trim() : '';
+      if (slug && !gamesAdded.includes(slug)) gamesAdded.push(slug);
+    }
+    const rawPr = typeof raw.prUrl === 'string' ? raw.prUrl.trim() : '';
+    const prUrl = rawPr.length <= 200 && GITHUB_URL_RE.test(rawPr) ? rawPr : '';
+    const url = prUrl || (commitSha ? 'https://github.com/FarmerCarry/school-games/commit/' + commitSha : '');
+    if (!commitSha && !ref && !title && deployedAt === null && !gamesAdded.length && !prUrl) return null;
+    return { commitSha, shortSha, ref, title, deployedAt, gamesAdded, prUrl, url };
   }
 
   // Per-deploy build quality summary with delta vs prior build (newest-first), sample floors,
@@ -629,15 +654,17 @@
       }
       const sessions = num(b.sessions) || 0, opens = num(b.opens) || 0;
       const frames = num(b.frames), loads = num(b.loads);
-      const lcpSamples = num(b.lcpSamples), inpSamples = num(b.inpSamples);
+      const lcpSamples = num(b.lcpSamples), inpSamples = num(b.inpSamples), fcpSamples = num(b.fcpSamples);
       const smoothShare = num(b.smoothShare), stallShare = num(b.stallShare);
       const avgLoadMs = num(b.avgLoadMs);
       const rawLb = list(b.loadBuckets);
       const loadBuckets = rawLb.length >= 5 ? [0, 1, 2, 3, 4].map(j => num(rawLb[j]) || 0) : [0, 0, 0, 0, 0];
       const p95 = p95Load(loadBuckets, b.p95LoadMs, b.p95LoadOpen);
       const errors = num(b.errors) || 0;
+      const rawSub = b.errorSubs && typeof b.errorSubs === 'object' ? b.errorSubs : {};
+      const errorSubs = { webgl: num(rawSub.webgl) || 0, script: num(rawSub.script) || 0, boot: num(rawSub.boot) || 0 };
       const failRate = num(b.failRate) ?? (opens ? errors / opens : null);
-      const avgLcpMs = num(b.avgLcpMs), lcpGoodShare = num(b.lcpGoodShare), inpGoodShare = num(b.inpGoodShare);
+      const avgLcpMs = num(b.avgLcpMs), lcpGoodShare = num(b.lcpGoodShare), inpGoodShare = num(b.inpGoodShare), avgFcpMs = num(b.avgFcpMs);
       const prevOpens = prev ? num(prev.opens) || 0 : 0;
       const prevFrames = prev ? num(prev.frames) : null;
       const prevLoads = prev ? num(prev.loads) : null;
@@ -684,16 +711,101 @@
         build: b.build,
         shortBuild: b.build.slice(0, 7),
         wire,
+        prevBuild: prev ? prev.build : null,
+        release: cleanRelease(b.release),
         firstDay: typeof b.firstDay === 'string' ? b.firstDay : '',
         lastDay: typeof b.lastDay === 'string' ? b.lastDay : '',
-        sessions, opens, frames, loads, lcpSamples, inpSamples, lowSample,
+        sessions, opens, frames, loads, lcpSamples, inpSamples, fcpSamples, lowSample,
         smoothShare, stallShare,
         avgLoadMs, p95LoadMs: p95.ms, p95LoadOpen: p95.open,
-        errors, failRate,
-        avgLcpMs, lcpGoodShare, inpGoodShare,
+        errors, errorSubs, failRate,
+        avgLcpMs, lcpGoodShare, inpGoodShare, avgFcpMs,
         smoothDelta, loadDeltaMs, lcpDeltaMs, failDelta, inpDelta, status
       };
     });
+  }
+
+  // Per-game deploy diff ranking for GET /v1/admin/build drilldown (regressed first, then improved, then opens).
+  // Sample floors match Schema 8 design: frames >= 300, loads >= 10, opens >= 20 on both builds.
+  const DRILL_RANK = { regressed: 0, improved: 1, steady: 2, low: 3, baseline: 4 };
+  function buildGameDiffs(answer) {
+    const a = answer && typeof answer === 'object' ? answer : {};
+    const rows = list(a.games).filter(g => g && typeof g === 'object' && typeof g.slug === 'string' && g.slug).map(g => {
+      const opens = num(g.opens) || 0, sessions = num(g.sessions) || 0;
+      const frames = num(g.frames) || 0, loads = num(g.loads) || 0, inputs = num(g.inputs) || 0;
+      const smoothShare = num(g.smoothShare), stallShare = num(g.stallShare);
+      const avgLoadMs = num(g.avgLoadMs);
+      const rawLb = list(g.loadBuckets);
+      const loadBuckets = rawLb.length >= 5 ? [0, 1, 2, 3, 4].map(j => num(rawLb[j]) || 0) : [0, 0, 0, 0, 0];
+      const p95 = p95Load(loadBuckets, g.p95LoadMs, g.p95LoadOpen);
+      const rawErr = g.errors && typeof g.errors === 'object' ? g.errors : {};
+      const errors = { t: num(rawErr.t) || 0, x: num(rawErr.x) || 0, l: num(rawErr.l) || 0 };
+      const fails = errors.t + errors.x + errors.l;
+      const rawSub = g.errorSubs && typeof g.errorSubs === 'object' ? g.errorSubs : {};
+      const errorSubs = { webgl: num(rawSub.webgl) || 0, script: num(rawSub.script) || 0, boot: num(rawSub.boot) || 0 };
+      const failRate = num(g.failRate) ?? (opens ? fails / opens : null);
+      const prev = g.prev && typeof g.prev === 'object' ? g.prev : null;
+      const prevOpens = prev ? num(prev.opens) || 0 : 0;
+      const prevFrames = prev ? num(prev.frames) || 0 : 0;
+      const prevLoads = prev ? num(prev.loads) || 0 : 0;
+      const prevSmooth = prev ? num(prev.smoothShare) : null;
+      const prevLoad = prev ? num(prev.avgLoadMs) : null;
+      const prevErr = prev && prev.errors && typeof prev.errors === 'object' ? prev.errors : null;
+      const prevFails = prevErr ? (num(prevErr.t) || 0) + (num(prevErr.x) || 0) + (num(prevErr.l) || 0) : null;
+      const prevFail = prev ? (num(prev.failRate) ?? (prevOpens && prevFails !== null ? prevFails / prevOpens : null)) : null;
+      const smoothDelta = prev && smoothShare !== null && prevSmooth !== null
+        ? Math.round((smoothShare - prevSmooth) * 10000) / 10000 : null;
+      const loadDeltaMs = prev && avgLoadMs !== null && prevLoad !== null ? Math.round(avgLoadMs - prevLoad) : null;
+      const failDelta = prev && failRate !== null && prevFail !== null
+        ? Math.round((failRate - prevFail) * 10000) / 10000 : null;
+      const smoothOk = prev !== null && frames >= PERF_T.MIN_CHOPPY_FRAMES && prevFrames >= PERF_T.MIN_CHOPPY_FRAMES;
+      const loadOk = prev !== null && loads >= PERF_T.DEPLOY_MIN_LOADS && prevLoads >= PERF_T.DEPLOY_MIN_LOADS;
+      const failOk = prev !== null && opens >= PERF_T.DEPLOY_MIN_OPENS && prevOpens >= PERF_T.DEPLOY_MIN_OPENS;
+      let status = 'baseline';
+      if (prev) {
+        if (!smoothOk && !loadOk && !failOk) {
+          status = 'low';
+        } else {
+          const regressed = (smoothOk && smoothDelta !== null && Math.round(smoothDelta * 100) <= -5) ||
+            (loadOk && loadDeltaMs !== null && loadDeltaMs >= 400) ||
+            (failOk && failDelta !== null && failDelta >= PERF_T.DEPLOY_FAIL_JUMP && failRate >= PERF_T.DEPLOY_FAIL_MIN);
+          const improved = (smoothOk && smoothDelta !== null && Math.round(smoothDelta * 100) >= 3) ||
+            (loadOk && loadDeltaMs !== null && loadDeltaMs <= -250) ||
+            (failOk && failDelta !== null && failDelta <= -PERF_T.DEPLOY_FAIL_JUMP && prevFail >= PERF_T.DEPLOY_FAIL_MIN);
+          status = regressed ? 'regressed' : improved ? 'improved' : 'steady';
+        }
+      }
+      const regSeverity = (smoothOk && smoothDelta !== null && smoothDelta < 0 ? -smoothDelta * 100 : 0) +
+        (loadOk && loadDeltaMs !== null && loadDeltaMs > 0 ? loadDeltaMs / 100 : 0) +
+        (failOk && failDelta !== null && failDelta > 0 ? failDelta * 200 : 0);
+      const impSeverity = (smoothOk && smoothDelta !== null && smoothDelta > 0 ? smoothDelta * 100 : 0) +
+        (loadOk && loadDeltaMs !== null && loadDeltaMs < 0 ? -loadDeltaMs / 100 : 0) +
+        (failOk && failDelta !== null && failDelta < 0 ? -failDelta * 200 : 0);
+      const severity = status === 'regressed' ? regSeverity : status === 'improved' ? impSeverity : 0;
+      return {
+        slug: g.slug, sessions, opens, frames, loads, inputs,
+        smoothShare, stallShare, avgLoadMs, loadBuckets, p95LoadMs: p95.ms, p95LoadOpen: p95.open,
+        slowInputShare: num(g.slowInputShare), errors, errorSubs, fails, failRate,
+        prevOpens, prevFrames, prevLoads,
+        smoothDelta: smoothOk ? smoothDelta : null,
+        loadDeltaMs: loadOk ? loadDeltaMs : null,
+        failDelta: failOk ? failDelta : null,
+        status, severity
+      };
+    }).sort((x, y) => DRILL_RANK[x.status] - DRILL_RANK[y.status] ||
+      (x.status === 'regressed' || x.status === 'improved' ? y.severity - x.severity : 0) ||
+      y.opens - x.opens || cmp(x.slug, y.slug));
+    return {
+      build: typeof a.build === 'string' ? a.build : '',
+      compare: typeof a.compare === 'string' ? a.compare : null,
+      release: cleanRelease(a.release),
+      compareRelease: cleanRelease(a.compareRelease),
+      summary: a.summary || null,
+      compareSummary: a.compareSummary || null,
+      regressedCount: rows.filter(r => r.status === 'regressed').length,
+      improvedCount: rows.filter(r => r.status === 'improved').length,
+      rows
+    };
   }
 
   // Quality scorecard per game: organic (non-Surprise) avg time, bounce <25s, stay >=2m,
@@ -871,11 +983,15 @@
         fails, failRate: b.opens ? fails / b.opens : null, errors: b.errors, errorSubs: b.errorSubs
       };
     };
+    const builds = deployBuilds(kpis);
+    const releaseByBuild = new Map(builds.map(b => [b.build, b.release]));
     const deploys = [];
     let prevBuild = '';
     list(kpis && kpis.perfDaily).forEach((d, index) => {
       if (!d || !d.build) return;
-      if (prevBuild && d.build !== prevBuild) deploys.push({ index, day: d.day, build: d.build, prevBuild });
+      if (prevBuild && d.build !== prevBuild) {
+        deploys.push({ index, day: d.day, build: d.build, prevBuild, release: releaseByBuild.get(d.build) || null });
+      }
       prevBuild = d.build;
     });
     const overall = finish(all);
@@ -885,6 +1001,7 @@
       overall.p95LoadMs = kP95.ms;
       overall.p95LoadOpen = kP95.open;
     }
+    const latestDeploy = builds.find(b => b.wire === 3 || b.wire === null) || builds[0] || null;
     return {
       overall,
       vitals: portalVitals(kpis),
@@ -892,7 +1009,8 @@
       deltas: pr.fleet,
       regressions: pr.rows,
       deploys,
-      builds: deployBuilds(kpis)
+      builds,
+      latestDeploy
     };
   }
 
@@ -1197,7 +1315,7 @@
   return Object.freeze({
     T, PERF_T, KIND_ORDER, shown, shownRate, small, researchInsights,
     int, decimal, short, pct, duration, seconds, arWord, arTimes, enTimes,
-    catalogName, levelLabel, deviceLabel, p95LoadMs, p95LoadOpen, p95Load, errorBreakdown, portalVitals, deployBuilds,
+    catalogName, levelLabel, deviceLabel, p95LoadMs, p95LoadOpen, p95Load, errorBreakdown, portalVitals, cleanRelease, deployBuilds, buildGameDiffs,
     favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, perfRegressions, scorecard, duoSummary, pcHealth, fleetHealth, insights
   });
 }));

@@ -92,7 +92,7 @@ async function upgrade(db, now) {
   db.batch = async list => { const results = await batch(list); written += results.reduce((n, r) => n + r.meta.rows_written, 0); return results; };
   try {
     const store = openStore(db), steps = [];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 5; i++) {
       prepared = 0; written = 0;
       const state = await store.setup(now);
       if (state === 'ready') break;
@@ -152,8 +152,8 @@ test('an older portal\'s batch is accepted, v3 and v2, and nothing of its studen
   assert.equal((await one(db, 'SELECT COUNT(*) AS n FROM st_rounds')).n, 12);
   assert.deepEqual(await leftovers(db), NONE);
   assert.deepEqual((await all(db, 'SELECT DISTINCT kind FROM st_marks ORDER BY kind')).map(r => r.kind), ['ct', 'fv', 'tu']);
-  assert.deepEqual(await tables(db), ['batches', 'kpi_cache', 'live', 'meta', 'r_day', 'r_device_day', 'r_game_day', 'r_level_day', 'r_pc_day', 'r_pc_game_day', 'r_source_day',
-    'r_stat', 'roll_days', 'settings', 'st_marks', 'st_pcs', 'st_rounds', 'st_sessions', 'st_visits', 'usage']);
+  assert.deepEqual(await tables(db), ['batches', 'kpi_cache', 'live', 'meta', 'r_build_day', 'r_build_game_day', 'r_day', 'r_device_day', 'r_game_day',
+    'r_level_day', 'r_pc_day', 'r_pc_game_day', 'r_source_day', 'r_stat', 'releases', 'roll_days', 'settings', 'st_marks', 'st_pcs', 'st_rounds', 'st_sessions', 'st_visits', 'usage']);
   // Nowhere in the database, its files included: not the student's code, nor its older code, nor the removed profile's.
   clock.now = now + DAY_MS + 2 * 3600000;
   await app.roll();
@@ -425,13 +425,14 @@ test('the upgrade of a database the schema 4 server wrote (students, links, remo
     for (const g of copy.kpis.games) { delete g.wallMinutes; delete g.actionsPerMinute; }
     return copy;
   };
-  // Before the background schema-6/7 recount fills the new additive columns and re-classifies visitlen,
-  // schema 4's existing rollup rows still hold default 0s for schema-6/7 fields.
+  // Before the background schema-6/7/8 recount fills the new additive columns, r_build_day, and re-classifies visitlen,
+  // schema 4's existing rollup rows still hold default 0s for schema-6/7/8 fields and empty r_build_day.
   const preRecount = answer => {
     const copy = rounded(answer);
     delete copy.kpis.loadBuckets; delete copy.kpis.p95LoadMs; delete copy.kpis.p95LoadOpen;
-    for (const d of copy.kpis.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; delete d.p95LoadOpen; }
-    for (const b of copy.kpis.builds) { delete b.loadBuckets; delete b.p95LoadMs; delete b.p95LoadOpen; }
+    delete copy.kpis.builds;
+    delete copy.kpis.portalVitals.fcpSamples; delete copy.kpis.portalVitals.avgFcpMs;
+    for (const d of copy.kpis.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; delete d.p95LoadOpen; delete d.build; }
     for (const g of copy.kpis.games) { delete g.organic; delete g.trend; delete g.replay.pcRepeatOpens; delete g.loadBuckets; delete g.p95LoadMs; delete g.p95LoadOpen; delete g.errorSubs; }
     for (const list of Object.values(copy.kpis.devices)) for (const d of list) { delete d.loadBuckets; delete d.p95LoadMs; delete d.p95LoadOpen; }
     for (const s of copy.kpis.sources) { delete s.avgSec; delete s.bounce25Rate; }

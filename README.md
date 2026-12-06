@@ -100,7 +100,7 @@ Global Privacy Control never send anything.
 | `.dev.vars.example` | Tells the Deploy button to ask for the `ADMIN_TOKEN` secret (empty on purpose). |
 | `handler.mjs` | The HTTP rules as a Fetch-API handler, shared by both hosts: routes, CORS, the soft rate limit, body limits, admin password, the admin router (methods, parameters, guards), status codes. |
 | `store.mjs` | The facts (sessions, game visits, rounds, marks, PCs) over a D1-style SQL driver; creates and upgrades its tables itself, one version step at a time (and clears what schema 4 kept per child, a bounded step every 5 minutes); the 5-minute rollups, KPIs, live sessions, settings, retention, the usage meter and its guards, and the kept parts of answers. |
-| `admin.mjs` | The research reads (one game, the `r_stat` metrics, the PCs) and the owner's recount, in SQL over the rollups and the facts not rolled yet. |
+| `admin.mjs` | The research reads (one game, per-build drilldowns, deploy release provenance, the `r_stat` metrics, the PCs) and the owner's recount, in SQL over the rollups and the facts not rolled yet. |
 | `export.mjs` | The research export: each file's pinned columns (`COLUMNS`) and its pages of CSV lines, built in SQL. |
 | `rollups.mjs` | The daily rollups of the facts by the school's local day, and milestone 2's frozen daily totals: their tables, and for each rollup the one SQL `SELECT` that defines it. |
 | `schema.mjs` | Validation of the envelope (wire versions 2 and 3) and every event kind; cleans and clamps, drops a game that is not in `games.mjs`, and reads past the fields and events of older portals' accounts (never returned, so never stored). |
@@ -174,11 +174,12 @@ What can be stored is decided here, not only by what the portal chooses to send.
   `RETENTION_DAYS` days ago (default 400: a school year and the summer; the owner can
   choose 760 on the dashboard), the frozen daily totals of milestone 2 older than that,
   batch ids after 30 days and the server's usage counts after 60 days. The daily rollups
-  (counts per day, per game, per level, per PC and the research metrics) are kept 800
-  days, or longer if the facts are, and the PC rows as long as the rollups: until their
-  last day of play is past the rollups' retention. Live rows go by a sweep every 5
-  minutes (Node: every minute). If the database nears the free plan's 500 MB, the
-  round-by-round rows of the oldest 30 days of facts are removed (the rollups stay).
+  (counts per day, per game, per level, per PC, per deploy and the research metrics) are
+  kept 800 days, or longer if the facts are, and the PC rows as long as the rollups: until
+  their last day of play is past the rollups' retention. Deploy release metadata (`releases`,
+  containing commit/PR provenance with no player data) is never purged. Live rows go by a
+  sweep every 5 minutes (Node: every minute). If the database nears the free plan's 500 MB,
+  the round-by-round rows of the oldest 30 days of facts are removed (the rollups stay).
   Deletions go a few hundred sessions at a time, so a shorter retention takes a few
   nights to reach the new cutoff. On Node, SQLite's `secure_delete` overwrites deleted
   rows and the write-ahead log is truncated after each purge.
@@ -202,7 +203,7 @@ runtime dependencies.
 export ADMIN_TOKEN=$(openssl rand -hex 24)
 node main.mjs &
 # telemetry: listening on port 8787; 0 allowed origin(s), admin on, ...
-curl -s localhost:8787/v1/health                    # {"ok":true,"accepts":[2,3],"schema":7}
+curl -s localhost:8787/v1/health                    # {"ok":true,"accepts":[2,3],"schema":8}
 node simulate.mjs --sessions 200                    # synthetic sessions (today)
 curl -s -H "Authorization: Bearer $ADMIN_TOKEN" localhost:8787/v1/admin/kpis
 # the dashboard: http://localhost:8787/
@@ -351,7 +352,7 @@ There is no migration to run by hand: the store upgrades the database itself (se
 
 **Check after a deploy:**
 
-* `https://<your worker>/v1/health` answers `{"ok": true, "accepts": [2, 3], "schema": 7}`;
+* `https://<your worker>/v1/health` answers `{"ok": true, "accepts": [2, 3], "schema": 8}`;
 * a real batch from a PC is answered `204` (the first request after a deploy that
   upgrades the database may be answered `503` once; the PC sends it again);
 * `/?demo` shows the dashboard with sample data, and after signing in every tab shows
@@ -520,18 +521,19 @@ OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization` and
 
 ### `GET /v1/health`
 
-`200 {"ok": true, "accepts": [2, 3], "schema": 7}`: the wire versions this server takes
+`200 {"ok": true, "accepts": [2, 3], "schema": 8}`: the wire versions this server takes
 and its database schema. It never touches the database, so it is the check to make
-before a portal that sends version 3 (schema 7) is published.
+before a portal that sends version 3 (schema 7 or newer) is published.
 
 ### Admin endpoints
 
 | Route under `/v1/admin/` | Methods | Guard |
 |---|---|---|
-| `kpis`, `game`, `stats`, `pcs` | `GET` | reads |
+| `kpis`, `game`, `stats`, `pcs`, `build` | `GET` | reads |
 | `export` | `GET` | export reads |
 | `live` | `GET` | none |
 | `settings` | `GET`, `POST` | none |
+| `releases` | `GET`, `POST` | none (`GET`), writes (`POST`) |
 | `rebuild` | `POST` | writes |
 
 There is nothing per child: the routes of schema 4's students (`students`, `student`,
@@ -570,8 +572,9 @@ the admin reads answer `429 {"error": "reads", "until": "03:00"}`, `until` being
 export stops well before the dashboard does; once the day's writes pass 70,000,
 batches answer `429 {"error": "writes", "until": ...}` so a script cannot use up the
 free plan's 100,000 writes (the PCs keep the batch and try again; a busy school day
-writes about 26,000); once the day's writes pass 90,000, `rebuild` answers
-`429 {"error": "writes", "until": ...}`. `live` and `settings` always answer.
+writes about 26,000); once the day's writes pass 90,000, `rebuild` and `POST releases`
+answer `429 {"error": "writes", "until": ...}`. `live`, `settings` and `GET releases`
+always answer.
 
 Writes are metered per instance and flushed at the start of a batch at most once a
 minute, before anything in that batch reads the day's usage; the crons end by writing
@@ -584,9 +587,9 @@ the rolled days only). The part of the rolled days is kept in
 `kpi_cache` under the route, its parameters and the rollup version `rv`, and in the
 instance's memory for an hour; on Cloudflare the part of the other days is kept 10
 minutes (on Node it is made on every request). A part over 1 MB is not kept. Each roll
-(a recount's too) and the upgrade to schema 5 raise `rv`, so later answers are made again
-(a Worker instance that kept a part in memory sees the new `rv` within 5 minutes).
-Every answer takes at most 20 statements.
+(a recount's too), the upgrade to schema 5 and any change written by `POST /v1/admin/releases`
+raise `rv`, so later answers are made again (a Worker instance that kept a part in memory
+sees the new `rv` within 5 minutes). Every answer takes at most 20 statements.
 
 #### `GET /v1/admin/kpis?from=YYYY-MM-DD&to=YYYY-MM-DD`
 
@@ -638,11 +641,12 @@ Conventions:
     "avgEngagedMinutesPerSession": 8.86,
     "gameOpens": 6419, "roundsStarted": 27938, "roundsEnded": 27938, "errors": 147
   },
-  "portalVitals": {                            // Schema 7 portal Core Web Vitals & Light Mode adoption
+  "portalVitals": {                            // Schema 7/8 portal Core Web Vitals & Light Mode adoption
     "samples": 2180, "avgLcpMs": 1680, "lcpGoodShare": 0.84, "lcpPoorShare": 0.02,
     "inpSamples": 1910, "avgInpMs": 112, "inpGoodShare": 0.88, "inpPoorShare": 0,
     "clsSamples": 2180, "avgCls": 0.032, "clsGoodShare": 0.95, "clsPoorShare": 0,
-    "avgFcpMs": 710, "lightModeShare": 0.19, "lightSessions": 486
+    "fcpSamples": 2240, "avgFcpMs": 710,       // fcpSamples counted independently of LCP samples (r_day.fcp_n)
+    "lightModeShare": 0.19, "lightSessions": 486
   },
   "loadBuckets": [210, 840, 2610, 2490, 145],  // fleet load histogram (<250..>=2500 ms)
   "p95LoadMs": 2380, "p95LoadOpen": false,     // 2500 + p95LoadOpen: true when p95 lands in >=2500 ms
@@ -650,17 +654,22 @@ Conventions:
     { "day": "2026-11-23", "sessions": 120, "engagedMinutes": 1117.5, "opens": 320 },
     { "day": "2026-11-24", "sessions": 1, "engagedMinutes": 3.2, "opens": 1 }
   ],
-  "perfDaily": [                               // per-day fleet health & dominant deploy build
+  "perfDaily": [                               // per-day fleet health & dominant deploy build (from r_build_day)
     { "day": "2026-11-23", "opens": 320, "smoothShare": 0.9312, "stallShare": 0.001, "frames": 3102400,
       "avgLoadMs": 910, "loads": 315, "loadBuckets": [12, 44, 132, 120, 7], "p95LoadMs": 2310, "p95LoadOpen": false,
       "slowInputShare": 0.038, "errors": { "t": 1, "x": 1, "l": 0 }, "build": "5c18c6d2d1c052ad" }
   ],
-  "builds": [                                  // up to 8 deploys, newest-first by wire version and global first-seen time
-    { "build": "5c18c6d2d1c052ad", "wire": 3, "firstDay": "2026-11-20", "lastDay": "2026-11-26",
+  "builds": [                                  // up to 8 deploys from r_build_day + releases, newest-first by wire and global first-seen time
+    { "build": "5c18c6d2d1c052ad", "wire": 3,
+      "release": { "commitSha": "c895249e17b3a4f602d8e5c914a7b0f3e628d105", "ref": "main",
+        "title": "Perf: tree-shake Three.js and stream offline SW cache", "deployedAt": 1795071000,
+        "gamesAdded": [], "prUrl": "https://github.com/FarmerCarry/school-games/pull/113" }, // or null
+      "firstDay": "2026-11-20", "lastDay": "2026-11-26",
       "sessions": 840, "opens": 2110, "smoothShare": 0.934, "stallShare": 0.001, "frames": 20410000,
       "avgLoadMs": 895, "loads": 2080, "loadBuckets": [80, 310, 880, 770, 40], "p95LoadMs": 2290, "p95LoadOpen": false,
-      "errors": 22, "failRate": 0.0104, "lcpSamples": 790, "avgLcpMs": 1620, "lcpGoodShare": 0.86,
-      "inpSamples": 695, "inpGoodShare": 0.89 }
+      "errors": 22, "errorSubs": { "webgl": 4, "script": 12, "boot": 6 }, "failRate": 0.0104,
+      "lcpSamples": 790, "avgLcpMs": 1620, "lcpGoodShare": 0.86,
+      "inpSamples": 695, "inpGoodShare": 0.89, "fcpSamples": 805, "avgFcpMs": 695 }
   ],
   "games": [                                   // sorted by slug
     {
@@ -859,6 +868,66 @@ Every PC with a code that played in the period, by code.
 Flags: `choppy`, at least 60 frames recorded and rounded smooth motion under 90%; `old`, its
 build is not the dominant build among active PCs in the requested period.
 
+#### `GET /v1/admin/build?k&from&to[&compare]`
+
+On-demand per-deploy summary and per-game breakdown over `r_build_day`, `r_build_game_day`
+(rolled and open days) and `releases`, cached in `kpi_cache`. `k` is required (`src` or
+16 lowercase hex); `compare` is optional (another build token, not equal to `k` — `400
+{"error": "compare"}`). When `compare` is omitted, the server picks the previous
+compatible-wire build seen in `from..to` (or `null` when none exists).
+
+```jsonc
+{ "v": 1, "build": "5c18c6d2d1c052ad", "compare": "3f71b40a9e2d6c15",
+  "range": { "from": "2026-09-28", "to": "2026-10-27", "days": 30 },
+  "release": { "commitSha": "c895249e17b3a4f602d8e5c914a7b0f3e628d105", "ref": "main",
+    "title": "Perf: tree-shake Three.js and stream offline SW cache", "deployedAt": 1792642200,
+    "gamesAdded": [], "prUrl": "https://github.com/FarmerCarry/school-games/pull/113" },
+  "compareRelease": { ... },                                  // or null
+  "summary": { "build": "5c18c6d2d1c052ad", "wire": 3, "firstDay": "2026-10-22", "lastDay": "2026-10-27",
+    "sessions": 172, "engagedMinutes": 1521.4, "opens": 438,
+    "smoothShare": 0.9412, "stallShare": 0.0004, "frames": 4210000,
+    "avgLoadMs": 612, "loads": 430, "loadBuckets": [40, 120, 190, 75, 5], "p95LoadMs": 2080, "p95LoadOpen": false,
+    "slowInputShare": 0.021, "inputs": 98400,
+    "errors": { "t": 1, "x": 1, "l": 0 }, "errorSubs": { "webgl": 0, "script": 1, "boot": 0 }, "failRate": 0.0046,
+    "lcpSamples": 161, "avgLcpMs": 1490, "lcpGoodShare": 0.91,
+    "inpSamples": 138, "avgInpMs": 98, "inpGoodShare": 0.94,
+    "clsSamples": 161, "avgCls": 0.028, "clsGoodShare": 1,
+    "fcpSamples": 161, "avgFcpMs": 640, "lightSessions": 26, "lightModeShare": 0.1512 },
+  "compareSummary": { ... },                                  // or null
+  "games": [                                                  // sorted by slug
+    { "slug": "bubble-bop", "sessions": 28, "opens": 31, "engagedMinutes": 48.2,
+      "smoothShare": 0.952, "stallShare": 0.0002, "frames": 162000,
+      "loads": 31, "avgLoadMs": 410, "loadBuckets": [8, 15, 7, 1, 0], "p95LoadMs": 920, "p95LoadOpen": false,
+      "slowInputShare": 0.014, "inputs": 4120,
+      "errors": { "t": 0, "x": 0, "l": 0 }, "errorSubs": { "webgl": 0, "script": 0, "boot": 0 }, "failRate": 0,
+      "prev": { ... } }                                       // same game on compare build, or null
+  ],
+  "clock": { ... } }
+```
+
+#### `GET /v1/admin/releases` and `POST /v1/admin/releases`
+
+Deploy provenance records mapping each build hash (`k`) to its commit, pull request,
+deploy timestamp and newly added games (no player data).
+
+* `GET` (no read guard) answers `200 {"v": 1, "releases": [ ... ], "clock": { ... }}`,
+  newest first (`deployed_at DESC, k ASC`).
+* `POST` (write guard, JSON body up to 4 KB) performs an idempotent upsert and answers
+  `200 {"v": 1, "release": { "k", "commitSha", "ref", "title", "deployedAt", "gamesAdded", "prUrl" }, "clock": { ... }}`.
+  `kpi_cache` is invalidated and `rv` bumped only when a row is inserted or changed.
+
+Accepted `POST` fields (any other field is `400 {"error": "field"}`):
+
+| Field | Required | Validation |
+|---|---|---|
+| `k` | yes | `src` or 16 lowercase hex characters (matches `SG_OFFLINE_VERSION`). |
+| `commitSha` | no | `''` or 7–40 hex characters (stored lowercase). |
+| `ref` | no | Printable ASCII without whitespace, up to 80 characters. |
+| `title` | no | Single-line string (control characters and repeated spaces collapsed), up to 120 characters. |
+| `deployedAt` | no | Whole Unix epoch seconds from `1577836800` (2020-01-01) up to `now + 86400`; defaults to current UTC second. |
+| `gamesAdded` | no | Array of up to 20 valid slugs listed in `games.mjs` (deduplicated). |
+| `prUrl` | no | `''` or a valid `https://github.com/...` URL without credentials, up to 200 characters. |
+
 #### `GET /v1/admin/export?file&from&to[&after]`
 
 One page of a research file: `200`, `Content-Type: text/csv; charset=utf-8`, at most
@@ -989,15 +1058,18 @@ Answers `{"pending": <days waiting>}`.
   without the student code, the clearing started; see
   [This update: schema 5](#this-update-schema-5-no-accounts-or-ages)). Schema 5 becomes
   schema 6 (metadata-only `ALTER TABLE ADD COLUMN` for organic play/bounce rollups and
-  `r_pc_game_day`), and schema 6 becomes schema 7 (metadata-only additive columns for
-  Portal Core Web Vitals `lcp_ms`/`inp_ms`/`cls_x1000`/`fcp_ms`/`gfx_light`, visit
-  `err_sub`, and 5-bucket load-time histograms `ld0..ld4`, plus unlocking any legacy
-  `UTC`/`pcs` clock lock). Schema 3 (milestone 2) and fresh databases initialize straight
-  to schema 7. A database of the first server (one table per event kind) is folded into
-  the daily totals first (schema 3, with its `user_version` raised so the first server
-  refuses it) and becomes schema 7 on the next request. A server refuses a database newer
-  than itself, so going back means D1 *Time Travel* (7 days) to just before the deploy,
-  then deploying the older server.
+  `r_pc_game_day`), schema 6 becomes schema 7 (metadata-only additive columns for Portal
+  Core Web Vitals `lcp_ms`/`inp_ms`/`cls_x1000`/`fcp_ms`/`gfx_light`, visit `err_sub`,
+  and 5-bucket load-time histograms `ld0..ld4`, plus unlocking any legacy `UTC`/`pcs`
+  clock lock), and schema 7 becomes schema 8 (metadata-only `ALTER TABLE r_day ADD COLUMN
+  fcp_n`, plus `r_build_day` with covering index `r_build_day_k`, `r_build_game_day`, and
+  `releases`, invalidating `kpi_cache` and queueing an incremental recount inside 20
+  statements with zero row rewrites). Schema 3 (milestone 2) and fresh databases
+  initialize straight to schema 8. A database of the first server (one table per event
+  kind) is folded into the daily totals first (schema 3, with its `user_version` raised
+  so the first server refuses it) and becomes schema 8 on the next request. A server
+  refuses a database newer than itself, so going back means D1 *Time Travel* (7 days) to
+  just before the deploy, then deploying the older server.
 * **Size and cost.** Measured on the Node driver, which bills a written row once for its
   table and once for each secondary index, as D1 does: about 4.4 rows a batch on average
   (the facts, the PC row, the live row and the usage meter), a batch of 200 events one
@@ -1008,24 +1080,25 @@ Answers `{"pending": <days waiting>}`.
 
 ### Storage
 
-Schema 7 (additive extension of schema 5 and the [M2.5 spec](https://github.com/FarmerCarry/school-games/blob/e10a143c4eb9687a9521a2a09bb7a26797606643/docs/RESEARCH_TELEMETRY_SPEC.md), "Storage on D1", without its per-student tables):
+Schema 8 (additive extension of schema 5 and the [M2.5 spec](https://github.com/FarmerCarry/school-games/blob/e10a143c4eb9687a9521a2a09bb7a26797606643/docs/RESEARCH_TELEMETRY_SPEC.md), "Storage on D1", without its per-student tables):
 
 | Tables | What they hold |
 |---|---|
-| `st_sessions` | One row per play session: its code `s`, the PC code `p` (`''` when unknown), wire version, build, mode, device buckets, start (`start_s`, with `clock` `w` from the PC's elapsed seconds or `r` estimated from the receipt time; never before the first day of the facts, so a v2 tab open across the deploy counts on the deploy day), the PC's zone, how it ended, the server's numbering state for v2, and Schema 7 Portal CWV & light-mode fields (`lcp_ms`, `inp_ms`, `cls_x1000`, `fcp_ms`, `gfx_light`). Indexed by start. Schema 4's columns `u` and `a` (always `''`) and `is_new`, `age_days`, `since_days`, `age_b`, `since_b`, `level0`, `np` and `cls` (always `NULL`) stay in the table, empty. |
+| `st_sessions` | One row per play session: its code `s`, the PC code `p` (`''` when unknown), wire version, build, mode, device buckets, start (`start_s`, with `clock` `w` from the PC's elapsed seconds or `r` estimated from the receipt time; never before the first day of the facts, so a v2 tab open across the deploy counts on the deploy day), the PC's zone, how it ended, the server's numbering state for v2, and Schema 7 Portal CWV & light-mode fields (`lcp_ms`, `inp_ms`, `cls_x1000`, `fcp_ms`, `gfx_light`). Indexed by start (`st_sessions_time`) and build (`st_sessions_k`). Schema 4's columns `u` and `a` (always `''`) and `is_new`, `age_days`, `since_days`, `age_b`, `since_b`, `level0`, `np` and `cls` (always `NULL`) stay in the table, empty. |
 | `st_visits`, `st_rounds`, `st_marks` | Game visits `(session, n)` (including Schema 7 `err_sub`), rounds `(session, n, k)` with their outcome, tier, score, hits, misses, reaction times and extras and the two-player flag (schema 4's `attempt` stays, always `NULL`), and marks (hearts, tutorial steps, the classroom timer). |
 | `st_pcs` | Per PC code: first and last play (indexed on `last_s`), zone, buckets, build. |
+| `releases` | Schema 8 deploy provenance keyed by build hash `k`: `commit_sha`, `ref`, `title`, `deployed_at`, `games_added` and `pr_url` (no player data; never purged). |
 | `settings`, `usage`, `roll_days` | The school's zone and where it came from (and `tz_epoch`, raised with each change), the week start, the retention the owner chose, `facts_since`, `legacy_until`, `v3_since`, the rollup version `rv`, `rolled_through`, `trimmed_before`, and the cron's bookkeeping (`rebuild`: days may wait for a full rebuild or a recount; `trimmed_size` and `trim_to`: the storage guard's trim; `scrub`, `scrub_id`, `scrub_end` and `scrub_day`: how far the upgrade's clearing is); D1 rows read, written and read by rebuilds per UTC day, and the database size (each instance adds its counts once a minute, and each cron run its own); which local days are rolled up, whether late data (`dirty` 1), a new zone (2) or a recount (3) waits for them, when each was rolled and the rows its rollups took (`rows`, which a re-roll is estimated from). |
-| `r_day`, `r_game_day`, `r_level_day`, `r_source_day`, `r_device_day`, `r_pc_day`, `r_pc_game_day`, `r_stat` | Per-day rollups of the facts by the school's local day: milestone 2's daily totals with two-player rounds, hearts, tutorials, session endings, Schema 6 organic play/bounce metrics & cross-session PC repeat opens (`r_pc_game_day`), and Schema 7 Portal CWV aggregates, error subcategories (`err_webgl`, `err_script`, `err_boot`) and 5-bucket load histograms (`ld0..ld4`); per game, level, launch source, device bucket and PC; and `r_stat`, the research metrics (hour of play, session length, games per session, visit length, game-to-game flows, what follows a round, tiredness, tier) per day and game. Their key column `a` (schema 4's age band) is always `''`, and their schema 4 count columns of students, guests, new profiles, linked minutes and profiles per PC are always `0`. |
+| `r_day`, `r_game_day`, `r_level_day`, `r_source_day`, `r_device_day`, `r_pc_day`, `r_pc_game_day`, `r_build_day`, `r_build_game_day`, `r_stat` | Per-day rollups of the facts by the school's local day (retained 800 days): milestone 2's daily totals with two-player rounds, hearts, tutorials, session endings, Schema 6 organic play/bounce metrics & cross-session PC repeat opens (`r_pc_game_day`), Schema 7 Portal CWV aggregates, error subcategories (`err_webgl`, `err_script`, `err_boot`) and 5-bucket load histograms (`ld0..ld4`), and Schema 8 independent FCP sample counts (`r_day.fcp_n`) plus per-deploy rollups (`r_build_day` with covering index `r_build_day_k (k, first_s)` for `kpis.builds[]` and daily deploy markers without scanning raw facts, and `r_build_game_day` for on-demand `/v1/admin/build` per-game diffs); per game, level, launch source, device bucket, PC and deploy; and `r_stat`, the research metrics (hour of play, session length, games per session, visit length, game-to-game flows, what follows a round, tiredness, tier) per day and game. Their key column `a` (schema 4's age band) is always `''`, and their schema 4 count columns of students, guests, new profiles, linked minutes and profiles per PC are always `0`. |
 | `live`, `batches`, `kpi_cache`, `meta` | Sessions in the 5-minute live window (with the PC code and wire version); v2 batch ids for de-duplication; kept parts of admin answers, with the rollup version they were made with; the schema version. |
 | `agg_days`, `agg_games`, `agg_levels`, `agg_sources`, `agg_devices` | Only on a database milestone 2 used: its daily totals per UTC receipt day, frozen. |
 
 Every table but `st_sessions` is `STRICT, WITHOUT ROWID`. Secondary indexes beyond the
-primary keys are `st_sessions_time`, `st_sessions_k` and `st_pcs_last` (`r_stat` has none: every read of it
-finds its rows by day, and an index by metric would add to its size). The
-empty schema 4 columns stay because dropping a column rewrites every row (D1 bills each
-one) and `a` is part of the rollups' keys; a new database has them too, so a new and an
-upgraded database read alike.
+primary keys are `st_sessions_time`, `st_sessions_k`, `st_pcs_last` and `r_build_day_k`
+(`r_stat` has none: every read of it finds its rows by day, and an index by metric would
+add to its size). The empty schema 4 columns stay because dropping a column rewrites
+every row (D1 bills each one) and `a` is part of the rollups' keys; a new database has
+them too, so a new and an upgraded database read alike.
 
 ### Free-plan arithmetic
 

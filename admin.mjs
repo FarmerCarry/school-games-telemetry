@@ -7,7 +7,7 @@
 // rows of a day add up whatever their a (rollups.mjs). Every answer takes at most 20
 // statements, and JavaScript only merges small rows per day, game or PC. Pure apart from
 // the store context it is given (adminViews(ctx)).
-import { A_KEYS, LD, METRICS, METRIC_SUMS, ROLLUPS, p95Load, rollupSelect, statK2 } from './rollups.mjs';
+import { A_KEYS, CWV_COLS, ERR_SUB_COLS, F, IL, LD, METRICS, METRIC_SUMS, ROLLUPS, jsonArray, p95Load, rollupSelect, statK2 } from './rollups.mjs';
 
 const DAY_MS = 86400000;
 // A PC is choppy under 90% smooth frames (matched by shownRate, with a 60-frame minimum floor).
@@ -35,12 +35,14 @@ const source = (table, alias, scope, list = false) => scope
   ? { from: `(${rollupSelect(table, scope)}) ${alias}`, days: 'true' }
   : { from: `${table} ${alias}`, days: list ? `${alias}.day IN ${IN_JSON(1)}` : `${alias}.day BETWEEN ?1 AND ?2` };
 const sums = (alias, columns) => columns.map(c => `TOTAL(${alias}.${c}) AS ${c}`).join(', ');
+const intSums = (alias, columns) => columns.map(c => `CAST(TOTAL(${alias}.${c}) AS INTEGER) AS ${c}`).join(', ');
 
 // One game (?3) over the rolled days of the list ?1 (or the open days): minutes and opens per
 // day; r_stat rows (the metrics ?4); and the flows into it from every game, found by key (from
 // the session's start, and from each game played on that day). Each as one JSON text of
 // arrays (the Worker parses one string, and makes no object per row).
 const asArrays = (text, columns) => `SELECT json_group_array(json_array(${columns.join(', ')})) AS rows FROM (${text})`;
+const asJsonRows = (text, columns) => `SELECT json_group_array(${jsonArray(columns)}) AS rows FROM (${text})`;
 const GAME_DAYS = src => asArrays(`SELECT x.day AS day, TOTAL(x.engaged_ms) AS ms, TOTAL(x.opens) AS opens, ` +
   `TOTAL(x.f0) AS f0, TOTAL(x.f0 + x.f1 + x.f2 + x.f3) AS f_all, TOTAL(x.f3) AS f3, ` +
   `TOTAL(x.loads) AS loads, TOTAL(x.load_ms) AS load_ms, ` +
@@ -77,6 +79,46 @@ const PC_DAYS = src => `SELECT x.p AS p, COUNT(*) AS days, ${sums('x', PC_SUMS)}
 const PC_INFO = L => `SELECT p, z, k, cores, mem, screen, date(${L('first_s')}, 'unixepoch') AS first_day, ` +
   `date(${L('last_s')}, 'unixepoch') AS last_day FROM st_pcs WHERE p IN ${IN_JSON(1)}`;
 const PC_BUILD = `SELECT k FROM st_pcs WHERE p IN ${IN_JSON(1)} AND last_s >= ?2 AND k <> '' GROUP BY k ORDER BY COUNT(*) DESC, MAX(last_s) DESC, k LIMIT 1`;
+
+// Per-deploy build drilldown (/v1/admin/build) & release provenance (/v1/admin/releases).
+// All build rows come back as compact positional JSON arrays (keeping kpi_cache writes in SQL
+// so Worker CPU stays well below the 10 ms ceiling even across 64 games).
+const BUILD_FIRST_S = 'COALESCE((SELECT MIN(b2.first_s) FROM r_build_day b2 WHERE b2.k = g.k AND b2.first_s > 0), ' +
+  '(SELECT MIN(s2.start_s) FROM st_sessions s2 WHERE s2.k = g.k))';
+const BUILD_CANDIDATES = src => asArrays(
+  `SELECT g.k AS k, g.wire AS wire, ${BUILD_FIRST_S} AS first_start_s, g.max_start_s AS max_start_s ` +
+  `FROM (SELECT x.k AS k, MAX(x.wire) AS wire, MAX(x.last_s) AS max_start_s FROM ${src.from} WHERE ${src.days} GROUP BY x.k) g`,
+  ['k', 'wire', 'first_start_s', 'max_start_s']);
+const BUILD_DAY_SUMS = ['sessions', 'engaged_ms', 'opens', 'loads', 'load_ms', ...LD, ...F, ...IL,
+  'errors', 'error_t', 'error_x', 'error_l', ...ERR_SUB_COLS, ...CWV_COLS];
+const BUILD_SUMMARY_COLS = ['k', 'wire', 'first_day', 'last_day', ...BUILD_DAY_SUMS];
+const BS = Object.fromEntries(BUILD_SUMMARY_COLS.map((c, i) => [c, i]));
+const BS_LD = LD.map(c => BS[c]);
+const BUILD_SUMMARY = src => asJsonRows(
+  `SELECT x.k AS k, MAX(x.wire) AS wire, MIN(x.day) AS first_day, MAX(x.day) AS last_day, ${intSums('x', BUILD_DAY_SUMS)} ` +
+  `FROM ${src.from} WHERE ${src.days} AND x.k IN ${IN_JSON(3)} GROUP BY x.k`,
+  BUILD_SUMMARY_COLS);
+const BUILD_GAME_SUMS = ['sessions', 'opens', 'engaged_ms', 'loads', 'load_ms', ...LD, ...F, ...IL,
+  'error_t', 'error_x', 'error_l', ...ERR_SUB_COLS];
+const BUILD_GAME_COLS = ['k', 'slug', ...BUILD_GAME_SUMS];
+const BG = Object.fromEntries(BUILD_GAME_COLS.map((c, i) => [c, i]));
+const BG_LD = LD.map(c => BG[c]);
+const BUILD_GAMES = src => asJsonRows(
+  `SELECT x.k AS k, x.slug AS slug, ${intSums('x', BUILD_GAME_SUMS)} ` +
+  `FROM ${src.from} WHERE ${src.days} AND x.k IN ${IN_JSON(3)} GROUP BY x.k, x.slug`,
+  BUILD_GAME_COLS);
+const RELEASES_ALL = 'SELECT k, commit_sha, ref, title, deployed_at, games_added, pr_url FROM releases ORDER BY deployed_at DESC, k ASC LIMIT 200';
+const RELEASES_BY_K = `SELECT k, commit_sha, ref, title, deployed_at, games_added, pr_url FROM releases WHERE k IN ${IN_JSON(1)}`;
+const RELEASE_UPSERT = 'INSERT INTO releases (k, commit_sha, ref, title, deployed_at, games_added, pr_url) ' +
+  'VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (k) DO UPDATE SET ' +
+  'commit_sha = excluded.commit_sha, ref = excluded.ref, title = excluded.title, deployed_at = excluded.deployed_at, ' +
+  'games_added = excluded.games_added, pr_url = excluded.pr_url ' +
+  'WHERE (commit_sha, ref, title, deployed_at, games_added, pr_url) IS NOT ' +
+  '(excluded.commit_sha, excluded.ref, excluded.title, excluded.deployed_at, excluded.games_added, excluded.pr_url)';
+const RELEASE_INVALIDATE = [
+  "UPDATE settings SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rv'",
+  'DELETE FROM kpi_cache'
+];
 
 // Recount: every rolled day since facts_since (and not trimmed) waits for a recount (dirty
 // 3: a diff re-roll, which writes only the rows that changed, so a recount costs a few
@@ -267,6 +309,194 @@ export function adminViews(ctx) {
     });
   }
 
+  const releaseOf = (r, withK = false) => r ? {
+    ...(withK ? { k: r.k } : {}),
+    commitSha: r.commit_sha, ref: r.ref, title: r.title, deployedAt: r.deployed_at,
+    gamesAdded: r.games_added ? r.games_added.split(',') : [], prUrl: r.pr_url
+  } : null;
+
+  const flatSummary = row => row.length === 2 && Array.isArray(row[0]) ? row[0].concat(row[1]) : row;
+
+  function formatBuildSummary(k, x) {
+    if (!x) return null;
+    const frames = x[BS.f0] + x[BS.f1] + x[BS.f2] + x[BS.f3];
+    const inputs = x[BS.il0] + x[BS.il1] + x[BS.il2] + x[BS.il3] + x[BS.il4] + x[BS.il5];
+    const loadBuckets = [x[BS_LD[0]], x[BS_LD[1]], x[BS_LD[2]], x[BS_LD[3]], x[BS_LD[4]]], p95 = p95Load(loadBuckets);
+    const et = x[BS.error_t], ex = x[BS.error_x], el = x[BS.error_l], errTotal = et + ex + el;
+    const cwvN = x[BS.cwv_n], inpN = x[BS.inp_n], clsN = x[BS.cls_n], fcpN = x[BS.fcp_n], lightSessions = x[BS.light_sessions];
+    const hasPw = cwvN > 0 || inpN > 0 || clsN > 0 || fcpN > 0 || lightSessions > 0;
+    const loads = x[BS.loads], opens = x[BS.opens], sessions = x[BS.sessions];
+    return {
+      build: k, wire: x[BS.wire], firstDay: x[BS.first_day], lastDay: x[BS.last_day],
+      sessions, engagedMinutes: minutes(x[BS.engaged_ms]), opens,
+      smoothShare: ratio(x[BS.f0], frames), stallShare: ratio(x[BS.f3], frames), frames,
+      avgLoadMs: loads ? Math.round(x[BS.load_ms] / loads) : null, loads,
+      loadBuckets, p95LoadMs: p95.ms, p95LoadOpen: p95.open,
+      slowInputShare: ratio(x[BS.il4] + x[BS.il5], inputs), inputs,
+      errors: { t: et, x: ex, l: el },
+      errorSubs: { webgl: x[BS.err_webgl], script: x[BS.err_script], boot: x[BS.err_boot] },
+      failRate: ratio(errTotal, opens),
+      lcpSamples: cwvN, avgLcpMs: cwvN > 0 ? Math.round(x[BS.lcp_sum] / cwvN) : null, lcpGoodShare: ratio(x[BS.lcp_good], cwvN),
+      inpSamples: inpN, avgInpMs: inpN > 0 ? Math.round(x[BS.inp_sum] / inpN) : null, inpGoodShare: ratio(x[BS.inp_good], inpN),
+      clsSamples: clsN, avgCls: clsN > 0 ? round(x[BS.cls_sum] / (clsN * 1000), 3) : null, clsGoodShare: ratio(x[BS.cls_good], clsN),
+      fcpSamples: fcpN, avgFcpMs: fcpN > 0 ? Math.round(x[BS.fcp_sum] / fcpN) : null,
+      lightSessions, lightModeShare: hasPw ? ratio(lightSessions, sessions) : null
+    };
+  }
+  function formatBuildGame(x) {
+    const frames = x[BG.f0] + x[BG.f1] + x[BG.f2] + x[BG.f3];
+    const inputs = x[BG.il0] + x[BG.il1] + x[BG.il2] + x[BG.il3] + x[BG.il4] + x[BG.il5];
+    const loadBuckets = [x[BG_LD[0]], x[BG_LD[1]], x[BG_LD[2]], x[BG_LD[3]], x[BG_LD[4]]], p95 = p95Load(loadBuckets);
+    const et = x[BG.error_t], ex = x[BG.error_x], el = x[BG.error_l], errTotal = et + ex + el;
+    const loads = x[BG.loads], opens = x[BG.opens];
+    return {
+      sessions: x[BG.sessions], opens, engagedMinutes: minutes(x[BG.engaged_ms]),
+      smoothShare: ratio(x[BG.f0], frames), stallShare: ratio(x[BG.f3], frames), frames,
+      loads, avgLoadMs: loads ? Math.round(x[BG.load_ms] / loads) : null,
+      loadBuckets, p95LoadMs: p95.ms, p95LoadOpen: p95.open,
+      slowInputShare: ratio(x[BG.il4] + x[BG.il5], inputs), inputs,
+      errors: { t: et, x: ex, l: el },
+      errorSubs: { webgl: x[BG.err_webgl], script: x[BG.err_script], boot: x[BG.err_boot] },
+      failRate: ratio(errTotal, opens)
+    };
+  }
+
+  // GET /v1/admin/build?k=<hash>&from=...&to=...[&compare=<hash>]: on-demand per-deploy
+  // summary and per-game breakdown, compared against `compare` (or the previous compatible-wire
+  // build in [from, to] when omitted). Parts stay JSON text in kpi_cache (made by SQL).
+  const buildMade = new Map();
+  function buildPart(scope, keep) {
+    const key = [scope ? scope.day : '', keep].join(' ');
+    let text = buildMade.get(key);
+    if (!text) {
+      if (buildMade.size >= 16) buildMade.clear();
+      const part = `json_object('summary', json((${BUILD_SUMMARY(source('r_build_day', 'x', scope, true))})), ` +
+        `'games', json((${BUILD_GAMES(source('r_build_game_day', 'x', scope, true))})))`;
+      buildMade.set(key, text = keep
+        ? `INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, ${part} WHERE NOT EXISTS (SELECT 1 FROM kpi_cache WHERE key = ?4)`
+        : `SELECT ${part} AS rows`);
+    }
+    return text;
+  }
+  async function build({ k, compare = null, from, to }, now = Date.now()) {
+    await ensure(now);
+    const period = spans(from, to, now);
+    let compareK = compare || null;
+    if (!compareK) {
+      const candTasks = [], cands = new Map();
+      const mergeCand = rows => {
+        for (const [ck, wire, firstStartS, maxStartS] of rows) {
+          if (!ck) continue;
+          const cur = cands.get(ck);
+          if (!cur) cands.set(ck, { k: ck, wire: wire || 0, firstStartS: firstStartS || Infinity, maxStartS: maxStartS || 0 });
+          else {
+            if (wire > cur.wire) cur.wire = wire;
+            if (firstStartS && firstStartS < cur.firstStartS) cur.firstStartS = firstStartS;
+            if (maxStartS > cur.maxStartS) cur.maxStartS = maxStartS;
+          }
+        }
+      };
+      if (period.rolled) candTasks.push([bound(BUILD_CANDIDATES(source('r_build_day', 'x', null)), period.rolled), r => mergeCand(JSON.parse(r.results[0].rows))]);
+      if (period.open) candTasks.push([bound(BUILD_CANDIDATES(source('r_build_day', 'x', period.scope)), period.bounds), r => mergeCand(JSON.parse(r.results[0].rows))]);
+      await perform(candTasks, now);
+      const ordered = [...cands.values()].sort((a, b) => b.wire - a.wire ||
+        (b.firstStartS === Infinity ? 0 : b.firstStartS) - (a.firstStartS === Infinity ? 0 : a.firstStartS) ||
+        b.maxStartS - a.maxStartS || natural(a.k, b.k));
+      const idx = ordered.findIndex(b => b.k === k);
+      if (idx >= 0) {
+        const targetWire = ordered[idx].wire;
+        const prev = ordered.slice(idx + 1).find(b => !targetWire || !b.wire || b.wire === targetWire);
+        if (prev) compareK = prev.k;
+      }
+    }
+    const keys = partKeys(['build', k, compareK || '', from, to], period.rolled, period.open, now, { raw: true });
+    let { closed, open } = await kept(keys, now);
+    const targets = compareK ? [k, compareK] : [k], targetsJson = json(targets);
+    const rolledDays = period.rolled ? json(dayList(...period.rolled)) : '[]';
+    const work = [], made = [];
+    const make = (scope, entry) => {
+      const values = [...(scope ? period.bounds : [rolledDays, null]), targetsJson, entry?.key ?? '', ctx.conf().rv];
+      work.push(bound(buildPart(scope, !!entry), values));
+      if (entry) work.push(bound('SELECT rows FROM kpi_cache WHERE key = ?1', [entry.key]));
+      made.push([entry, work.length - 1]);
+    };
+    if (period.rolled && !closed) make(null, keys.closed);
+    if (period.open && !open) make(period.scope, keys.open);
+    const relAt = work.length;
+    work.push(bound(RELEASES_BY_K, [targetsJson]));
+    const results = await run(work, now);
+    const texts = made.map(([entry, at]) => [entry, results[at].results[0].rows]);
+    if (period.rolled && !closed) closed = texts[0][1];
+    if (period.open && !open) open = texts.at(-1)[1];
+    if (texts.length) await keepParts(texts.filter(([entry]) => entry), now, { here: true });
+    const relByK = new Map();
+    for (const row of results[relAt].results) relByK.set(row.k, row);
+
+    const parts = [closed, open].filter(Boolean).map(p => JSON.parse(p));
+    const summaryByK = new Map();
+    for (const part of parts) {
+      for (const raw of part.summary || []) {
+        const row = flatSummary(raw), rk = row[BS.k];
+        const into = summaryByK.get(rk);
+        if (!into) { summaryByK.set(rk, row.slice()); continue; }
+        if (row[BS.wire] > into[BS.wire]) into[BS.wire] = row[BS.wire];
+        if (row[BS.first_day] && (!into[BS.first_day] || row[BS.first_day] < into[BS.first_day])) into[BS.first_day] = row[BS.first_day];
+        if (row[BS.last_day] && (!into[BS.last_day] || row[BS.last_day] > into[BS.last_day])) into[BS.last_day] = row[BS.last_day];
+        for (let i = 4; i < BUILD_SUMMARY_COLS.length; i++) into[i] += row[i];
+      }
+    }
+    const gamesByK = new Map();
+    for (const part of parts) {
+      for (const row of part.games || []) {
+        const rk = row[BG.k], slug = row[BG.slug];
+        let bySlug = gamesByK.get(rk);
+        if (!bySlug) gamesByK.set(rk, bySlug = new Map());
+        const into = bySlug.get(slug);
+        if (!into) { bySlug.set(slug, row.slice()); continue; }
+        for (let i = 2; i < BUILD_GAME_COLS.length; i++) into[i] += row[i];
+      }
+    }
+    const currGames = gamesByK.get(k) || new Map();
+    const prevGames = compareK ? (gamesByK.get(compareK) || new Map()) : new Map();
+    const games = [...currGames.entries()]
+      .sort((a, b) => natural(a[0], b[0]))
+      .map(([slug, row]) => ({
+        slug, ...formatBuildGame(row),
+        prev: prevGames.has(slug) ? formatBuildGame(prevGames.get(slug)) : null
+      }));
+    return answer(now, {
+      build: k,
+      compare: compareK,
+      range: range(from, to),
+      release: releaseOf(relByK.get(k)),
+      compareRelease: compareK ? releaseOf(relByK.get(compareK)) : null,
+      summary: formatBuildSummary(k, summaryByK.get(k)),
+      compareSummary: compareK ? formatBuildSummary(compareK, summaryByK.get(compareK)) : null,
+      games
+    });
+  }
+
+  // GET /v1/admin/releases: known deploy provenance records, newest first.
+  async function releases(now = Date.now()) {
+    await ensure(now);
+    const [res] = await run([sql(RELEASES_ALL)], now);
+    return answer(now, { releases: res.results.map(r => releaseOf(r, true)) });
+  }
+
+  // POST /v1/admin/releases: idempotent upsert of build provenance metadata; invalidates
+  // kpi_cache and bumps rv only when a row is inserted or changed.
+  async function upsertRelease(data, now = Date.now()) {
+    await ensure(now);
+    const { k, commitSha = '', ref = '', title = '', deployedAt = Math.floor(now / 1000), gamesAdded = [], prUrl = '' } = data;
+    const list = Array.isArray(gamesAdded) ? gamesAdded : [];
+    const [res] = await run([sql(RELEASE_UPSERT).bind(k, commitSha, ref, title, deployedAt, list.join(','), prUrl)], now);
+    if (res.meta.changes > 0) {
+      await run(RELEASE_INVALIDATE.map(text => sql(text)), now);
+      ctx.renewed();
+    }
+    return answer(now, { release: { k, commitSha, ref, title, deployedAt, gamesAdded: list, prUrl } });
+  }
+
   // POST /v1/admin/rebuild {}: every rolled day since facts_since (not trimmed) is counted
   // again by the 5-minute cron, newest first, as far as each day's writes leave room;
   // answers the days waiting.
@@ -277,5 +507,5 @@ export function adminViews(ctx) {
     return answer(now, { pending: results[2].results[0].n });
   }
 
-  return { game, stats, pcs, rebuild };
+  return { game, stats, pcs, build, releases, upsertRelease, rebuild };
 }

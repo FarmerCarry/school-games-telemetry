@@ -63,7 +63,7 @@
       if (!ctx.failed(data.kpis) && data.kpis) {
         var fh = I.fleetHealth(data.kpis);
         if (data.kpis.perfDaily && data.kpis.perfDaily.length) {
-          ctx.perfTrendCharts(sec, data.kpis.perfDaily, 'pcs-perf', { deploys: fh.deploys });
+          ctx.perfTrendCharts(sec, data.kpis.perfDaily, 'pcs-perf', { deploys: fh.deploys, builds: fh.builds });
         }
         if (fh.builds && fh.builds.length) {
           renderDeploys(ctx, sec, fh.builds);
@@ -199,7 +199,24 @@
     low: 'M6 12h.01M12 12h.01M18 12h.01',
     baseline: 'M7 12h10'
   };
-  // Compact Recent Deploys Quality Gate card: performance and Portal Web Vitals per build with delta vs prior build.
+  function epochDay(sec, tz) {
+    try {
+      var parts = new Intl.DateTimeFormat('en-CA', { timeZone: tz || 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(sec * 1000));
+      var by = {};
+      parts.forEach(function (p) { by[p.type] = p.value; });
+      if (by.year && by.month && by.day) return by.year + '-' + by.month + '-' + by.day;
+    } catch (e) { /* fall back to UTC */ }
+    return new Date(sec * 1000).toISOString().slice(0, 10);
+  }
+  function renderStatusPill(C, h, T, parent, status) {
+    var pill = h('span', { class: 'deploy-status is-' + status }, parent);
+    var svg = C.s('svg', { viewBox: '0 0 24 24', class: 'deploy-status-icon', 'aria-hidden': 'true' }, pill);
+    C.s('path', { d: DEPLOY_ICON[status] || DEPLOY_ICON.baseline }, svg);
+    h('span', null, pill, T.deployStatus[status] || T.deployStatus.baseline);
+    return pill;
+  }
+  // Compact Recent Deploys Quality Gate card: performance, Portal Web Vitals, release provenance,
+  // and on-demand inline per-game drilldown per build.
   function renderDeploys(ctx, parent, builds) {
     var T = ctx.t(), h = ctx.h, I = ctx.I, C = ctx.C;
     var c = ctx.card(parent, 'deploys-card', T.deploysTitle, T.deploysSub, false);
@@ -214,11 +231,45 @@
     var addDelta = function (parentEl, text, cls) {
       h('span', { class: 'deploy-delta ' + cls }, parentEl, text);
     };
+    var openBuild = ctx.state.choice.openBuild || '';
+    var tz = ctx.state.clock && ctx.state.clock.tz;
     builds.forEach(function (b) {
-      var tr = h('tr', { 'data-build': b.build, 'data-status': b.status }, body);
+      var isOpen = openBuild === b.build;
+      var tr = h('tr', { class: 'is-clickable' + (isOpen ? ' is-open' : ''), 'data-build': b.build, 'data-status': b.status }, body);
+      tr.addEventListener('click', function (e) {
+        if (e.target && e.target.closest && e.target.closest('a, button')) return;
+        var sel = window.getSelection && window.getSelection();
+        if (sel && String(sel)) return;
+        ctx.state.choice.openBuild = isOpen ? '' : b.build;
+        ctx.renderView();
+      });
       var th = h('th', { scope: 'row' }, tr);
       h('span', { dir: 'ltr', class: 'build-hash', title: b.build }, th, b.shortBuild);
       if (b.lowSample) { th.appendChild(document.createTextNode(' ')); ctx.sampleChip(th, T.lowSample, true); }
+      var rel = b.release;
+      if (rel && rel.title) {
+        h('span', { class: 'release-title', title: rel.title }, th, rel.title);
+      }
+      var prMatch = rel && rel.prUrl ? /\/pull\/(\d+)/.exec(rel.prUrl) : null;
+      var linkLabel = rel ? (rel.shortSha || (prMatch ? '#' + prMatch[1] : rel.url ? T.releaseCommit : '')) : '';
+      if (rel && (linkLabel || rel.deployedAt || (rel.gamesAdded && rel.gamesAdded.length))) {
+        var meta = h('span', { class: 'release-meta' }, th);
+        if (linkLabel) {
+          if (rel.url && rel.url.indexOf('https://github.com/') === 0) {
+            h('a', { class: 'release-link', href: rel.url, target: '_blank', rel: 'noopener noreferrer', dir: 'ltr', title: rel.commitSha || rel.prUrl }, meta, linkLabel);
+          } else {
+            h('span', { dir: 'ltr', title: rel.commitSha }, meta, linkLabel);
+          }
+        }
+        if (rel.deployedAt) {
+          var depDay = epochDay(rel.deployedAt, tz);
+          h('span', { title: ctx.longDay(depDay) }, meta, T.releaseDeployed(ctx.shortDay(depDay)));
+        }
+        if (rel.gamesAdded && rel.gamesAdded.length) {
+          var addedNames = rel.gamesAdded.map(function (s) { return ctx.gameName(s); }).join(', ');
+          h('span', { class: 'release-added', title: addedNames }, meta, T.releaseGamesAdded(rel.gamesAdded.length));
+        }
+      }
       if (b.firstDay) {
         var spanText = b.lastDay && b.lastDay !== b.firstDay
           ? T.range(ctx.shortDay(b.firstDay), ctx.shortDay(b.lastDay))
@@ -262,7 +313,7 @@
       }
       if (p95Text) h('span', { class: 'cell-sub' }, tdLoad, T.p95LoadShort(p95Text));
 
-      // Error rate + delta + count.
+      // Error rate + delta + count (+ errorSub tooltip when known).
       var failShown = I.shownRate(b.failRate);
       var failLvl = b.opens >= I.T.FAIL_MIN_OPENS && failShown != null && failShown >= I.T.FAIL_RATE
         ? (failShown >= I.PERF_T.CRIT_FAIL_RATE ? 'crit' : 'warn') : null;
@@ -276,11 +327,19 @@
           addDelta(tdFail, T.deployDeltaSmooth(fpp), fpp < 0 ? 'is-good' : fpp >= 2 ? 'is-crit' : 'is-warn');
         }
       }
-      if (b.errors > 0) h('span', { class: 'cell-sub' }, tdFail, I.int(b.errors));
+      if (b.errors > 0) {
+        h('span', { class: 'cell-sub' }, tdFail, I.int(b.errors));
+        var es = b.errorSubs || {};
+        var subParts = [];
+        if (es.webgl > 0) subParts.push(I.int(es.webgl) + ' ' + T.errorSubCauses.webgl);
+        if (es.script > 0) subParts.push(I.int(es.script) + ' ' + T.errorSubCauses.script);
+        if (es.boot > 0) subParts.push(I.int(es.boot) + ' ' + T.errorSubCauses.boot);
+        if (subParts.length) tdFail.title = subParts.join(' · ');
+      }
 
       // Portal LCP / INP + delta vs prior build.
       var tdCwv = h('td', { class: 'num', 'data-label': cols[5] }, tr);
-      if (b.avgLcpMs != null || b.inpGoodShare != null) {
+      if (b.avgLcpMs != null || b.inpGoodShare != null || b.avgFcpMs != null) {
         var lcpText = ctx.secondsText(b.avgLcpMs);
         h('span', { dir: C.isNumeric(lcpText) ? 'ltr' : null }, tdCwv, lcpText);
         if (b.lcpDeltaMs != null && Math.abs(b.lcpDeltaMs) >= 100) {
@@ -289,21 +348,115 @@
         var cwvParts = [];
         if (b.lcpGoodShare != null) cwvParts.push(T.deployLcpGood(I.pct(b.lcpGoodShare)));
         if (b.inpGoodShare != null) cwvParts.push(T.deployInpGood(I.pct(b.inpGoodShare)));
+        if (!cwvParts.length && b.avgLcpMs == null && b.avgFcpMs != null) {
+          cwvParts.push(T.cwvMetrics.fcp + ': ' + ctx.secondsText(b.avgFcpMs));
+        }
         if (cwvParts.length) h('span', { class: 'cell-sub' }, tdCwv, cwvParts.join(' · '));
         var cwvTip = [];
         if (b.lcpSamples) cwvTip.push(T.cwvMetrics.lcp + ': ' + T.cwvSamples(b.lcpSamples));
         if (b.inpSamples) cwvTip.push(T.cwvMetrics.inp + ': ' + T.cwvSamples(b.inpSamples));
+        if (b.avgFcpMs != null) cwvTip.push(T.cwvMetrics.fcp + ': ' + ctx.secondsText(b.avgFcpMs) + (b.fcpSamples ? ' (' + T.cwvSamples(b.fcpSamples) + ')' : ''));
         if (cwvTip.length) tdCwv.title = cwvTip.join(' · ');
       } else {
         h('span', { class: 'muted' }, tdCwv, '—');
       }
 
-      // Status pill (icon + label, never colour alone).
+      // Status pill (icon + label, never colour alone) + per-game drilldown toggle.
       var tdStatus = h('td', { class: 'deploy-status-cell', 'data-label': cols[6] }, tr);
-      var pill = h('span', { class: 'deploy-status is-' + b.status }, tdStatus);
-      var svg = C.s('svg', { viewBox: '0 0 24 24', class: 'deploy-status-icon', 'aria-hidden': 'true' }, pill);
-      C.s('path', { d: DEPLOY_ICON[b.status] || DEPLOY_ICON.baseline }, svg);
-      h('span', null, pill, T.deployStatus[b.status] || T.deployStatus.baseline);
+      var sWrap = h('div', { class: 'deploy-status-wrap' }, tdStatus);
+      renderStatusPill(C, h, T, sWrap, b.status);
+      var btn = h('button', {
+        type: 'button', class: 'btn-link deploy-drill-btn',
+        'aria-expanded': String(isOpen), 'data-focus': 'drill:' + b.shortBuild
+      }, sWrap, isOpen ? T.deployCollapse : T.deployExpand);
+      btn.addEventListener('click', function () {
+        ctx.state.choice.openBuild = isOpen ? '' : b.build;
+        ctx.renderView();
+      });
+
+      if (isOpen) {
+        var dRow = h('tr', { class: 'deploy-drill-row', 'data-drill-build': b.build }, body);
+        var dCell = h('td', { colspan: '7' }, dRow);
+        var dBox = h('div', { class: 'deploy-drill-box' }, dCell);
+        ctx.note(dBox, T.deployDrillLoading);
+        ctx.getBuild(b.build, b.prevBuild).then(function (answer) {
+          if (!dCell.isConnected) return;
+          renderBuildDrilldown(ctx, dBox, b, answer);
+        }, function (f) {
+          if (!dCell.isConnected) return;
+          dBox.textContent = '';
+          if (f && f.kind === 'demoMissing') ctx.note(dBox, T.deployDrillDemoMissing);
+          else ctx.note(dBox, ctx.failureText(f), 'field-error');
+        });
+      }
     });
+  }
+
+  function renderBuildDrilldown(ctx, box, b, answer) {
+    var T = ctx.t(), h = ctx.h, I = ctx.I, C = ctx.C;
+    box.textContent = '';
+    var diff = I.buildGameDiffs(answer);
+    var head = h('div', { class: 'deploy-drill-head' }, box);
+    var drillTitle = T.deployDrillTitle(b.shortBuild, diff.compare ? diff.compare.slice(0, 7) : null);
+    h('h4', { class: 'deploy-drill-title' }, head, drillTitle);
+    if (diff.rows.length) {
+      h('p', { class: 'deploy-drill-summary' }, head, diff.compare
+        ? T.deployDrillSummary(diff.regressedCount, diff.improvedCount, diff.rows.length)
+        : T.nGames(diff.rows.length));
+    }
+    if (!diff.rows.length) { ctx.note(box, T.deployDrillNone); return; }
+    var dCols = [T.game, T.opens, T.smooth, T.loadTime, T.errorRate, T.deploysStatusCol];
+    var wrap = h('div', { class: 'table-wrap' }, box);
+    var table = h('table', { class: 'data drill-table' }, wrap);
+    h('caption', { class: 'sr-only' }, table, drillTitle);
+    var hr = h('tr', null, h('thead', null, table));
+    dCols.forEach(function (label, i) { h('th', { scope: 'col', class: i >= 1 && i <= 4 ? 'num' : null }, hr, label); });
+    var tbody = h('tbody', null, table);
+    var addDelta = function (parentEl, text, cls) { h('span', { class: 'deploy-delta ' + cls }, parentEl, text); };
+    var expandKey = 'drill:' + b.build;
+    ctx.top(expandKey, diff.rows, 10).forEach(function (g) {
+      var tr = h('tr', { 'data-slug': g.slug, 'data-status': g.status }, tbody);
+      var th = h('th', { scope: 'row' }, tr);
+      ctx.link(th, '#/game/' + encodeURIComponent(g.slug), ctx.gameName(g.slug), 'game-link');
+
+      var tdOpens = h('td', { class: 'num', 'data-label': dCols[1] }, tr);
+      h('span', { dir: 'ltr' }, tdOpens, I.int(g.opens));
+
+      var tdSmooth = h('td', { class: 'num', 'data-label': dCols[2] }, tr);
+      if (g.frames) tdSmooth.title = T.nFrames(g.frames);
+      var smTxt = I.pct(g.smoothShare);
+      h('span', { dir: C.isNumeric(smTxt) ? 'ltr' : null }, tdSmooth, smTxt);
+      if (g.smoothDelta != null) {
+        var spp = Math.round(g.smoothDelta * 100);
+        if (Math.abs(spp) >= 1) addDelta(tdSmooth, T.deployDeltaSmooth(spp), spp > 0 ? 'is-good' : spp <= -5 ? 'is-crit' : 'is-warn');
+      }
+
+      var tdLoad = h('td', { class: 'num', 'data-label': dCols[3] }, tr);
+      var p95Txt = g.p95LoadMs != null ? ctx.p95LoadText(g.p95LoadMs, g.p95LoadOpen) : null;
+      var lTip = [p95Txt ? T.p95LoadTip(p95Txt) : '', g.loads ? T.nLoads(g.loads) : ''].filter(Boolean).join(' · ');
+      if (lTip) tdLoad.title = lTip;
+      var lTxt = ctx.secondsText(g.avgLoadMs);
+      h('span', { dir: C.isNumeric(lTxt) ? 'ltr' : null }, tdLoad, lTxt);
+      if (g.loadDeltaMs != null && Math.abs(g.loadDeltaMs) >= 100) {
+        addDelta(tdLoad, T.deployDeltaSec(g.loadDeltaMs / 1000), g.loadDeltaMs < 0 ? 'is-good' : g.loadDeltaMs >= 400 ? 'is-crit' : 'is-warn');
+      }
+      if (p95Txt) h('span', { class: 'cell-sub' }, tdLoad, T.p95LoadShort(p95Txt));
+
+      var tdFail = h('td', { class: 'num', 'data-label': dCols[4] }, tr);
+      var fTxt = I.pct(g.failRate);
+      h('span', { dir: C.isNumeric(fTxt) ? 'ltr' : null }, tdFail, fTxt);
+      if (g.failDelta != null) {
+        var fpp = Math.round(g.failDelta * 100);
+        if (Math.abs(fpp) >= 1) addDelta(tdFail, T.deployDeltaSmooth(fpp), fpp < 0 ? 'is-good' : fpp >= 2 ? 'is-crit' : 'is-warn');
+      }
+      if (g.fails > 0) ctx.errorChips(tdFail, g.errors, g.errorSubs);
+
+      var tdSt = h('td', { class: 'deploy-status-cell', 'data-label': dCols[5] }, tr);
+      renderStatusPill(C, h, T, tdSt, g.status);
+    });
+    if (diff.rows.length > 10) {
+      var foot = h('div', { class: 'card-foot' }, box);
+      ctx.moreButton(foot, expandKey, diff.rows.length, T.deployDrillShowAll, 10);
+    }
   }
 }());

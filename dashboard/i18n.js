@@ -216,7 +216,12 @@
     dailyLoad: 'Average loading time per day (s)',
     dailyErrors: 'Failed starts',
     deployMarker: function (hash) { return 'Build ' + iso(hash); },
-    deployNote: function (hash) { return 'Site build ' + iso(hash); },
+    deployNote: function (hash, sha, title) {
+      var parts = ['Site build ' + iso(hash)];
+      if (sha) parts.push(iso(sha));
+      if (title) parts.push(title);
+      return parts.join(' · ');
+    },
     deploysTitle: 'Recent deploys',
     deploysSub: 'Performance and Portal Web Vitals by site build in this period, compared with the previous build.',
     deploysCwvCol: 'Portal LCP / INP',
@@ -226,6 +231,18 @@
     deployDeltaSec: function (s) { return (s > 0 ? '+' : '') + I.decimal(s, 1) + 's'; },
     deployLcpGood: function (p) { return 'LCP ' + p + ' good'; },
     deployInpGood: function (p) { return 'INP ' + p + ' good'; },
+    latestDeploy: function (hash, status) { return 'Latest deploy ' + iso(hash) + (status ? ' · ' + status : ''); },
+    releaseGamesAdded: function (k) { return '+' + pl(k, 'game', 'games'); },
+    releaseDeployed: function (day) { return 'Deployed ' + day; },
+    releaseCommit: 'Commit',
+    deployExpand: 'Games',
+    deployCollapse: 'Hide games',
+    deployDrillTitle: function (hash, prev) { return prev ? 'Per-game changes in ' + iso(hash) + ' vs ' + iso(prev) : 'Games on build ' + iso(hash); },
+    deployDrillSummary: function (reg, imp, total) { return pl(reg, 'regressed game', 'regressed games') + ' · ' + pl(imp, 'improved', 'improved') + ' · ' + pl(total, 'game', 'games') + ' played'; },
+    deployDrillLoading: 'Loading per-game breakdown…',
+    deployDrillNone: 'No per-game data recorded for this build in this period.',
+    deployDrillDemoMissing: 'Per-game breakdown for this build is not in the sample data.',
+    deployDrillShowAll: function (k) { return 'Show all ' + n(k) + ' games in this build'; },
     partialTodayNote: 'Today (still filling up)',
     frameDistTitle: 'Frame-time breakdown',
     frameBands: ['≤20 ms (smooth)', '21–34 ms (ok)', '35–250 ms (choppy)', '>250 ms (stall)'],
@@ -762,7 +779,12 @@
     dailyLoad: 'متوسط وقت التحميل في كل يوم (ث)',
     dailyErrors: 'مرات تعذّر التشغيل',
     deployMarker: function (hash) { return 'إصدار ' + iso(hash); },
-    deployNote: function (hash) { return 'إصدار الموقع ' + iso(hash); },
+    deployNote: function (hash, sha, title) {
+      var parts = ['إصدار الموقع ' + iso(hash)];
+      if (sha) parts.push('تعديل ' + iso(sha));
+      if (title) parts.push('\u2068' + title + '\u2069');
+      return parts.join(' · ');
+    },
     deploysTitle: 'الإصدارات الأخيرة',
     deploysSub: 'الأداء ومؤشرات سرعة البوابة لكل إصدار من الموقع في هذه الفترة، مقارنة بالإصدار السابق.',
     deploysCwvCol: 'سرعة البوابة',
@@ -772,6 +794,18 @@
     deployDeltaSec: function (s) { return iso((s > 0 ? '+' : '') + I.decimal(s, 1)) + ' ث'; },
     deployLcpGood: function (p) { return iso('LCP') + ' ' + iso(p) + ' جيد'; },
     deployInpGood: function (p) { return iso('INP') + ' ' + iso(p) + ' جيد'; },
+    latestDeploy: function (hash, status) { return 'آخر إصدار ' + iso(hash) + (status ? ' · ' + status : ''); },
+    releaseGamesAdded: function (k) { return k === 1 ? 'لعبة جديدة' : k === 2 ? 'لعبتان جديدتان' : iso('+' + n(k)) + ' ' + I.arWord(k, ['لعبة جديدة', 'لعبتان جديدتان', 'ألعاب جديدة', 'لعبة جديدة']); },
+    releaseDeployed: function (day) { return 'نُشر في ' + day; },
+    releaseCommit: 'تعديل',
+    deployExpand: 'الألعاب',
+    deployCollapse: 'إخفاء الألعاب',
+    deployDrillTitle: function (hash, prev) { return prev ? 'تغيّر أداء الألعاب في ' + iso(hash) + ' مقارنة بـ ' + iso(prev) : 'أداء الألعاب في الإصدار ' + iso(hash); },
+    deployDrillSummary: function (reg, imp, total) { return c(reg, ['لعبة متراجعة', 'لعبتان متراجعتان', 'ألعاب متراجعة', 'لعبة متراجعة']) + ' · ' + c(imp, ['لعبة متحسّنة', 'لعبتان متحسّنتان', 'ألعاب متحسّنة', 'لعبة متحسّنة']) + ' · ' + c(total, ['لعبة واحدة', 'لعبتان', 'ألعاب', 'لعبة']); },
+    deployDrillLoading: 'جارٍ تحميل تفاصيل الألعاب…',
+    deployDrillNone: 'لا توجد بيانات ألعاب مسجّلة لهذا الإصدار في هذه الفترة.',
+    deployDrillDemoMissing: 'تفاصيل الألعاب لهذا الإصدار غير متوفرة في البيانات التجريبية.',
+    deployDrillShowAll: function (k) { return 'اعرض كل الألعاب في هذا الإصدار (' + n(k) + ')'; },
     partialTodayNote: 'اليوم (ما زال قيد الجمع)',
     frameDistTitle: 'توزيع أزمنة الإطارات',
     frameBands: ['حتى 20 ملّي ث (سلسة)', iso('21–34') + ' ملّي ث (مقبولة)', iso('35–250') + ' ملّي ث (متقطعة)', 'أكثر من 250 ملّي ث (توقّف)'],
