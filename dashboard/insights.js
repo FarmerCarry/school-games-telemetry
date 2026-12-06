@@ -382,9 +382,12 @@
     return { rows, overall: all ? back / all : null, opens: all, back };
   }
 
-  // Automated 7d-vs-21d regression detector over organic (non-Surprise) play: flags any game
+  // Automated 7d-vs-prior regression detector over organic (non-Surprise) play: flags any game
   // whose recent 7d avg time drops >= 35% or whose bounce <25s jumps >= +20pp vs the prior window.
   function regressions(kpis) {
+    const tw = kpis && kpis.trendWindow && typeof kpis.trendWindow === 'object' ? kpis.trendWindow : null;
+    const recentDays = (tw && num(tw.recentDays)) || 7;
+    const priorDays = (tw && num(tw.priorDays)) || 21;
     const rows = [];
     for (const g of list(kpis && kpis.games).filter(shown)) {
       const tr = g.trend, rec = tr && tr.recent, pri = tr && tr.prior;
@@ -402,17 +405,21 @@
         slug: g.slug, recentOpens: recOpens, priorOpens: priOpens,
         recentAvgSec: recAvg, priorAvgSec: priAvg, avgDrop,
         recentBounce25: recB25, priorBounce25: priB25, bounceJump,
-        dropped, jumped, severity: Math.max(dropped ? avgDrop : 0, jumped ? bounceJump : 0)
+        dropped, jumped, recentDays, priorDays,
+        severity: Math.max(dropped ? avgDrop : 0, jumped ? bounceJump : 0)
       });
     }
     rows.sort((a, b) => b.severity - a.severity || (b.avgDrop ?? -1) - (a.avgDrop ?? -1) ||
       (b.bounceJump ?? -1) - (a.bounceJump ?? -1) || b.recentOpens - a.recentOpens || cmp(a.slug, b.slug));
-    return { rows };
+    return { rows, recentDays, priorDays };
   }
 
-  // 7d-vs-21d performance regression detector: smoothness drop >=5pp, load jump >=+40% & >=+400ms,
-  // or error-rate spike >=+2pp (with minimum sample floors), plus fleet-wide 7d-vs-21d perf deltas.
+  // 7d-vs-prior performance regression detector: smoothness drop >=5pp, load jump >=+40% & >=+400ms,
+  // or error-rate spike >=+2pp (with minimum sample floors), plus fleet-wide 7d-vs-prior perf deltas.
   function perfRegressions(kpis) {
+    const tw = kpis && kpis.trendWindow && typeof kpis.trendWindow === 'object' ? kpis.trendWindow : null;
+    const recentDays = (tw && num(tw.recentDays)) || 7;
+    const priorDays = (tw && num(tw.priorDays)) || 21;
     const rows = [];
     const fleet = {
       rec: { f0: 0, frames: 0, loadSum: 0, loads: 0, errors: 0, opens: 0 },
@@ -454,7 +461,7 @@
         recentSmooth: rSmooth, priorSmooth: pSmooth, smoothDrop, smoothDropped, recentFrames: rFrames, priorFrames: pFrames,
         recentLoadMs: rLoad, priorLoadMs: pLoad, loadJumpMs, loadJumpPct, loadJumped, recentLoads: rLoads, priorLoads: pLoads,
         recentFailRate: rFail, priorFailRate: pFail, recentErrors: rErrs, priorErrors: pErrs, failJump, errorsSpiked,
-        recentOpens: rOpens, priorOpens: pOpens, severity
+        recentOpens: rOpens, priorOpens: pOpens, recentDays, priorDays, severity
       });
     }
     rows.sort((a, b) => b.severity - a.severity || (b.smoothDrop ?? -1) - (a.smoothDrop ?? -1) ||
@@ -464,11 +471,21 @@
       loadMs: w.loads ? Math.round(w.loadSum / w.loads) : null, loads: w.loads,
       failRate: w.opens ? w.errors / w.opens : null, errors: w.errors, opens: w.opens
     });
-    const rec = sumOf(fleet.rec), pri = sumOf(fleet.pri);
+    const twFleet = tw && tw.fleet && tw.fleet.recent && tw.fleet.prior ? tw.fleet : null;
+    const fromTw = w => ({
+      smooth: num(w.smoothShare), frames: num(w.frames) || 0,
+      loadMs: num(w.avgLoadMs), loads: num(w.loads) || 0,
+      failRate: num(w.failRate), errors: num(w.errors) || 0, opens: num(w.allOpens) || 0
+    });
+    const rec = twFleet ? fromTw(twFleet.recent) : sumOf(fleet.rec);
+    const pri = twFleet ? fromTw(twFleet.prior) : sumOf(fleet.pri);
+    if (twFleet && (rec.frames || pri.frames || rec.loads || pri.loads || rec.opens || pri.opens)) hasTrend = true;
     return {
       rows,
+      recentDays,
+      priorDays,
       fleet: {
-        hasTrend, recent: rec, prior: pri,
+        hasTrend, recentDays, priorDays, recent: rec, prior: pri,
         smoothDelta: rec.smooth !== null && pri.smooth !== null && rec.frames >= PERF_T.MIN_FRAMES && pri.frames >= PERF_T.MIN_FRAMES ? rec.smooth - pri.smooth : null,
         loadDeltaMs: rec.loadMs !== null && pri.loadMs !== null && rec.loads >= PERF_T.MIN_LOADS && pri.loads >= PERF_T.MIN_LOADS ? rec.loadMs - pri.loadMs : null,
         failDelta: rec.failRate !== null && pri.failRate !== null && rec.opens >= PERF_T.MIN_OPENS && pri.opens >= PERF_T.MIN_OPENS ? rec.failRate - pri.failRate : null
@@ -1014,6 +1031,154 @@
     };
   }
 
+  // Unified severity-ranked Active Alerts aggregator (Overview triage strip).
+  // Consolidates D1 quota pause/warnings, regressed latest deploy, 7d perf/error regressions,
+  // critical choppy/failing/slow games (deduplicated per game), 7d organic regressions,
+  // choppy PC hardware tiers / individual choppy PCs, and poor Portal CWV.
+  const ALERT_SEV_RANK = { crit: 0, warn: 1 };
+  const ALERT_CAT_RANK = { quota: 0, deploy: 1, perfReg: 2, gameHealth: 3, orgReg: 4, pcs: 5, cwv: 6 };
+  function activeAlerts(kpis, opts) {
+    const o = opts || {};
+    const items = [];
+    const push = item => items.push(item);
+
+    // 1. D1 quota pause / warnings (live mode only; suppressed in demo mode).
+    const s = !o.demo && o.settings && typeof o.settings === 'object' ? o.settings : null;
+    if (s) {
+      const u = s.usage || {}, st = s.storage || {};
+      const wLimit = num(u.writesLimit) || 100000, rLimit = num(u.readsLimit) || 5000000, sLimit = num(st.limit) || 500000000;
+      const writes = num(u.writes) || 0, reads = num(u.reads) || 0, bytes = num(st.bytes) || 0;
+      if (writes > 70000) {
+        push({ id: 'quota:writes-paused', severity: 'crit', category: 'quota', kind: 'writesPaused',
+          href: '#/data', score: 100 + writes / wLimit, data: { share: writes / wLimit, writes, limit: wLimit } });
+      } else if (writes > 60000) {
+        push({ id: 'quota:writes-high', severity: 'warn', category: 'quota', kind: 'writesHigh',
+          href: '#/data', score: 50 + writes / wLimit, data: { share: writes / wLimit, writes, limit: wLimit } });
+      }
+      if (reads > 3500000) {
+        push({ id: 'quota:reads-high', severity: reads >= 4200000 ? 'crit' : 'warn', category: 'quota', kind: 'readsHigh',
+          href: '#/data', score: (reads >= 4200000 ? 95 : 45) + reads / rLimit, data: { share: reads / rLimit, reads, limit: rLimit } });
+      }
+      if (bytes > 400000000) {
+        push({ id: 'quota:storage-high', severity: bytes >= 425000000 ? 'crit' : 'warn', category: 'quota', kind: 'storageHigh',
+          href: '#/data', score: (bytes >= 425000000 ? 90 : 40) + bytes / sLimit, data: { bytes, limit: sLimit } });
+      }
+    }
+
+    if (kpis && typeof kpis === 'object') {
+      const fh = o.fleetHealth || fleetHealth(kpis, o.info);
+      const health = o.pcHealth || pcHealth(kpis);
+      const alertedGames = new Set();
+
+      // 2. Latest deploy regressed (links to #/pcs with build hash for auto-expand).
+      const ld = fh.latestDeploy;
+      if (ld && ld.status === 'regressed') {
+        push({
+          id: 'deploy:' + ld.build, severity: 'crit', category: 'deploy', kind: 'deployRegressed',
+          build: ld.build, href: '#/pcs', score: 85,
+          data: {
+            build: ld.build, shortBuild: ld.shortBuild, release: ld.release,
+            smoothDelta: ld.smoothDelta, loadDeltaMs: ld.loadDeltaMs,
+            failDelta: ld.failDelta, lcpDeltaMs: ld.lcpDeltaMs, inpDelta: ld.inpDelta
+          }
+        });
+      }
+
+      // 3. 7d-vs-prior performance / error regressions.
+      for (const r of fh.regressions || []) {
+        alertedGames.add(r.slug);
+        push({
+          id: 'perfReg:' + r.slug, severity: 'crit', category: 'perfReg', kind: 'perfReg',
+          slug: r.slug, href: '#/game/' + encodeURIComponent(r.slug), score: r.severity || 0,
+          data: r
+        });
+      }
+
+      // 4. Critical choppy / failing / very-slow games (deduplicated against perfReg).
+      for (const r of health.rows || []) {
+        if (alertedGames.has(r.slug)) continue;
+        const critFlags = (r.flags || []).filter(f => f !== 'perfReg' && r.flagLevels && r.flagLevels[f] === 'crit');
+        if (!critFlags.length) continue;
+        alertedGames.add(r.slug);
+        const sevScore = critFlags.length * 10 + (r.failRate || 0) * 100 + (r.smooth !== null ? (1 - r.smooth) * 50 : 0);
+        push({
+          id: 'gameHealth:' + r.slug, severity: 'crit', category: 'gameHealth', kind: 'gameCrit',
+          slug: r.slug, href: '#/game/' + encodeURIComponent(r.slug), score: sevScore,
+          data: {
+            slug: r.slug, critFlags, smooth: r.smooth, stall: r.stall, frames: r.frames,
+            loadMs: r.loadMs, loads: r.loads, slowInput: r.slowInput,
+            fails: r.fails, failRate: r.failRate, errors: r.errors, errorSubs: r.errorSubs
+          }
+        });
+      }
+
+      // 5. 7d-vs-prior organic engagement regressions (deduplicated against perfReg/gameHealth).
+      for (const r of regressions(kpis).rows) {
+        if (alertedGames.has(r.slug)) continue;
+        alertedGames.add(r.slug);
+        const isCrit = (r.dropped && r.avgDrop >= 0.5) || (r.jumped && r.bounceJump >= 0.3);
+        push({
+          id: 'orgReg:' + r.slug, severity: isCrit ? 'crit' : 'warn', category: 'orgReg', kind: 'orgReg',
+          slug: r.slug, href: '#/game/' + encodeURIComponent(r.slug), score: r.severity || 0,
+          data: r
+        });
+      }
+
+      // 6. Choppy PC hardware tiers (from kpis.devices) + optional individual choppy PCs (from opts.pcs).
+      for (const dim of ['cores', 'memory']) {
+        const weak = list(health.devices && health.devices[dim])
+          .filter(d => d.smooth !== null && d.sessions >= T.DEVICE_MIN_SESSIONS && shownRate(d.smooth) < T.DEVICE_SMOOTH)
+          .sort((a, b) => a.smooth - b.smooth || a.value - b.value);
+        if (weak.length) {
+          const w = weak[0];
+          const isCrit = shownRate(w.smooth) < PERF_T.CRIT_SMOOTH;
+          push({
+            id: 'pcs:device:' + dim + ':' + w.value, severity: isCrit ? 'crit' : 'warn', category: 'pcs', kind: 'deviceChoppy',
+            href: '#/pcs', score: (1 - w.smooth) * 100,
+            data: { dim, value: w.value, smooth: w.smooth, sessions: w.sessions }
+          });
+        }
+      }
+      const pcList = list(o.pcs && Array.isArray(o.pcs.pcs) ? o.pcs.pcs : o.pcs);
+      if (pcList.length) {
+        const choppyPcs = pcList.filter(p => p && Array.isArray(p.flags) && p.flags.includes('choppy'));
+        if (choppyPcs.length) {
+          const worst = choppyPcs.reduce((m, p) => (num(p.smoothShare) !== null && (m === null || p.smoothShare < m)) ? p.smoothShare : m, null);
+          const isCrit = worst !== null && shownRate(worst) < PERF_T.CRIT_SMOOTH;
+          push({
+            id: 'pcs:choppy', severity: isCrit ? 'crit' : 'warn', category: 'pcs', kind: 'pcsChoppy',
+            href: '#/pcs', score: choppyPcs.length * 5 + (worst !== null ? (1 - worst) * 50 : 0),
+            data: { count: choppyPcs.length, worstSmooth: worst }
+          });
+        }
+      }
+
+      // 7. Poor Portal Core Web Vitals (>= 10 samples).
+      const pv = fh.vitals;
+      if (pv && pv.hasAny) {
+        if (pv.lcpRating === 'poor' && pv.samples >= 10) {
+          push({ id: 'cwv:lcp', severity: 'warn', category: 'cwv', kind: 'cwvPoor',
+            href: '#/pcs', score: pv.avgLcpMs || 0, data: { metric: 'lcp', avgMs: pv.avgLcpMs, goodShare: pv.lcpGoodShare, samples: pv.samples } });
+        }
+        if (pv.inpRating === 'poor' && (pv.inpSamples || 0) >= 10) {
+          push({ id: 'cwv:inp', severity: 'warn', category: 'cwv', kind: 'cwvPoor',
+            href: '#/pcs', score: pv.avgInpMs || 0, data: { metric: 'inp', avgMs: pv.avgInpMs, goodShare: pv.inpGoodShare, samples: pv.inpSamples } });
+        }
+        if (pv.clsRating === 'poor' && (pv.clsSamples || 0) >= 10) {
+          push({ id: 'cwv:cls', severity: 'warn', category: 'cwv', kind: 'cwvPoor',
+            href: '#/pcs', score: (pv.avgCls || 0) * 1000, data: { metric: 'cls', avgCls: pv.avgCls, goodShare: pv.clsGoodShare, samples: pv.clsSamples } });
+        }
+      }
+    }
+
+    items.sort((a, b) => ALERT_SEV_RANK[a.severity] - ALERT_SEV_RANK[b.severity] ||
+      ALERT_CAT_RANK[a.category] - ALERT_CAT_RANK[b.category] ||
+      (b.score || 0) - (a.score || 0) || cmp(a.id, b.id));
+    let critCount = 0, warnCount = 0;
+    for (const it of items) if (it.severity === 'crit') critCount++; else warnCount++;
+    return { critCount, warnCount, total: items.length, items };
+  }
+
   // ---- sentences -------------------------------------------------------------
   function sentenceSet(kpis, options) {
     const o = options || {};
@@ -1316,6 +1481,6 @@
     T, PERF_T, KIND_ORDER, shown, shownRate, small, researchInsights,
     int, decimal, short, pct, duration, seconds, arWord, arTimes, enTimes,
     catalogName, levelLabel, deviceLabel, p95LoadMs, p95LoadOpen, p95Load, errorBreakdown, portalVitals, cleanRelease, deployBuilds, buildGameDiffs,
-    favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, perfRegressions, scorecard, duoSummary, pcHealth, fleetHealth, insights
+    favourites, stuckLevels, verdict, difficultyGrid, returning, regressions, perfRegressions, scorecard, duoSummary, pcHealth, fleetHealth, activeAlerts, insights
   });
 }));

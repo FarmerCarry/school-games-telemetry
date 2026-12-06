@@ -430,9 +430,9 @@ test('the upgrade of a database the schema 4 server wrote (students, links, remo
   const preRecount = answer => {
     const copy = rounded(answer);
     delete copy.kpis.loadBuckets; delete copy.kpis.p95LoadMs; delete copy.kpis.p95LoadOpen;
-    delete copy.kpis.builds;
+    delete copy.kpis.builds; delete copy.kpis.trendWindow;
     delete copy.kpis.portalVitals.fcpSamples; delete copy.kpis.portalVitals.avgFcpMs;
-    for (const d of copy.kpis.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; delete d.p95LoadOpen; delete d.build; }
+    for (const d of copy.kpis.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; delete d.p95LoadOpen; delete d.errorSubs; delete d.cwv; delete d.build; }
     for (const g of copy.kpis.games) { delete g.organic; delete g.trend; delete g.replay.pcRepeatOpens; delete g.loadBuckets; delete g.p95LoadMs; delete g.p95LoadOpen; delete g.errorSubs; }
     for (const list of Object.values(copy.kpis.devices)) for (const d of list) { delete d.loadBuckets; delete d.p95LoadMs; delete d.p95LoadOpen; }
     for (const s of copy.kpis.sources) { delete s.avgSec; delete s.bounce25Rate; }

@@ -119,7 +119,10 @@ export async function makeDemo({ now = NOW, days = OPTIONS.days, sessions = OPTI
       await get(`build-${rel.k.slice(0, 7)}.json`, `/v1/admin/build?k=${encodeURIComponent(rel.k)}&` + q(30));
     }
     const others = kpis30.games.filter(g => !DDA_GAMES.includes(g.slug)).sort((a, b) => b.opens - a.opens || (a.slug < b.slug ? -1 : 1));
-    for (const slug of [...DDA_GAMES, ...others.slice(0, 3).map(g => g.slug)]) await get(`game-${slug}.json`, `/v1/admin/game?slug=${slug}&` + q(30));
+    for (const slug of [...DDA_GAMES, ...others.slice(0, 3).map(g => g.slug)]) {
+      await get(`game-${slug}.json`, `/v1/admin/game?slug=${slug}&` + q(30));
+      await get(`game-device-${slug}.json`, `/v1/admin/game?slug=${slug}&by=device&` + q(30));
+    }
     // Today's play so far in each research file, every page of it.
     for (const file of FILES) {
       let text = '', after = null;

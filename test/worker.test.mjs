@@ -423,6 +423,7 @@ test('every invocation stays inside D1\'s free limits: the upgrade alone (503), 
   // The research reads over frozen, rolled and open days (nothing kept yet, on a new instance each), every export file, and the recount.
   const period = 'from=2026-07-23&to=2026-10-20';
   const research = [['game', '/v1/admin/game?slug=game-0&' + period],
+    ['game by=device', '/v1/admin/game?slug=game-0&by=device&' + period],
     ['stats', '/v1/admin/stats?metrics=hour,sesslen,games,visitlen,flow,persist,fatigue,tier&' + period],
     ['stats of a game', '/v1/admin/stats?metrics=persist,fatigue&slug=game-0&' + period], ['pcs', '/v1/admin/pcs?' + period],
     ['build', '/v1/admin/build?k=5c18c6d2d1c052ad&' + period],
@@ -433,6 +434,7 @@ test('every invocation stays inside D1\'s free limits: the upgrade alone (503), 
   const action = (method, pathname, body) => () => call(next, method, pathname, { body: body && JSON.stringify(body),
     headers: { Authorization: 'Bearer ' + TOKEN, ...(body ? { 'Content-Type': 'application/json' } : {}) } });
   for (const [label, work, limit, sql] of [['kpis', () => admin(next, '/v1/admin/kpis?from=2026-07-23&to=2026-10-20'), 20, /FROM agg_days.*FROM r_day/],
+    ['kpis Today', () => admin(next, '/v1/admin/kpis?from=2026-10-20&to=2026-10-20'), 20],
     ['live', () => admin(next, '/v1/admin/live'), 20], ['settings', () => admin(next, '/v1/admin/settings'), 20], ['settings POST', setZone, 20],
     ['releases GET', () => admin(next, '/v1/admin/releases'), 20],
     ['releases POST', action('POST', '/v1/admin/releases', { k: '5c18c6d2d1c052ad', commitSha: 'abcdef1234567', ref: 'main', title: 'Deploy', gamesAdded: ['road-hopper'] }), 20],
@@ -694,31 +696,30 @@ test('the research reads keep their closed part in D1 for every instance, made a
   clock.now = Date.parse('2026-10-21T01:30:00Z');
   await scheduled(env, '*/5 * * * *');
   await scheduled(env, '*/5 * * * *');
-  // A closed part is made: read from the rollups (a game's: kept in kpi_cache by SQL, which then writes a row).
-  const closed = /^SELECT x\.p AS p/;
+  // A closed part is made: read from the rollups and kept in kpi_cache by SQL (which then writes a row).
   const made = [], execute = env.DB.execute.bind(env.DB);
   env.DB.execute = (statement, ...rest) => {
     const result = execute(statement, ...rest);
-    if (/^INSERT INTO kpi_cache \(key, made, rows\) SELECT (?:\?5, \?6, json_object\('days'|\?4, \?5, \()/.test(statement.sql) && result.meta.changes) made.push(statement.sql);
+    if (/^INSERT INTO kpi_cache \(key, made, rows\) SELECT (?:\?5, \?6|\?4, \?5|\?3, \?4), val FROM \(/.test(statement.sql) && result.meta.changes) made.push(statement.sql);
     return result;
   };
   const paths = ['/v1/admin/game?slug=road-hopper&from=2026-10-19&to=2026-10-20', '/v1/admin/pcs?from=2026-10-19&to=2026-10-20',
-    '/v1/admin/stats?metrics=flow,persist&from=2026-10-19&to=2026-10-20'];
+    '/v1/admin/stats?metrics=flow,persist&from=2026-10-19&to=2026-10-20', '/v1/admin/game?slug=road-hopper&by=device&from=2026-10-19&to=2026-10-20'];
   const read = async instance => {
     const other = { ...env, RATE_PER_MIN: String(instance) }, measure = counted(other), out = [];
     for (const pathname of paths) {
       made.length = 0;
-      const { sql, result } = await measure(() => admin(other, pathname));
+      const { result } = await measure(() => admin(other, pathname));
       assert.equal(result.status, 200, pathname);
-      out.push([result.json(), made.length > 0 || sql.some(text => closed.test(text))]);
+      out.push([result.json(), made.length > 0]);
     }
     return out;
   };
   const first = await read(601);
-  assert.deepEqual(first.map(([, made]) => made), [true, true, true], 'the first instance makes every closed part');
+  assert.deepEqual(first.map(([, made]) => made), [true, true, true, true], 'the first instance makes every closed part');
   clock.now += 60000;
   const second = await read(602);
-  assert.deepEqual(second.map(([, made]) => made), [false, false, false], 'another instance finds them in kpi_cache');
+  assert.deepEqual(second.map(([, made]) => made), [false, false, false, false], 'another instance finds them in kpi_cache');
   assert.deepEqual(second.map(([answer]) => ({ ...answer, clock: null })), first.map(([answer]) => ({ ...answer, clock: null })));
   // A recount re-rolls the days, which raises the rollup version: every kept part is made again, with the same numbers.
   const recount = await call(env, 'POST', '/v1/admin/rebuild', { headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' }, body: '{}' });
@@ -727,7 +728,7 @@ test('the research reads keep their closed part in D1 for every instance, made a
   await scheduled(env, '*/5 * * * *');
   await scheduled(env, '*/5 * * * *');
   const third = await read(603);
-  assert.deepEqual(third.map(([, made]) => made), [true, true, true]);
+  assert.deepEqual(third.map(([, made]) => made), [true, true, true, true]);
   assert.deepEqual(third.map(([answer]) => ({ ...answer, clock: null })), first.map(([answer]) => ({ ...answer, clock: null })));
 });
 
@@ -760,6 +761,7 @@ test('the CPU each admin answer and export page spends in JavaScript (outside SQ
   const periods = Array.from({ length: 7 }, (_, i) => ({ from: '2026-09-' + String(20 + i).padStart(2, '0'), to: '2026-10-22' }));
   const work = {
     kpis: q => store.kpis(q, now), game: q => store.game({ ...q, slug: 'road-hopper' }, now),
+    gameDevices: q => store.gameDevices({ ...q, slug: 'road-hopper' }, now),
     stats: q => store.stats({ ...q, metrics: ['fatigue', 'persist', 'flow'], slug: null }, now),
     pcs: q => store.pcs(q, now), build: q => store.build({ ...q, k: '5c18c6d2d1c052ad' }, now),
     live: () => store.live(now), settings: () => store.settings(now),
@@ -784,7 +786,7 @@ test('the CPU each admin answer and export page spends in JavaScript (outside SQ
   }
   // The KPI answer comes from SQL about once, and no part of an answer goes back to D1 through the Worker.
   for (const name of ['kpis']) assert.ok(ratios[name] < 1.5, `${name}: ${ratios[name].toFixed(2)} times its answer through the binding`);
-  for (const name of ['game', 'stats', 'build']) assert.ok(back[name] < 0.25, `${name}: ${back[name].toFixed(2)} times its answer sent back to D1`);
+  for (const name of ['game', 'gameDevices', 'stats', 'pcs', 'build']) assert.ok(back[name] < 0.25, `${name}: ${back[name].toFixed(2)} times its answer sent back to D1`);
   // Cold uncached kpis now assembles all 64 visible catalog games (~312 levels, ~180 KB JSON);
   // keep it strictly below Cloudflare Workers' 10 ms free-tier CPU ceiling.
   const limit = name => name === 'kpis' ? 8 : name.startsWith('export') ? 3 : 5;

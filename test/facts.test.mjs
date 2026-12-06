@@ -347,6 +347,7 @@ test('every write, pre-read, roll, admin read and purge finds its rows by key: n
   await store.build({ k: fixture.k, compare: 'src', ...q }, at);
   await store.game({ slug: 'road-hopper', ...q }, at);
   await store.game({ slug: 'road-hopper', from: '2026-10-12', to: '2026-10-21' }, at);
+  await store.gameDevices({ slug: 'road-hopper', ...q }, at);
   for (const slug of [null, 'road-hopper']) await store.stats({ ...q, metrics: ['sesslen', 'flow'], slug }, at);
   await store.pcs(q, at);
   const cursors = { sessions: `${R0}.1`, visits: `${R0}.1.1`, rounds: `${R0}.1.1.1`, events: `${R0}.1.fv.42.1.1`, daily_games: '2026-10-19.school.road-hopper', pcs: P1 };
@@ -388,13 +389,15 @@ test('every write, pre-read, roll, admin read and purge finds its rows by key: n
     'INSERT OR IGNORE INTO st_marks', 'UPDATE roll_days SET', 'UPDATE settings SET', 'INSERT INTO live', 'DELETE FROM live', 'INSERT INTO batches',
     'INSERT INTO usage', 'SELECT s.id, s.start_s,', 'INSERT INTO r_stat', 'INSERT INTO r_build_day', 'INSERT INTO r_build_game_day',
     'DELETE FROM r_day', 'INSERT INTO roll_days',
-    'INSERT INTO kpi_cache (key, made, rows) SELECT ?5', "SELECT (SELECT rows -> '$.extras' FROM kpi_cache",
+    'INSERT INTO kpi_cache (key, made, rows) SELECT ?5, ?6, val FROM (SELECT json_object(', "SELECT (SELECT rows -> '$.extras' FROM kpi_cache",
     'SELECT key, rows FROM kpi_cache', 'DELETE FROM st_rounds', 'DELETE FROM r_stat WHERE day = ?1 AND (', 'UPDATE roll_days SET rows',
-    // The research reads: a game, r_stat, PCs, build drilldown, and releases.
-    "INSERT INTO kpi_cache (key, made, rows) SELECT ?5, ?6, json_object('days'", "SELECT json_object('days'",
-    'INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, (SELECT json_group_array(json_array(metric, slug', 'SELECT x.p AS p', 'SELECT p, z, k',
-    'SELECT k FROM st_pcs', 'SELECT json_group_array(json_array(k, wire',
-    "INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, json_object('summary'", "SELECT json_object('summary'",
+    // The research reads: a game, gameDevices, r_stat, PCs, build drilldown, and releases.
+    "INSERT INTO kpi_cache (key, made, rows) SELECT ?5, ?6, val FROM (SELECT json_object('days'", "SELECT json_object('days'",
+    'INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, val FROM (SELECT (SELECT json_group_array(json_array(cores, mem, screen, light',
+    'INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, val FROM (SELECT (SELECT json_group_array(json_array(metric, slug',
+    'INSERT INTO kpi_cache (key, made, rows) SELECT ?3, ?4, val FROM (SELECT (SELECT json_group_array(json_array(p, days',
+    'SELECT p, z, k', 'SELECT k FROM st_pcs', 'SELECT json_group_array(json_array(k, wire',
+    "INSERT INTO kpi_cache (key, made, rows) SELECT ?4, ?5, val FROM (SELECT json_object('summary'", "SELECT json_object('summary'",
     'INSERT INTO releases', 'SELECT k, commit_sha',
     // Export pages of every file.
     ...["SELECT IFNULL(s.s, '') || ',' || IFNULL(s.p", "SELECT IFNULL(s.s, '') || ',' || IFNULL(v.n", "SELECT IFNULL(s.s, '') || ',' || IFNULL(r.n",

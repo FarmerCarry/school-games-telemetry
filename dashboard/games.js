@@ -217,14 +217,14 @@
     else ctx.draw(function () {
       if (c.chart.hidden) return;
       C.barList(c.chart, { name: T.persistTitle, rtl: ctx.rtl(), color: 'var(--s1)', max: 1, track: true, rows: shown.map(function (g) {
-        return { label: ctx.gameName(g.slug), value: g.share || 0, valueText: I.pct(g.share), sub: T.nTimes(g.n), chip: ctx.chipFor(g.n),
+        return { label: ctx.gameName(g.slug), href: '#/game/' + encodeURIComponent(g.slug), value: g.share || 0, valueText: I.pct(g.share), sub: T.nTimes(g.n), chip: ctx.chipFor(g.n),
           tip: { title: ctx.gameName(g.slug), note: ctx.chipFor(g.n, true), rows: [{ value: I.pct(g.share), label: T.persist.same, color: 'var(--s1)', swatch: 'bar' },
             { value: I.pct(g.again), label: T.triedAgain }].concat(g.retryGap == null ? [] : [{ value: T.secondsValue(I.short(g.retryGap)), label: T.retryGapLabel }]) } };
       }) });
     });
     ctx.moreButton(c.foot, 'persist', list.length);
     C.table(c.table, T.persistTitle, [{ label: T.game }, { label: T.persist.same, num: true }, { label: T.triedAgain, num: true }, { label: T.count, num: true }, { label: T.retryGapLabel, num: true }],
-      list.map(function (g) { return [ctx.gameName(g.slug), I.pct(g.share), I.pct(g.again), I.int(g.n), g.retryGap == null ? '—' : T.secondsValue(I.short(g.retryGap))]; }));
+      list.map(function (g) { return [{ node: ctx.link(null, '#/game/' + encodeURIComponent(g.slug), ctx.gameName(g.slug), 'game-link') }, I.pct(g.share), I.pct(g.again), I.int(g.n), g.retryGap == null ? '—' : T.secondsValue(I.short(g.retryGap))]; }));
   }
 
   // Reaction times: the share of reactions in each time band, in the games that measure them.
@@ -264,6 +264,7 @@
       var info = ctx.gameInfo(slug);
       if (info) h('p', { class: 'note' }, head, [info.cats.map(ctx.categoryName).join(' · '), T.players(info.players), T.inputStyle[info.input] || ''].filter(Boolean).join(' · '));
       if (!g) { ctx.note(view, T.gameNoPlay, 'empty'); return; }
+      regressionCallout(ctx, head, k, g);
       var rows = ctx.failed(game) ? [] : R.statRows(game.stats);
       tiles(ctx, head, g, rows);
       if (ctx.failed(game)) ctx.missing(view, game);
@@ -279,6 +280,34 @@
       scores(ctx, view, slug);
     }
   };
+
+  // 7d-vs-prior performance & organic regression callout banner on #/game/<slug>.
+  function regressionCallout(ctx, parent, k, g) {
+    var T = ctx.t(), h = ctx.h, I = ctx.I;
+    var single = { games: [g], trendWindow: k && k.trendWindow };
+    var pReg = I.perfRegressions(single).rows[0] || null;
+    var oReg = I.regressions(single).rows[0] || null;
+    if (!pReg && !oReg) return;
+    var priorDays = (pReg && pReg.priorDays) || (oReg && oReg.priorDays) || (k && k.trendWindow && k.trendWindow.priorDays) || 21;
+    var box = h('div', { class: 'perf-reg-banner game-reg-banner', id: 'game-reg-banner', role: 'status' }, parent);
+    h('strong', { class: 'perf-reg-title' }, box, T.gameRegTitle(priorDays));
+    var listEl = h('ul', { class: 'game-reg-items' }, box);
+    if (pReg && pReg.smoothDropped) {
+      h('li', null, listEl, T.gameRegSmooth(I.pct(pReg.recentSmooth), I.pct(pReg.priorSmooth), String(-Math.round(pReg.smoothDrop * 100)), T.nFrames(pReg.recentFrames)));
+    }
+    if (pReg && pReg.loadJumped) {
+      h('li', null, listEl, T.gameRegLoad(ctx.secondsText(pReg.recentLoadMs), ctx.secondsText(pReg.priorLoadMs), T.deployDeltaSec(pReg.loadJumpMs / 1000), T.nLoads(pReg.recentLoads)));
+    }
+    if (pReg && pReg.errorsSpiked) {
+      h('li', null, listEl, T.gameRegFail(I.pct(pReg.recentFailRate), I.pct(pReg.priorFailRate), '+' + I.decimal(pReg.failJump * 100, 1), T.nOpens(pReg.recentOpens)));
+    }
+    if (oReg && oReg.dropped) {
+      h('li', null, listEl, T.gameRegOrgAvg(T.secondsValue(I.short(oReg.recentAvgSec)), T.secondsValue(I.short(oReg.priorAvgSec)), I.pct(oReg.avgDrop), T.nOpens(oReg.recentOpens)));
+    }
+    if (oReg && oReg.jumped) {
+      h('li', null, listEl, T.gameRegOrgBounce(I.pct(oReg.recentBounce25), I.pct(oReg.priorBounce25), String(Math.round(oReg.bounceJump * 100)), T.nOpens(oReg.recentOpens)));
+    }
+  }
 
   function tiles(ctx, parent, g, rows) {
     var T = ctx.t(), h = ctx.h, I = ctx.I, R = ctx.R, has = ctx.has;
@@ -456,10 +485,14 @@
         else ctx.draw(function () {
           if (c.chart.hidden) return;
           C.barList(c.chart, { name: spec[2], rtl: ctx.rtl(), color: 'var(--s1)', max: max, rows: list.map(function (x) {
-            return { label: other(x[spec[1]], spec[3]), value: x.n, valueText: T.nTimes(x.n), tip: { title: other(x[spec[1]], spec[3]), rows: [{ value: T.nTimes(x.n) }] } };
+            var targetSlug = x[spec[1]];
+            return { label: other(targetSlug, spec[3]), href: targetSlug ? '#/game/' + encodeURIComponent(targetSlug) : '', value: x.n, valueText: T.nTimes(x.n), tip: { title: other(targetSlug, spec[3]), rows: [{ value: T.nTimes(x.n) }] } };
           }) });
         });
-        C.table(c.table, spec[2], [{ label: T.game }, { label: T.count, num: true }], list.map(function (x) { return [other(x[spec[1]], spec[3]), I.int(x.n)]; }));
+        C.table(c.table, spec[2], [{ label: T.game }, { label: T.count, num: true }], list.map(function (x) {
+          var targetSlug = x[spec[1]];
+          return [targetSlug ? { node: ctx.link(null, '#/game/' + encodeURIComponent(targetSlug), ctx.gameName(targetSlug), 'game-link') } : other(targetSlug, spec[3]), I.int(x.n)];
+        }));
       });
     }
     var sources = Object.keys(g.sources || {}).map(function (src) { return { src: src, n: g.sources[src] || 0 }; }).filter(function (x) { return x.n > 0; })
@@ -489,26 +522,35 @@
     ctx.note(box, T.scoreCompare);
   }
 
-  // On the school PCs: smoothness, loading, slow responses, frame-time breakdown, and daily perf trend.
+  // On the school PCs: smoothness, loading, slow responses, frame-time breakdown, daily perf trends,
+  // and on-demand per-device & Light mode breakdown.
   function pcs(ctx, parent, k, slug, game) {
     var T = ctx.t(), I = ctx.I, C = ctx.C, h = ctx.h;
-    var health = I.pcHealth({ games: (k.games || []).filter(function (g) { return g.slug === slug; }), totals: null });
+    var singleGames = (k.games || []).filter(function (g) { return g.slug === slug; });
+    var health = I.pcHealth({ games: singleGames, totals: null, trendWindow: k && k.trendWindow });
+    var pr = I.perfRegressions({ games: singleGames, trendWindow: k && k.trendWindow ? { recentDays: k.trendWindow.recentDays, priorDays: k.trendWindow.priorDays } : null });
+    var dl = pr.fleet, pDays = dl.priorDays || 21;
     var r = health.rows[0];
     var sec = ctx.section(parent, 'game-pcs', T.onPcs0);
     if (!r) { ctx.note(sec, T.noData); return; }
     var box = h('div', { class: 'tiles tiles-small tiles-health' }, sec);
     var tSmooth = ctx.tile(box, 'smooth', T.smooth, r.smooth == null ? '—' : I.pct(r.smooth), '', r.p95Band != null ? T.p95FrameLabel(T.frameBands[r.p95Band]) : T.smoothHint, r.smooth);
-    if (r.frames) ctx.sampleChip(h('div', { class: 'tile-meta' }, tSmooth.el), T.nFrames(r.frames), r.frames < I.PERF_T.MIN_FRAMES);
+    var mSmooth = h('div', { class: 'tile-meta' }, tSmooth.el);
+    if (r.frames) ctx.sampleChip(mSmooth, T.nFrames(r.frames), r.frames < I.PERF_T.MIN_FRAMES);
+    ctx.deltaBadge(mSmooth, 'smooth', dl.smoothDelta, pDays);
     var p95Text = r.p95LoadMs != null ? ctx.p95LoadText(r.p95LoadMs, r.p95LoadOpen) : null;
     var loadHint = p95Text ? T.p95LoadTip(p95Text) : T.loadHint;
     var tLoad = ctx.tile(box, 'load', T.loadTime, r.loadMs == null ? '—' : I.seconds(r.loadMs), r.loadMs == null ? '' : T.secondsUnit, loadHint, r.loadMs);
     ctx.loadMiniBar(tLoad.el, r.loadBuckets, r.p95LoadMs, r.p95LoadOpen);
     var mLoad = h('div', { class: 'tile-meta' }, tLoad.el);
     if (r.loads) ctx.sampleChip(mLoad, T.nLoads(r.loads), r.loads < I.PERF_T.MIN_LOADS);
+    ctx.deltaBadge(mLoad, 'load', dl.loadDeltaMs, pDays);
     var tInput = ctx.tile(box, 'slowInput', T.inputDelay, r.slowInput == null ? '—' : I.pct(r.slowInput), '', T.inputHint, r.slowInput);
     if (r.inputs) ctx.sampleChip(h('div', { class: 'tile-meta' }, tInput.el), T.nInputs(r.inputs), r.inputs < I.PERF_T.MIN_INPUTS);
     var tFail = ctx.tile(box, 'fails', T.fails, I.int(r.fails), '', r.failRate == null ? '' : T.failsHint(I.short(r.failRate * 100)), r.fails);
-    if (r.fails > 0) ctx.errorChips(h('div', { class: 'tile-meta' }, tFail.el), r.errors, r.errorSubs);
+    var mFail = h('div', { class: 'tile-meta' }, tFail.el);
+    if (r.fails > 0) ctx.errorChips(mFail, r.errors, r.errorSubs);
+    ctx.deltaBadge(mFail, 'fail', dl.failDelta, pDays);
     if (r.flags.length) {
       var flags = h('p', { class: 'flags-line' }, sec);
       r.flags.forEach(function (f) { ctx.flagChip(flags, T.flag[f], r.flagLevels[f]); });
@@ -564,6 +606,89 @@
       });
       ctx.perfTrendCharts(sec, perfDays, 'game-perf', { deployByDay: deployByDay, buildByDay: buildByDay });
     }
+    renderGameDevicesDrawer(ctx, sec, slug);
     ctx.link(h('p', { class: 'more-link' }, sec), '#/pcs', T.healthMore);
+  }
+
+  // Collapsible on-demand per-game PC tier & Light Mode breakdown (GET /v1/admin/game?by=device).
+  function renderGameDevicesDrawer(ctx, parent, slug) {
+    var T = ctx.t(), h = ctx.h, I = ctx.I, C = ctx.C;
+    var key = 'gameDev:' + slug, isOpen = !!ctx.state.choice[key];
+    var box = h('div', { class: 'card game-dev-card', id: 'game-devices' }, parent);
+    var head = h('div', { class: 'game-dev-head' }, box);
+    h('h3', { class: 'card-title' }, head, T.gameDevTitle);
+    var btn = h('button', {
+      type: 'button', class: 'btn-quiet',
+      'aria-expanded': String(isOpen), 'aria-controls': 'game-dev-body', 'data-focus': 'game-dev:toggle'
+    }, head, isOpen ? T.gameDevCollapse : T.gameDevExpand);
+    btn.addEventListener('click', function () {
+      ctx.state.choice[key] = !isOpen;
+      ctx.renderView();
+    });
+    if (!isOpen) return;
+    var body = h('div', { class: 'game-dev-body', id: 'game-dev-body' }, box);
+    ctx.note(body, T.gameDevLoading);
+    ctx.getGameDevices(slug).then(function (answer) {
+      if (!body.isConnected) return;
+      body.textContent = '';
+      if (!answer || !answer.devicesRange) { ctx.note(body, T.gameDevNoFacts); return; }
+      if (answer.devicesRange.clamped) ctx.note(body, T.gameDevClamped(answer.devicesRange.days));
+      var dev = answer.devices || {};
+      var dims = [
+        ['cores', T.dims.cores, function (v) { return I.deviceLabel('cores', v, ctx.lang()); }],
+        ['memory', T.dims.memory, function (v) { return I.deviceLabel('memory', v, ctx.lang()); }],
+        ['screen', T.dims.screen, function (v) { return I.deviceLabel('screen', v, ctx.lang()); }],
+        ['lightMode', T.gameDevLightDim, function (v) { return v ? T.gameDevLightOn : T.gameDevLightOff; }]
+      ];
+      var any = dims.some(function (d) { return (dev[d[0]] || []).length > 0; });
+      if (!any) { ctx.note(body, T.gameDevNone); return; }
+      var grid = h('div', { class: 'grid-2 game-dev-grid' }, body);
+      dims.forEach(function (spec) {
+        var rows = dev[spec[0]] || [];
+        if (!rows.length) return;
+        var panel = h('div', { class: 'panel game-dev-panel' }, grid);
+        h('h4', { class: 'panel-title' }, panel, spec[1]);
+        var wrap = h('div', { class: 'table-wrap' }, panel);
+        var table = h('table', { class: 'data game-dev-table' }, wrap);
+        h('caption', { class: 'sr-only' }, table, T.gameDevTitle + ': ' + spec[1]);
+        var cols = [spec[1], T.playSessions, T.smooth, T.loadTime, T.fails];
+        var hr = h('tr', null, h('thead', null, table));
+        cols.forEach(function (lbl, i) { h('th', { scope: 'col', class: i ? 'num' : null }, hr, lbl); });
+        var tbody = h('tbody', null, table);
+        rows.forEach(function (r) {
+          var tr = h('tr', null, tbody);
+          h('th', { scope: 'row' }, tr, spec[2](r.value));
+          var tdSess = h('td', { class: 'num', 'data-label': cols[1] }, tr);
+          h('span', { dir: 'ltr' }, tdSess, I.int(r.sessions));
+          h('span', { class: 'cell-sub' }, tdSess, T.nOpens(r.opens));
+
+          var smoothShown = I.shownRate(r.smoothShare);
+          var smoothLvl = smoothShown != null && (r.frames || 0) >= I.PERF_T.MIN_CHOPPY_FRAMES && smoothShown < I.T.CHOPPY_SMOOTH
+            ? (smoothShown < I.PERF_T.CRIT_SMOOTH ? 'crit' : 'warn') : null;
+          var tdSmooth = h('td', { class: 'num' + (smoothLvl ? ' is-flagged is-' + (smoothLvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': cols[2] }, tr);
+          if (smoothLvl) h('span', { class: 'flag-dot is-' + (smoothLvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, tdSmooth);
+          if (r.frames) tdSmooth.title = T.nFrames(r.frames);
+          var smTxt = I.pct(r.smoothShare);
+          h('span', { dir: C.isNumeric(smTxt) ? 'ltr' : null }, tdSmooth, smTxt);
+
+          var tdLoad = h('td', { class: 'num', 'data-label': cols[3] }, tr);
+          var p95 = I.p95Load(r.loadBuckets, r.p95LoadMs, r.p95LoadOpen);
+          var p95Txt = p95.ms != null ? ctx.p95LoadText(p95.ms, p95.open) : null;
+          if (r.loads) tdLoad.title = [p95Txt ? T.p95LoadTip(p95Txt) : '', T.nLoads(r.loads)].filter(Boolean).join(' · ');
+          var lTxt = ctx.secondsText(r.avgLoadMs);
+          h('span', { dir: C.isNumeric(lTxt) ? 'ltr' : null }, tdLoad, lTxt);
+          if (p95Txt) h('span', { class: 'cell-sub' }, tdLoad, T.p95LoadShort(p95Txt));
+
+          var tdErr = h('td', { class: 'num', 'data-label': cols[4] }, tr);
+          h('span', { dir: 'ltr' }, tdErr, I.int(r.errors || 0));
+          if (r.webglErrors > 0) h('span', { class: 'cell-sub' }, tdErr, T.gameDevWebglErrs(r.webglErrors));
+        });
+      });
+    }, function (f) {
+      if (!body.isConnected) return;
+      body.textContent = '';
+      if (f && f.kind === 'demoMissing') ctx.note(body, T.gameDevDemoMissing);
+      else ctx.note(body, ctx.failureText(f), 'field-error');
+    });
   }
 }());

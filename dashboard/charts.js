@@ -590,7 +590,10 @@
     var barEnd = inline ? W - tail : W;
     rows.forEach(function (row, i) {
       var y = top + i * rowH;
-      var g = s('g', { class: 'mark', role: 'listitem' }, svg);
+      var href = typeof row.href === 'string' && /^#\//.test(row.href) ? row.href : '';
+      var g = href
+        ? s('a', { href: href, class: 'mark bar-link' }, s('g', { role: 'listitem' }, svg))
+        : s('g', { class: 'mark', role: 'listitem' }, svg);
       s('rect', { x: 0, y: y, width: W, height: rowH, class: 'row-hit' }, g);
       var ratio = row.value > 0 ? Math.min(1, row.value / max) : 0;
       var w = ratio > 0 ? Math.max(2, ratio * (barEnd - labelW)) : 0;

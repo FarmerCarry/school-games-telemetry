@@ -332,7 +332,11 @@ export function createHandler(options) {
       case 'live GET': return store.live(t);
       case 'settings GET': return store.settings(t);
       case 'settings POST': return store.updateSettings(settingsBody(body), t);
-      case 'game GET': { const slug = slugParam(query, 'slug'); return store.game({ ...period(), slug }, t); }
+      case 'game GET': {
+        const slug = slugParam(query, 'slug'), by = query.get('by');
+        if (by !== null && by !== '' && by !== 'device') throw new HttpError(400, 'by');
+        return by === 'device' ? store.gameDevices({ ...period(), slug }, t) : store.game({ ...period(), slug }, t);
+      }
       case 'stats GET': { const metrics = metricsParam(query), slug = slugParam(query, 'slug', true); return store.stats({ ...period(), metrics, slug }, t); }
       case 'pcs GET': { const { from, to } = period(); return store.pcs({ from, to }, t); }
       case 'build GET': {

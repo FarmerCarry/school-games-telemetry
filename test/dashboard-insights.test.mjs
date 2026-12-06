@@ -529,6 +529,7 @@ const SHAPES = {
   settings: ['v', 'clock', 'keep', 'storage', 'usage', 'rebuild', 'accepts', 'pcs', 'clearing'],
   settingsClock: [...CLOCK, 'now', 'weekStart', 'weekSource', 'detected', 'factsSince', 'legacyUntil', 'v3Since'],
   game: ['v', 'clock', 'slug', 'range', 'loadBuckets', 'p95LoadMs', 'p95LoadOpen', 'errorSubs', 'daily', 'perfDaily', 'stats', 'flowsIn', 'flowsOut'],
+  gameDevices: ['v', 'clock', 'slug', 'range', 'devicesRange', 'devices'],
   build: ['v', 'build', 'compare', 'range', 'release', 'compareRelease', 'summary', 'compareSummary', 'games', 'clock'],
   stats: ['v', 'clock', 'range', 'metrics', 'slug', 'columns', 'rows'],
   pcs: ['v', 'clock', 'range', 'pcs'],
@@ -537,7 +538,8 @@ const SHAPES = {
 };
 // What the research server adds to the milestone-2 KPI answer, all of which the tabs read.
 const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'portalVitals.samples', 'portalVitals.inpSamples', 'portalVitals.clsSamples', 'portalVitals.fcpSamples', 'portalVitals.avgLcpMs', 'portalVitals.lightModeShare',
-  'loadBuckets[]', 'p95LoadMs', 'p95LoadOpen', 'perfDaily[].day', 'perfDaily[].build', 'perfDaily[].errors.t', 'perfDaily[].loadBuckets[]', 'perfDaily[].p95LoadMs', 'perfDaily[].p95LoadOpen',
+  'trendWindow.recentDays', 'trendWindow.priorDays', 'trendWindow.fleet.recent.allOpens', 'trendWindow.fleet.prior.allOpens',
+  'loadBuckets[]', 'p95LoadMs', 'p95LoadOpen', 'perfDaily[].day', 'perfDaily[].build', 'perfDaily[].errors.t', 'perfDaily[].errorSubs.webgl', 'perfDaily[].cwv.avgLcpMs', 'perfDaily[].loadBuckets[]', 'perfDaily[].p95LoadMs', 'perfDaily[].p95LoadOpen',
   'builds[].build', 'builds[].wire', 'builds[].release', 'builds[].firstDay', 'builds[].lastDay', 'builds[].sessions', 'builds[].opens', 'builds[].smoothShare', 'builds[].avgLoadMs', 'builds[].p95LoadMs', 'builds[].p95LoadOpen', 'builds[].fcpSamples', 'builds[].avgFcpMs', 'builds[].errorSubs.webgl',
   'games[].loadBuckets[]', 'games[].p95LoadMs', 'games[].p95LoadOpen', 'games[].errorSubs.webgl', 'games[].errorSubs.script', 'games[].errorSubs.boot',
   'devices.cores[].loadBuckets[]', 'devices.cores[].p95LoadMs', 'devices.cores[].p95LoadOpen',
@@ -596,12 +598,15 @@ test('demo/ has an answer for every period and page the sample shows, in the sha
   const expected = ['live.json', 'settings.json', 'pcs-30.json'];
   for (const p of PERIODS) expected.push(`kpis-${p}.json`, `stats-${p}.json`);
   for (const f of expected) assert.ok(files.includes(f), 'demo/' + f);
-  const games = files.filter(f => /^game-/.test(f)), builds = files.filter(f => /^build-/.test(f)), exports = files.filter(f => /^export-/.test(f));
-  // Three adaptive games and the three most opened others.
+  const gameDevices = files.filter(f => /^game-device-/.test(f));
+  const games = files.filter(f => /^game-/.test(f) && !/^game-device-/.test(f));
+  const builds = files.filter(f => /^build-/.test(f)), exports = files.filter(f => /^export-/.test(f));
+  // Three adaptive games and the three most opened others (with matching per-device breakdowns).
   assert.equal(games.length, 6);
+  assert.equal(gameDevices.length, 6);
   const D = loadScripts('dictionary.js').SGDictionary;
   assert.deepEqual(exports, D.SERVER_FILES.map(f => `export-${f}.csv`).sort());
-  assert.deepEqual(files.sort(), [...expected, ...games, ...builds, ...exports].sort(), 'no student, cohort or per-age-group answer is left');
+  assert.deepEqual(files.sort(), [...expected, ...games, ...gameDevices, ...builds, ...exports].sort(), 'no student, cohort or per-age-group answer is left');
   const read = f => JSON.parse(made[f]);
   const slugs = new Set(GAME_SLUGS);
   const today = read('settings.json').clock.today;
@@ -631,6 +636,7 @@ test('demo/ has an answer for every period and page the sample shows, in the sha
       'devices.cores[].frames.smoothShare', 'modes[].mode', ...KPI_ADDITIONS]) assert.ok(own.has(p), f + ': ' + p);
     for (const p of KPI_GONE) assert.ok(!own.has(p), f + ': ' + p + ' is gone');
     assert.ok(k.games.every(g => slugs.has(g.slug)), f + ': only the games games.mjs knows');
+    assert.ok(k.games.every(g => g.trend && g.trend.recent && g.trend.prior), f + ': every period keeps 7d-vs-21d trend');
   }
   const live = read('live.json');
   keysOf(live, SHAPES.live, 'live');
@@ -662,6 +668,13 @@ test('demo/ has an answer for every period and page the sample shows, in the sha
     assert.deepEqual(g.stats.columns.slice(0, 3), ['metric', 'k1', 'k2'], 'a game\'s own stats rows have no slug column');
     g.flowsIn.forEach(x => keysOf(x, ['from', 'n'], f + ' flowsIn'));
     g.flowsOut.forEach(x => keysOf(x, ['to', 'n'], f + ' flowsOut'));
+  }
+  for (const f of gameDevices) {
+    const gd = read(f);
+    keysOf(gd, SHAPES.gameDevices, f);
+    assert.equal(f, 'game-device-' + gd.slug + '.json');
+    assert.ok(slugs.has(gd.slug));
+    keysOf(gd.devices, ['cores', 'memory', 'screen', 'lightMode'], f + ' devices');
   }
   for (const slug of ['bubble-bop', 'dino-3d', 'road-hopper']) assert.ok(games.includes('game-' + slug + '.json'), 'the adaptive games have a page: ' + slug);
   const pcs = read('pcs-30.json');
@@ -1374,5 +1387,125 @@ test('P0-1 Schema-8 dashboard insights: fcpSamples, release provenance sanitizat
   assert.ok(TEXT.ar.deployDrillTitle('5c18c6d', '2a94e7c').includes(LRI + '2a94e7c' + PDI));
   assert.ok(!ARABIC_INDIC_DIGITS.test(TEXT.ar.deployDrillSummary(2, 1, 14)));
   assert.ok(!/[<>≤≥]/.test(TEXT.ar.deployDrillShowAll(14)));
+});
+
+test('P1-C: activeAlerts severity ranking, deduplication, quota suppression in demo, trendWindow.priorDays/fleet, and bilingual RTL hygiene', () => {
+  const { SGDashText: TEXT, SG_GAME_INFO: INFO } = loadScripts('insights.js', 'i18n.js', 'names.js');
+  const LRI = '\u2066', PDI = '\u2069';
+  const ARABIC = /[\u0600-\u06FF]/;
+  const ARABIC_INDIC_DIGITS = /[\u0660-\u0669]/;
+
+  // 1. Healthy fleet + healthy quota -> zero alerts (strip stays hidden).
+  const healthyKpis = {
+    totals: { sessions: 40, engagedMinutes: 200, gameOpens: 60, roundsStarted: 60, roundsEnded: 60, errors: 0 },
+    portalVitals: { samples: 30, avgLcpMs: 1400, lcpGoodShare: 0.9, lcpPoorShare: 0, inpSamples: 25, avgInpMs: 90, inpGoodShare: 0.95, inpPoorShare: 0, clsSamples: 30, avgCls: 0.02, clsGoodShare: 1, clsPoorShare: 0 },
+    builds: [{ build: '5c18c6d2d1c052ad', wire: 3, sessions: 40, opens: 60, smoothShare: 0.96, frames: 12000, avgLoadMs: 400, loads: 50, errors: 0, failRate: 0 }],
+    games: [game('alpha', { opens: 60, smooth: 0.96, frames: [9600, 300, 100, 0], loads: 50, loadMs: 400 })],
+    devices: { cores: [{ value: 4, sessions: 40, frames: { counts: [9600, 400, 0, 0], smoothShare: 0.96, stallShare: 0 } }] }
+  };
+  assert.equal(I.activeAlerts(healthyKpis, { settings: { usage: { writes: 5000, reads: 100000 }, storage: { bytes: 5000000 } }, info: INFO }).total, 0);
+
+  // 2. Mixed critical + warning alerts: deterministic ranking (crit before warn; quota -> deploy -> perfReg -> gameHealth -> orgReg -> pcs -> cwv) & per-game deduplication.
+  const noisyKpis = {
+    totals: { sessions: 120, engagedMinutes: 400, gameOpens: 200, roundsStarted: 180, roundsEnded: 160, errors: 18 },
+    trendWindow: {
+      recentDays: 7, priorDays: 14,
+      fleet: {
+        recent: { allOpens: 120, frames: 8000, smoothShare: 0.84, loads: 80, avgLoadMs: 1100, errors: 8, failRate: 0.0667 },
+        prior: { allOpens: 120, frames: 8000, smoothShare: 0.93, loads: 80, avgLoadMs: 650, errors: 1, failRate: 0.0083 }
+      }
+    },
+    portalVitals: { samples: 20, avgLcpMs: 4500, lcpGoodShare: 0.3, lcpPoorShare: 0.5, inpSamples: 20, avgInpMs: 120, inpGoodShare: 0.9, inpPoorShare: 0, clsSamples: 20, avgCls: 0.02, clsGoodShare: 1, clsPoorShare: 0 },
+    builds: [
+      { build: '3f71b40a9e2d6c15', wire: 3, sessions: 60, opens: 100, smoothShare: 0.82, frames: 6000, avgLoadMs: 1400, loads: 50, errors: 8, failRate: 0.08, firstDay: '2026-10-20', lastDay: '2026-10-27' },
+      { build: '2a94e7c10b3f8d62', wire: 3, sessions: 60, opens: 100, smoothShare: 0.94, frames: 6000, avgLoadMs: 500, loads: 50, errors: 1, failRate: 0.01, firstDay: '2026-10-01', lastDay: '2026-10-19' }
+    ],
+    games: [
+      // dino-3d has BOTH perfReg AND critical choppy AND orgReg -> must deduplicate to ONE perfReg alert!
+      game('dino-3d', {
+        opens: 80, smooth: 0.72, frames: [7200, 1200, 1200, 400], loads: 40, loadMs: 1800, errors: { t: 0, x: 6, l: 0 },
+        trend: {
+          recent: { opens: 30, avgSec: 30, bounce25Rate: 0.5, allOpens: 40, frames: 3000, smoothShare: 0.72, loads: 25, avgLoadMs: 1800, errors: 4, failRate: 0.1 },
+          prior: { opens: 30, avgSec: 120, bounce25Rate: 0.1, allOpens: 40, frames: 3000, smoothShare: 0.92, loads: 25, avgLoadMs: 600, errors: 0, failRate: 0 }
+        }
+      }),
+      // rail-rush has critical choppy/fails without perfReg -> appears as gameHealth crit!
+      game('rail-rush', { opens: 60, smooth: 0.75, frames: [7500, 1500, 800, 200], loads: 30, loadMs: 900, errors: { t: 0, x: 4, l: 0 } }),
+      // bubble-bop has moderate organic engagement drop only -> appears as orgReg warn!
+      game('bubble-bop', {
+        opens: 60, smooth: 0.96, frames: [9600, 400, 0, 0], loads: 30, loadMs: 300,
+        trend: {
+          recent: { opens: 25, avgSec: 60, bounce25Rate: 0.25, allOpens: 25, frames: 2500, smoothShare: 0.96, loads: 20, avgLoadMs: 300, errors: 0, failRate: 0 },
+          prior: { opens: 25, avgSec: 100, bounce25Rate: 0.1, allOpens: 25, frames: 2500, smoothShare: 0.96, loads: 20, avgLoadMs: 300, errors: 0, failRate: 0 }
+        }
+      })
+    ],
+    devices: { cores: [{ value: 2, sessions: 25, frames: { counts: [8200, 1000, 700, 100], smoothShare: 0.82, stallShare: 0.01 } }] }
+  };
+  const hotSettings = { usage: { writes: 75000, writesLimit: 100000, reads: 3800000, readsLimit: 5000000 }, storage: { bytes: 50000000, limit: 500000000 } };
+  const pcsSample = { pcs: [{ p: 'a1b2c3d4e5f6', smoothShare: 0.81, flags: ['choppy'] }] };
+  const alerts = I.activeAlerts(noisyKpis, { settings: hotSettings, pcs: pcsSample, info: INFO, demo: false });
+  assert.ok(alerts.critCount >= 4 && alerts.warnCount >= 4, 'has both crit and warn alerts');
+  // Every critical alert precedes every warning alert.
+  const firstWarn = alerts.items.findIndex(x => x.severity === 'warn');
+  assert.ok(firstWarn > 0 && alerts.items.slice(firstWarn).every(x => x.severity === 'warn'), 'crit ranked strictly ahead of warn');
+  // Exact category ordering within criticals: quota -> deploy -> perfReg -> gameHealth!
+  const critCats = alerts.items.slice(0, firstWarn).map(x => x.category);
+  assert.deepEqual(critCats, ['quota', 'deploy', 'perfReg', 'gameHealth']);
+  // Per-game deduplication: dino-3d appears exactly ONCE (as perfReg, not duplicated in gameHealth or orgReg).
+  assert.equal(alerts.items.filter(x => x.slug === 'dino-3d').length, 1);
+  assert.equal(alerts.items.find(x => x.slug === 'dino-3d').category, 'perfReg');
+  assert.equal(alerts.items.find(x => x.category === 'deploy').build, '3f71b40a9e2d6c15');
+  assert.equal(alerts.items.find(x => x.category === 'deploy').href, '#/pcs');
+  assert.equal(alerts.items.find(x => x.kind === 'cwvPoor').category, 'cwv');
+  assert.equal(alerts.items.find(x => x.kind === 'pcsChoppy').href, '#/pcs');
+
+  // Demo mode suppresses quota alerts completely.
+  const demoAlerts = I.activeAlerts(noisyKpis, { settings: hotSettings, info: INFO, demo: true });
+  assert.equal(demoAlerts.items.some(x => x.category === 'quota'), false);
+
+  // 3. perfRegressions / regressions consume trendWindow.priorDays & trendWindow.fleet honestly.
+  const pr = I.perfRegressions(noisyKpis);
+  assert.equal(pr.priorDays, 14);
+  assert.equal(pr.fleet.priorDays, 14);
+  assert.ok(Math.abs(pr.fleet.smoothDelta - (-0.09)) < 1e-9, 'uses trendWindow.fleet recent vs prior');
+  assert.equal(I.regressions(noisyKpis).priorDays, 14);
+  // Demo Today (kpis-1.json) and 7d (kpis-7.json) produce identical fleet deltas to 30d!
+  const k1 = JSON.parse(made['kpis-1.json']), k7 = JSON.parse(made['kpis-7.json']), k30 = JSON.parse(made['kpis-30.json']);
+  assert.deepEqual(I.perfRegressions(k1).fleet, I.perfRegressions(k30).fleet, 'demo Today fleet deltas === 30d');
+  assert.deepEqual(I.perfRegressions(k7).fleet, I.perfRegressions(k30).fleet, 'demo 7d fleet deltas === 30d');
+
+  // 4. Bilingual EN/AR & RTL bidi hygiene for all P1-C i18n keys.
+  for (const key of ['dailyErrorRate', 'dailyCwv', 'errorCausesCol', 'alertsTitle', 'alertsShow', 'alertsHide', 'alertsOpen',
+    'gameDevTitle', 'gameDevExpand', 'gameDevCollapse', 'gameDevLoading', 'gameDevNone', 'gameDevNoFacts', 'gameDevDemoMissing',
+    'gameDevLightDim', 'gameDevLightOn', 'gameDevLightOff']) {
+    assert.ok(TEXT.en[key] && ARABIC.test(TEXT.ar[key]), key);
+    assert.ok(!/[<>≤≥]/.test(TEXT.ar[key]), 'AR ' + key + ' avoids mirrored </>');
+    assert.ok(!ARABIC_INDIC_DIGITS.test(TEXT.ar[key]), 'AR ' + key + ' uses Western digits');
+  }
+  assert.equal(TEXT.en.delta7d('-6pp', 14), '-6pp vs prior 14d');
+  assert.equal(TEXT.en.deltaStableFor(14), 'steady vs prior 14d');
+  assert.ok(TEXT.ar.delta7d('-6pp', 10).includes(LRI + '-6pp' + PDI) && TEXT.ar.delta7d('-6pp', 10).includes('10 أيام سابقة'));
+  assert.ok(TEXT.ar.delta7d('-6pp', 21).includes('21 يومًا سابقًا'));
+  assert.ok(TEXT.ar.gameRegTitle(14).includes('14 يومًا سابقًا'));
+  assert.ok(!/[<>≤≥]/.test(TEXT.ar.gameRegOrgBounce('45%', '15%', '30', '30 فتحًا')));
+  assert.ok(!ARABIC_INDIC_DIGITS.test(TEXT.ar.alertsDeployReg('3f71b40', 'سلاسة -10 نقطة')));
+  assert.ok(TEXT.ar.alertsDeployReg('3f71b40', '').includes(LRI + '3f71b40' + PDI));
+  assert.ok(TEXT.ar.gameDevClamped(30).includes('30 يومًا'));
+  assert.ok(TEXT.ar.gameDevWebglErrs(2).includes(LRI + 'WebGL' + PDI));
+  // Arabic-unit strings must NOT be wrapped in LRI...PDI (would flip number/unit order in RTL),
+  // while pure-numeric / signed tokens ARE isolated and never leak English 's' units.
+  const arLoad = TEXT.ar.gameRegLoad('1.5 ث', '0.9 ث', TEXT.ar.deployDeltaSec(0.6), '20 تحميل');
+  assert.ok(!arLoad.includes(LRI + '1.5 ث' + PDI) && !arLoad.includes(LRI + '0.9 ث' + PDI), 'AR gameRegLoad keeps Arabic units outside LRI');
+  assert.ok(arLoad.includes(LRI + '+0.6' + PDI + ' ث') && !/\d\s*s\b/.test(arLoad), 'AR gameRegLoad uses localized Arabic seconds');
+  const arOrg = TEXT.ar.gameRegOrgAvg('45 ث', '120 ث', '62%', '30 فتحًا');
+  assert.ok(!arOrg.includes(LRI + '45 ث' + PDI) && arOrg.includes(LRI + '-62%' + PDI), 'AR gameRegOrgAvg isolates only signed drop');
+  const arCwvSec = TEXT.ar.alertsCwvPoor(TEXT.ar.cwvMetrics.lcp, '4.2 ث', '30%');
+  assert.ok(!arCwvSec.includes(LRI + '4.2 ث' + PDI) && arCwvSec.includes(LRI + '30%' + PDI), 'AR alertsCwvPoor keeps Arabic seconds outside LRI');
+  const arCwvCls = TEXT.ar.alertsCwvPoor(TEXT.ar.cwvMetrics.cls, '0.310', '40%');
+  assert.ok(arCwvCls.includes(LRI + '0.310' + PDI), 'AR alertsCwvPoor isolates pure-numeric CLS');
+  const arOrgDrop = TEXT.ar.alertsOrgDrop('30 ث', '120 ث', '75%');
+  assert.ok(!arOrgDrop.includes(LRI + '30 ث' + PDI) && arOrgDrop.includes('(' + LRI + '-75%' + PDI + ')'), 'AR alertsOrgDrop isolates signed percentage');
+  assert.equal(TEXT.en.alertsOrgDrop('30 s', '120 s', '75%'), '30 s / 120 s (-75%)');
 });
 
