@@ -309,8 +309,19 @@ test('the upgrade from schema 4 on a database seeded with students and age bands
   }
   assert.deepEqual(await leftovers(db), NONE);
   const after1 = await kept(db);
-  for (const table of Object.keys(before)) assert.deepEqual(after1[table], before[table], 'the facts and the rollups as schema 5 wrote them: ' + table);
-  assert.deepEqual(await answers(openStore(db), '2026-10-01', '2026-10-24', at + DAY_MS), said);
+  // Respecting the daily write guard on a 64-game catalog, clearing can span past UTC midnight
+  // and roll the empty day `at` (2026-10-24) into roll_days; every other table stays identical.
+  for (const table of Object.keys(before)) {
+    const actual = table === 'roll_days' ? after1[table].filter(r => r.day <= '2026-10-23') : after1[table];
+    assert.deepEqual(actual, before[table], 'the facts and the rollups as schema 5 wrote them: ' + table);
+  }
+  assert.ok(after1.roll_days.filter(r => r.day > '2026-10-23').every(r => r.dirty === 0));
+  const afterAns = await answers(openStore(db), '2026-10-01', '2026-10-24', at + DAY_MS);
+  if (after1.roll_days.some(r => r.day === '2026-10-24')) {
+    assert.equal(afterAns.stats.range.rolledThrough, '2026-10-24');
+    afterAns.stats.range.rolledThrough = said.stats.range.rolledThrough;
+  }
+  assert.deepEqual(afterAns, said);
   // Nothing of the codes is left in the database file either.
   db.compact();
   const bytes = fs.readFileSync(file);
@@ -321,7 +332,7 @@ test('the upgrade from schema 4 on a database seeded with students and age bands
     .bind(String(before.st_sessions.at(-1).id))]);
   const again = await clearAll(db, at + 3 * 3600000);
   assert.ok(again.every(run => run.written <= run.statements + 2), 'no row is written again: ' + JSON.stringify(again));
-  assert.deepEqual(await kept(db), before);
+  assert.deepEqual(await kept(db), after1);
   db.close();
 });
 
@@ -418,16 +429,20 @@ test('the upgrade of a database the schema 4 server wrote (students, links, remo
   // schema 4's existing rollup rows still hold default 0s for schema-6/7 fields.
   const preRecount = answer => {
     const copy = rounded(answer);
-    delete copy.kpis.loadBuckets; delete copy.kpis.p95LoadMs;
-    for (const d of copy.kpis.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; }
-    for (const g of copy.kpis.games) { delete g.organic; delete g.trend; delete g.replay.pcRepeatOpens; delete g.loadBuckets; delete g.p95LoadMs; delete g.errorSubs; }
-    for (const list of Object.values(copy.kpis.devices)) for (const d of list) { delete d.loadBuckets; delete d.p95LoadMs; }
+    delete copy.kpis.loadBuckets; delete copy.kpis.p95LoadMs; delete copy.kpis.p95LoadOpen;
+    for (const d of copy.kpis.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; delete d.p95LoadOpen; }
+    for (const b of copy.kpis.builds) { delete b.loadBuckets; delete b.p95LoadMs; delete b.p95LoadOpen; }
+    for (const g of copy.kpis.games) { delete g.organic; delete g.trend; delete g.replay.pcRepeatOpens; delete g.loadBuckets; delete g.p95LoadMs; delete g.p95LoadOpen; delete g.errorSubs; }
+    for (const list of Object.values(copy.kpis.devices)) for (const d of list) { delete d.loadBuckets; delete d.p95LoadMs; delete d.p95LoadOpen; }
     for (const s of copy.kpis.sources) { delete s.avgSec; delete s.bounce25Rate; }
-    for (const p of copy.pcs.pcs) { delete p.loadBuckets; delete p.p95LoadMs; }
+    for (const p of copy.pcs.pcs) { delete p.loadBuckets; delete p.p95LoadMs; delete p.p95LoadOpen; }
+    if (copy['export pcs']) {
+      copy['export pcs'] = copy['export pcs'].replace(/[^\n]+/g, line => line.split(',').slice(0, 17).join(','));
+    }
     for (const [k, v] of Object.entries(copy)) {
       if (k.startsWith('game ')) {
-        delete v.loadBuckets; delete v.p95LoadMs; delete v.errorSubs;
-        for (const d of v.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; delete d.errorSubs; }
+        delete v.loadBuckets; delete v.p95LoadMs; delete v.p95LoadOpen; delete v.errorSubs;
+        for (const d of v.perfDaily) { delete d.loadBuckets; delete d.p95LoadMs; delete d.p95LoadOpen; delete d.errorSubs; }
         v.stats.rows = v.stats.rows.filter(r => r[0] !== 'visitlen');
       }
     }

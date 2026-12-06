@@ -15,13 +15,21 @@
   // The download in progress (it outlives a redraw of the tab): { job, from, to, phase:
   // 'fetch' | 'zip' | 'done' | 'stopped' | 'failed' | 'cancelled', progress, result, failure }.
   var current = null;
+  function clearCurrent() {
+    if (current && current.url) {
+      try { URL.revokeObjectURL(current.url); } catch (e) { /* ignore */ }
+    }
+    current = null;
+  }
 
   tabs.data = {
+    reset: clearCurrent,
     load: function (ctx) {
       var scripts = ctx.loadScripts(['dictionary.js', 'zip.js', 'export.js']);
       var settings = ctx.demo() ? ctx.get('settings', {}) : ctx.request('/v1/admin/settings');
       return Promise.all([scripts, settings, ctx.part(ctx.get('kpis', {}))]).then(function (x) {
-        ctx.state.settings = x[1];
+        if (ctx.applySettings) ctx.applySettings(x[1]);
+        else ctx.state.settings = x[1];
         return { settings: x[1], kpis: x[2] };
       });
     },
@@ -84,6 +92,7 @@
     };
   }
   function start(ctx, data, opts) {
+    clearCurrent();
     var from = opts.from, to = opts.to;
     var job = window.SGExport.job({ from: from, to: to, part: opts.part || 1, file: opts.file, after: opts.after, page: pageOf(ctx, from, to),
       onProgress: function (p) { if (current && current.job === job) { current.progress = p; drawProgress(ctx); } } });
@@ -99,6 +108,9 @@
       drawProgress(ctx);
       return job.zip(extras(ctx, data, current.from, current.to), new Date()).then(function (result) {
         if (!current || current.job !== job) return;
+        if (current.url) {
+          try { URL.revokeObjectURL(current.url); } catch (e) { /* ignore */ }
+        }
         current.result = result;
         current.url = URL.createObjectURL(result.blob);
         if (how === 'stopped' && !ctx.demo()) {
@@ -114,7 +126,7 @@
       });
     }).catch(function (f) {
       if (!current || current.job !== job) return;
-      if (f && f.kind === 'wrong') { ctx.refreshView(); return; }
+      if (f && f.kind === 'wrong') { clearCurrent(); ctx.refreshView(); return; }
       current.phase = 'failed';
       current.failure = f;
       ctx.renderView();
@@ -158,18 +170,21 @@
       var resume = h('div', { class: 'resume', id: 'exportResume', role: 'note' }, box);
       h('p', null, resume, T.exportResume(ctx.longDay(saved.from) + ' – ' + ctx.longDay(saved.to), saved.file + '.csv', ctx.longDay(saved.day), saved.part));
       var more = h('button', { type: 'button', class: 'btn-primary', id: 'exportContinue', 'data-focus': 'export:continue' }, resume, T.exportContinue(saved.part));
-      more.addEventListener('click', function () { start(ctx, data, { from: saved.from, to: saved.to, part: saved.part, file: saved.file, after: saved.after, estimate: est }); });
+      more.addEventListener('click', function () {
+        var resumeEst = saved.from === r.from && saved.to === r.to ? est : null;
+        start(ctx, data, { from: saved.from, to: saved.to, part: saved.part, file: saved.file, after: saved.after, estimate: resumeEst });
+      });
       var drop = h('button', { type: 'button', class: 'btn-link', 'data-focus': 'export:forget' }, resume, T.exportForgetPart);
       drop.addEventListener('click', function () { ctx.store.save(SAVED, null); ctx.renderView(); });
     }
-    if (est && !busy) {
+    if (est && !busy && !ctx.demo()) {
       h('p', { class: 'export-cost', id: 'exportCost' }, box, T.exportCost(est.rows, I.pct(est.share)));
-      if (est.stops && !ctx.demo()) ctx.note(box, T.exportStops);
+      if (est.stops) ctx.note(box, T.exportStops);
     }
     var actions = h('div', { class: 'export-actions' }, box);
     if (!busy) {
       var b = h('button', { type: 'button', class: 'btn-primary', id: 'exportBtn', 'data-focus': 'export:start' }, actions, T.exportStart);
-      b.addEventListener('click', function () { start(ctx, data, { from: from, to: to, estimate: est }); });
+      b.addEventListener('click', function () { start(ctx, data, { from: from, to: to, estimate: ctx.demo() ? null : est }); });
     }
     if (!current) return;
     var status = h('div', { class: 'export-status' }, box);
@@ -276,10 +291,17 @@
         if (item.value === current) return;
         b.disabled = true;
         ctx.request('/v1/admin/settings', 'POST', body(item.value)).then(function (next) {
-          ctx.state.settings = next;
           saved[id] = Date.now();
-          ctx.loadSettings();
-          ctx.refreshView();
+          if (ctx.applySettings) ctx.applySettings(next);
+          else ctx.state.settings = next;
+          var v = ctx.state.views && ctx.state.views.data;
+          if (v && v.data) {
+            v.data.settings = next;
+            v.json = JSON.stringify(v.data);
+            ctx.renderView();
+          } else {
+            ctx.refreshView();
+          }
         }, function (f) {
           b.disabled = false;
           status.textContent = f && f.kind === 'server' && f.body && f.body.error === 'storage' ? T.keepTooBig : f && f.kind === 'busy' ? ctx.failureText(f) : T.settingFailed;
@@ -324,7 +346,8 @@
     ctx.tile(box, 'writes', T.writesToday, w == null ? '—' : I.pct(w), '', T.writesHint(I.int(u.writes || 0), I.int(u.writesLimit || 0)), w);
     ctx.tile(box, 'reads', T.readsToday, r == null ? '—' : I.pct(r), '', T.readsHint(I.int(u.reads || 0), I.int(u.readsLimit || 0)), r);
     var mb = st.bytes != null ? st.bytes / 1e6 : null;
-    ctx.tile(box, 'storage', T.databaseSize, mb == null ? '—' : I.int(mb), mb == null ? '' : T.mb, T.storageLine(I.int(mb || 0), I.int((st.limit || 5e8) / 1e6)), mb);
+    var mbText = mb == null ? '—' : I.short(mb);
+    ctx.tile(box, 'storage', T.databaseSize, mbText, mb == null ? '' : T.mb, T.storageLine(mb == null ? '0' : I.short(mb), I.int((st.limit || 5e8) / 1e6)), mb);
     ctx.tile(box, 'batchEvery', T.batchEvery, u.batchEvery ? I.int(u.batchEvery) : '—', u.batchEvery ? T.secondsUnit : '', T.batchEveryHint, u.batchEvery || null);
     if (w != null && r != null) ctx.note(sec, T.freePlan(I.pct(w), I.pct(r)));
     if (st.trimmedBefore) ctx.note(sec, T.trimmedNote(ctx.dayText(st.trimmedBefore, { day: 'numeric', month: 'short', year: 'numeric' })));

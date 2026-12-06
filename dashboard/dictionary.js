@@ -82,7 +82,12 @@
       c('timer_minutes', 'integer', 'min', '', 'The minutes of the first classroom timer started in the session; empty without a timer.' + OLD,
         'دقائق أول مؤقت صفي بدأ في الجلسة؛ فارغ إن لم يُستخدم مؤقت.' + OLD_AR, 'ct'),
       c('timer_ended', 'flag', '', '0, 1', '1 when a classroom timer ran out in the session, 0 when one was started but did not run out; empty without a timer.',
-        '1 إذا انتهى وقت مؤقت صفي في الجلسة، و0 إذا بدأ مؤقت ولم ينتهِ وقته؛ فارغ إن لم يُستخدم مؤقت.', 'ct')
+        '1 إذا انتهى وقت مؤقت صفي في الجلسة، و0 إذا بدأ مؤقت ولم ينتهِ وقته؛ فارغ إن لم يُستخدم مؤقت.', 'ct'),
+      c('lcp_ms', 'integer', 'ms', '', 'Largest Contentful Paint of the portal page.', 'زمن رسم أكبر عنصر في صفحة البوابة.', 'pw.lcp'),
+      c('inp_ms', 'integer', 'ms', '', 'Worst Interaction to Next Paint on the portal page.', 'أسوأ زمن استجابة للتفاعل في صفحة البوابة.', 'pw.inp'),
+      c('cls_x1000', 'integer', '', '', 'Cumulative Layout Shift of the portal page, multiplied by 1000.', 'مجموع إزاحة تخطيط صفحة البوابة مضروبًا في 1000.', 'pw.cls'),
+      c('fcp_ms', 'integer', 'ms', '', 'First Contentful Paint of the portal page.', 'زمن أول رسم لمحتوى صفحة البوابة.', 'pw.fcp'),
+      c('gfx_light', 'flag', '', '0, 1', '1 when light graphics mode was active in the session, 0 otherwise.', '1 إذا كان وضع الرسومات الخفيفة مفعّلًا في الجلسة، و0 خلاف ذلك.', 'pw.light')
     ]) },
     { file: 'visits', from: 'server', one: ['game visit (a game opened in a session)', 'زيارة لعبة (لعبة فُتحت في جلسة)'], columns: [
       SESSION,
@@ -122,7 +127,10 @@
       c('closed', 'flag', '', '0, 1', '1 when the game was closed in the usual way; 0 when the page closed first (its minutes still count).',
         '1 إذا أُغلقت اللعبة بالطريقة المعتادة؛ 0 إذا أُغلقت الصفحة قبلها (وتبقى دقائقها محسوبة).', 'gx'),
       c('previous_game', 'text', 'slug', '', 'The game opened just before in the session; empty for the first.', 'اللعبة التي فُتحت قبلها مباشرة في الجلسة؛ فارغ للأولى.', 'go.n'),
-      c('next_game', 'text', 'slug', '', 'The game opened just after in the session; empty for the last.', 'اللعبة التي فُتحت بعدها مباشرة في الجلسة؛ فارغ للأخيرة.', 'go.n')
+      c('next_game', 'text', 'slug', '', 'The game opened just after in the session; empty for the last.', 'اللعبة التي فُتحت بعدها مباشرة في الجلسة؛ فارغ للأخيرة.', 'go.n'),
+      c('err_sub', 'category', '', 'webgl, script, reject, boot, timeout, load, other',
+        'More specific cause when a game failed to start: a WebGL error, script exception, unhandled rejection, boot failure, timeout, load error or other; empty when none.',
+        'سبب أدقّ عند تعذّر بدء اللعبة: خطأ رسومات WebGL، أو خطأ برمجي، أو وعد غير معالَج، أو فشل بدء التشغيل، أو انتهاء المهلة، أو خطأ تحميل، أو غير ذلك؛ فارغ إذا لم يوجد.', 'er.sub')
     ] },
     { file: 'rounds', from: 'server', one: ['round of a game', 'جولة في لعبة'], columns: [
       SESSION,
@@ -209,7 +217,14 @@
       share('stall_share', 'Picture updates over 250 ms / all picture updates.', 'تحديثات الصورة التي تجاوزت 250 ملّي ثانية / كل تحديثات الصورة.', 'gx.f', FRAMES),
       c('avg_load_ms', 'integer', 'ms', '', 'The mean time a game took to load.', 'متوسط مدة تحميل اللعبة.', 'ld.loadMs'),
       share('slow_input_share', 'Key presses and clicks answered in 50 ms or more / all of them.', 'ضغطات المفاتيح والنقرات التي استُجيب لها في 50 ملّي ثانية فأكثر / كلها.', 'gx.il'),
-      count('failures', 'Games that failed to start.', 'الألعاب التي تعذّر بدؤها.', 'er')
+      count('failures', 'Games that failed to start.', 'الألعاب التي تعذّر بدؤها.', 'er'),
+      count('ld_lt250', 'Game loads under 250 ms.', 'مرات تحميل الألعاب في أقل من 250 ملّي ثانية.', 'ld.loadMs'),
+      count('ld_lt500', 'Game loads from 250 to under 500 ms.', 'مرات تحميل الألعاب من 250 إلى أقل من 500 ملّي ثانية.', 'ld.loadMs'),
+      count('ld_lt1000', 'Game loads from 500 to under 1000 ms.', 'مرات تحميل الألعاب من 500 إلى أقل من 1000 ملّي ثانية.', 'ld.loadMs'),
+      count('ld_lt2500', 'Game loads from 1000 to under 2500 ms.', 'مرات تحميل الألعاب من 1000 إلى أقل من 2500 ملّي ثانية.', 'ld.loadMs'),
+      count('ld_ge2500', 'Game loads of 2500 ms or more.', 'مرات تحميل الألعاب في 2500 ملّي ثانية فأكثر.', 'ld.loadMs'),
+      c('p95_load_ms', 'integer', 'ms', '', 'Estimated 95th-percentile game load time from the load buckets (2500 when 95th percentile is 2500 ms or more); empty without loads.',
+        'تقدير المئين 95 لزمن تحميل الألعاب من فئات التحميل (2500 عندما يكون المئين 95 مساويًا لـ 2500 ملّي ثانية فأكثر)؛ فارغ دون تحميلات.', 'ld.loadMs')
     ]) },
     { file: 'games', from: 'browser', one: ['game of the games site', 'لعبة من موقع الألعاب'], columns: [
       c('game', 'text', 'slug', '', 'The game’s id (the game column of the other files).', 'معرّف اللعبة (عمود game في الملفات الأخرى).', 'js/catalog.js'),

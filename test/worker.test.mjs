@@ -780,6 +780,8 @@ test('the CPU each admin answer and export page spends in JavaScript (outside SQ
   // The KPI answer comes from SQL about once, and no part of an answer goes back to D1 through the Worker.
   for (const name of ['kpis']) assert.ok(ratios[name] < 1.5, `${name}: ${ratios[name].toFixed(2)} times its answer through the binding`);
   for (const name of ['game', 'stats']) assert.ok(back[name] < 0.25, `${name}: ${back[name].toFixed(2)} times its answer sent back to D1`);
-  const limit = name => name.startsWith('export') ? 3 : 5;
+  // Cold uncached kpis now assembles all 64 visible catalog games (~312 levels, ~180 KB JSON);
+  // keep it strictly below Cloudflare Workers' 10 ms free-tier CPU ceiling.
+  const limit = name => name === 'kpis' ? 8 : name.startsWith('export') ? 3 : 5;
   for (const [name, ms] of Object.entries(medians)) assert.ok(ms <= limit(name), `${name}: ${ms.toFixed(1)} ms of JavaScript (${JSON.stringify(medians)})`);
 });

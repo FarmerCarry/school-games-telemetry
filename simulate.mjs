@@ -22,11 +22,12 @@
  * age, no profile fields), except on three PCs that still run the old portal (wire
  * version 2), whose batches still carry an age band, a profile's session-start fields and
  * level-ups, as an old PC's would; the server ignores them. One PC gets a new code every
- * night. Games come from js/catalog.js (a built-in list when the catalog is not next to
- * this folder): the 3 DDA games adapt their tier, local two-player games have duo rounds,
- * 25 games show a tutorial, and the games without a score send none. Skill rises with
- * log(attempt), faster for older children; children tire after 20 minutes; how often a
- * child retries after a loss depends on the game. Batches go out as the sink sends them:
+ * night. Games and metadata (DDA, WebGL, local two-player, tutorials, scores, frames) come
+ * from ../school-games/js/catalog.js (or SG_SITE_DIR, falling back to dashboard/names.js and
+ * scores.js): v3 PCs roll through three releases (baseline, a regressed deploy 16 days before
+ * today, and a recovery deploy 5 days before today) so deploy markers and per-deploy quality
+ * gates are exercised. Skill rises with log(attempt), faster for older children; children tire
+ * after 20 minutes; how often a child retries after a loss depends on the game. Batches go out
  * 60 seconds after the first waiting event (20 for the old portal), at every game close and
  * at the session's end; a few PCs are offline for a while and deliver late. The same seed
  * always gives the same batches, so a repeated run adds nothing. Every batch is checked
@@ -42,10 +43,59 @@ import { MAX_EVENTS, validateBatch } from './schema.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DAY_MS = 86400000;
-const BUILD = '5c18c6d2d1c052ad', OLD_BUILD = '0e3f2b9a7c41d258';
+const BUILD = '5c18c6d2d1c052ad', PREV_BUILD_2 = '3f71b40a9e2d6c15', PREV_BUILD_1 = '2a94e7c10b3f8d62', OLD_BUILD = '0e3f2b9a7c41d258';
+// Three v3 releases across the simulated history (baseline -> regressed deploy -> perf-recovery hotfix)
+// so demo datasets exercise daily deploy markers and per-deploy quality gates.
+const RELEASES = {
+  baseline:  { build: PREV_BUILD_1, loadMult: 1.0,  strainMult: 1.0, lcpAdd: 0,    inpAdd: 0,   errMult: 1.0 },
+  regressed: { build: PREV_BUILD_2, loadMult: 1.55, strainMult: 2.3, lcpAdd: 580,  inpAdd: 45,  errMult: 2.2 },
+  current:   { build: BUILD,        loadMult: 0.9,  strainMult: 0.9, lcpAdd: -150, inpAdd: -15, errMult: 0.85 },
+  legacy:    { build: OLD_BUILD,    loadMult: 1.0,  strainMult: 1.0, lcpAdd: 0,    inpAdd: 0,   errMult: 1.0 }
+};
 const ZONE = 'Asia/Riyadh', OFFSET_MS = 3 * 3600000;
 const FALLBACK_GAMES = ['bubble-bop', 'road-hopper', 'dino-3d', 'neon-slope', 'tank-splat', 'block-burst', 'merge-2048', 'snake-arena',
   'hoop-heads', 'candy-rope', 'maze-dash', 'paint-grab', 'pizza-clicker', 'air-hockey', 'tic-tac-toe'];
+
+// Locate the games site checkout the same way dashboard/make-names.mjs does:
+// SG_SITE_DIR, legacy parent checkout (../js/catalog.js), or sibling ../school-games.
+const SITE_ROOT = process.env.SG_SITE_DIR
+  ? path.resolve(process.env.SG_SITE_DIR)
+  : fs.existsSync(path.join(HERE, '../js/catalog.js'))
+    ? path.resolve(HERE, '..')
+    : fs.existsSync(path.join(HERE, '../school-games/js/catalog.js'))
+      ? path.resolve(HERE, '../school-games')
+      : '';
+
+function loadDashboardMeta() {
+  const w = {};
+  try { vm.runInNewContext(fs.readFileSync(path.join(HERE, 'dashboard/names.js'), 'utf8'), { window: w }); } catch { /* optional */ }
+  try { vm.runInNewContext(fs.readFileSync(path.join(HERE, 'dashboard/scores.js'), 'utf8'), { window: w }); } catch { /* optional */ }
+  return { names: w.SG_GAME_NAMES || null, info: w.SG_GAME_INFO || null, scores: w.SG_SCORES || null };
+}
+
+function loadSiteCatalog() {
+  if (!SITE_ROOT) return null;
+  try {
+    const window = {};
+    vm.runInNewContext(fs.readFileSync(path.join(SITE_ROOT, 'js/catalog.js'), 'utf8'), { window });
+    return Array.isArray(window.GAMES) ? window.GAMES : null;
+  } catch {
+    return null;
+  }
+}
+
+function usesInSite(slug, pattern) {
+  if (!SITE_ROOT) return null;
+  try {
+    const dir = path.join(SITE_ROOT, 'games', slug);
+    return fs.readdirSync(dir).some(name => /\.(?:js|html)$/.test(name) && pattern.test(fs.readFileSync(path.join(dir, name), 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+const DASH_META = loadDashboardMeta();
+const SITE_CATALOG = loadSiteCatalog();
 
 function parseArgs(args) {
   const options = { url: 'http://127.0.0.1:8787', sessions: null, seed: 1, db: '', days: 28,
@@ -88,14 +138,15 @@ function random(seed) {
 const hashString = text => { let h = 2166136261; for (const c of text) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return h >>> 0; };
 
 function catalogSlugs() {
-  try {
-    const window = {};
-    vm.runInNewContext(fs.readFileSync(path.join(HERE, '../js/catalog.js'), 'utf8'), { window });
-    const slugs = window.GAMES.filter(g => !g.hidden).map(g => g.slug);
+  if (SITE_CATALOG) {
+    const slugs = SITE_CATALOG.filter(g => !g.hidden).map(g => g.slug);
     return slugs.includes('bubble-bop') ? slugs : ['bubble-bop', ...slugs];
-  } catch {
-    return FALLBACK_GAMES;
   }
+  if (DASH_META.names) {
+    const slugs = Object.keys(DASH_META.names).filter(s => s !== 'critter-mart');
+    return slugs.includes('bubble-bop') ? slugs : ['bubble-bop', ...slugs];
+  }
+  return FALLBACK_GAMES;
 }
 
 /* --------------------------------------------------------- game traits */
@@ -110,8 +161,8 @@ function gameTraits(slug) {
     dda: starter || r.chance(0.5),
     winRate: starter ? 0.9 : 0.35 + r.next() * 0.4,
     roundSec: r.int(20, 90),
-    loadMs: r.int(180, 1600),
-    heavy: r.chance(0.25) // a 3D or busy game that strains slow PCs
+    loadMs: r.int(180, 1400),
+    heavy: WEBGL_GAMES.has(slug) || r.chance(0.15) // 3D WebGL or busy games that strain slow PCs
   };
 }
 
@@ -132,11 +183,44 @@ function spread(r, total, weights) {
 }
 
 /* --------------------------------------------------------- the v3 school */
-const DDA_GAMES = new Set(['bubble-bop', 'dino-3d', 'road-hopper']);
-const WEBGL_GAMES = new Set(['dino-3d', 'neon-slope', 'block-world', 'splat-strike', 'desk-karts', 'toy-castle', 'skybound-golf', 'rail-rush']);
-const DUO_GAMES = new Set(['air-hockey', 'hoop-heads', 'wacky-soccer', 'sumo-bonk', 'pool-party', 'fire-and-ice', 'connect-four', 'tic-tac-toe']);
-const NO_SCORE = new Set(['block-world', 'connect-four', 'critter-mart', 'pizza-clicker', 'tank-splat', 'tic-tac-toe']);
-const NO_FRAMES = new Set(['connect-four', 'tic-tac-toe', 'typing-test']);
+const FALLBACK_DDA = new Set(['bubble-bop', 'dino-3d', 'road-hopper']);
+const FALLBACK_WEBGL = new Set(['air-hockey', 'chaos-island', 'desk-karts', 'dino-3d', 'egg-rush', 'fire-and-ice', 'free-kick',
+  'hoop-heads', 'juicy-drop', 'keyboard-obby', 'magic-crayon', 'neon-slope', 'rail-rush', 'road-hopper', 'skybound-golf',
+  'splat-strike', 'toy-castle']);
+const FALLBACK_DUO = new Set(['air-hockey', 'balloon-blast', 'chaos-island', 'connect-four', 'crab-volley', 'desk-karts', 'egg-rush',
+  'fire-and-ice', 'free-kick', 'hoop-heads', 'key-runner', 'lucky-lake', 'magnet-mayhem', 'penalty-cup', 'pool-party',
+  'recess-kitchen', 'robo-swarm', 'sandwich-tower', 'splat-catapult', 'sumo-bonk', 'tank-splat', 'tic-tac-toe', 'toy-castle', 'wacky-soccer']);
+const FALLBACK_NO_SCORE = new Set(['connect-four', 'critter-mart', 'pizza-clicker', 'tank-splat', 'tic-tac-toe']);
+const FALLBACK_NO_FRAMES = new Set(['connect-four', 'tic-tac-toe']);
+
+// Dynamically derived from the site checkout (when present) or dashboard/names.js + scores.js so sets stay synced with the 65-game catalog.
+function buildTraitSets() {
+  const slugs = SITE_CATALOG ? SITE_CATALOG.map(g => g.slug) : DASH_META.info ? Object.keys(DASH_META.info) : FALLBACK_GAMES;
+  const siteBySlug = SITE_CATALOG ? new Map(SITE_CATALOG.map(g => [g.slug, g])) : null;
+  const maxPlayers = raw => Math.max(...String(raw || '1').split('-').map(Number).filter(Number.isFinite), 1);
+  const dda = new Set(), webgl = new Set(), duo = new Set(), noScore = new Set(), noFrames = new Set();
+  for (const slug of slugs) {
+    const info = DASH_META.info?.[slug];
+    const isDda = usesInSite(slug, /\bKit\.dda\b/) ?? (info ? info.dda === 1 : FALLBACK_DDA.has(slug));
+    const isWebgl = usesInSite(slug, /three\.min\.js|\bKit\.webgl\b|webgl\.js/) ?? (info ? info.webgl === 1 : FALLBACK_WEBGL.has(slug));
+    const isDuo = siteBySlug ? maxPlayers(siteBySlug.get(slug)?.players) >= 2 : (info ? info.players >= 2 : FALLBACK_DUO.has(slug));
+    const hasFrames = usesInSite(slug, /Kit\.loop|Kit\.stats\.frame|\.loop\s*\(/) ?? !FALLBACK_NO_FRAMES.has(slug);
+    const hasScore = DASH_META.scores ? Object.hasOwn(DASH_META.scores, slug) : !FALLBACK_NO_SCORE.has(slug);
+    if (isDda) dda.add(slug);
+    if (isWebgl) webgl.add(slug);
+    if (isDuo) duo.add(slug);
+    if (!hasScore) noScore.add(slug);
+    if (!hasFrames) noFrames.add(slug);
+  }
+  return { dda, webgl, duo, noScore, noFrames };
+}
+
+const TRAITS = buildTraitSets();
+export const DDA_GAMES = TRAITS.dda;
+const WEBGL_GAMES = TRAITS.webgl;
+const DUO_GAMES = TRAITS.duo;
+const NO_SCORE = TRAITS.noScore;
+const NO_FRAMES = TRAITS.noFrames;
 const CHILDREN = 600, CLASS_SIZE = 25, CLASSES = CHILDREN / CLASS_SIZE, PCS = 30, MAX_PROFILES = 24, PERIODS = 6;
 // PCs 26 to 28 still run the old portal; 29 forgets everything each night; the second PCs
 // of the children who play on two are 5 and 6, which fill up.
@@ -146,15 +230,22 @@ const LEARNING = { '6-7': [0.3, 0.1], '8-9': [0.38, 0.13], '10-11': [0.45, 0.16]
 const WHY = [['h', 55], ['u', 20], ['p', 15], ['i', 10]];
 const ERRORS = [['t', 3], ['x', 1], ['l', 1]];
 
-// Whether a game shows a tutorial (it calls Kit.stats.tutorial), from its files when the
-// games are next to this folder.
+// Whether a game shows a tutorial (it calls Kit.stats.tutorial), from the site checkout
+// or dashboard/names.js when present.
 function hasTutorial(slug) {
-  try {
-    const dir = path.join(HERE, '../games', slug);
-    return fs.readdirSync(dir).some(name => /\.(?:js|html)$/.test(name) && /\bstats\.tutorial\b|\btutorial\s*\(/.test(fs.readFileSync(path.join(dir, name), 'utf8')));
-  } catch {
-    return hashString(slug) % 10 < 7;
-  }
+  const fromSite = usesInSite(slug, /\bstats\.tutorial\b/);
+  if (fromSite !== null) return fromSite;
+  if (DASH_META.info && Object.hasOwn(DASH_META.info, slug)) return DASH_META.info[slug].tutorial === 1;
+  return hashString(slug) % 10 < 7;
+}
+
+// Release for a PC on a day `daysAgo` before `today`: baseline (>16d ago), regressed deploy
+// (6..16d ago, with PCs 23..25 taking an extra day to update), and recovered current build (0..5d ago).
+function releaseFor(pc, daysAgo = 0) {
+  if (pc.wire === 2) return RELEASES.legacy;
+  if (daysAgo >= 17) return RELEASES.baseline;
+  if (daysAgo >= 6 || (daysAgo === 5 && pc.i >= 23 && pc.i <= 25)) return RELEASES.regressed;
+  return RELEASES.current;
 }
 
 // Games of the v3 school: popularity per band, levels, round length, how often a child
@@ -216,8 +307,8 @@ function profileOf(school, r, child, pc, day) {
 
 // The events of one session that starts at startMs and may last until endMs, in a neutral
 // form ({ t, kind, ... }) rendered as v2 or v3 later. timer: the classroom timer's minutes
-// (0: none).
-function play(school, r, child, pc, startMs, endMs, timer, day) {
+// (0: none); release: the build and perf profile running on this PC.
+function play(school, r, child, pc, startMs, endMs, timer, day, release = RELEASES.current) {
   const game = slug => school.games.find(g => g.slug === slug);
   // The PC that forgets everything starts each day with a new code and no profiles.
   if (pc.forgets && pc.day !== day) { pc.day = day; pc.code = r.hex(12); pc.profiles.clear(); }
@@ -230,10 +321,11 @@ function play(school, r, child, pc, startMs, endMs, timer, day) {
   const since = profile && profile.last && !fresh ? Math.max(0, daysApart(profile.last, day)) : -1;
   events.push({ t: 0, kind: 'ss', isNew: fresh ? 1 : 0, age, since, level, np, cls: 1 });
   if (!old && r.chance(0.95)) {
-    const lcp = slow ? (r.chance(0.08) ? r.int(4100, 5200) : r.int(1600, 3400)) : r.int(850, 1950);
-    const inp = r.chance(0.85) ? (slow ? r.int(90, 290) : r.int(35, 130)) : -1;
-    const cls = slow ? r.int(10, 115) : r.int(0, 45);
-    const fcp = Math.max(200, Math.min(lcp - 150, slow ? r.int(650, 1450) : r.int(320, 820)));
+    const baseLcp = slow ? (r.chance(0.08) ? r.int(3900, 4900) : r.int(1500, 2900)) : r.int(800, 1750);
+    const lcp = Math.min(60000, Math.max(400, baseLcp + release.lcpAdd));
+    const inp = r.chance(0.85) ? Math.min(60000, Math.max(20, (slow ? r.int(85, 250) : r.int(35, 115)) + release.inpAdd)) : -1;
+    const cls = slow ? r.int(10, 100) : r.int(0, 40);
+    const fcp = Math.max(200, Math.min(lcp - 150, slow ? r.int(600, 1300) : r.int(300, 750)));
     const light = r.chance(slow ? 0.35 : 0.08) ? 1 : 0;
     events.push({ t: 1, kind: 'pw', lcp, inp, cls, fcp, light });
   }
@@ -256,7 +348,7 @@ function play(school, r, child, pc, startMs, endMs, timer, day) {
     const before = plays.get(g.slug) || 0, fav = profile ? (profile.favs.has(g.slug) ? 1 : 0) : 0;
     events.push({ t, kind: 'go', n: v.n, slug: g.slug, src: g.starter && fresh && n === 1 ? 'starter' : r.pick(SOURCES), plays: before, fav });
     plays.set(g.slug, before + 1);
-    if (r.chance(slow && g.heavy ? 0.05 : 0.01)) {
+    if (r.chance(Math.min(0.25, (slow && g.heavy ? 0.035 : 0.008) * release.errMult))) {
       t += 15;
       const err = r.pick(ERRORS);
       const sub = err === 't' ? 'timeout' : err === 'l' ? 'load'
@@ -264,7 +356,8 @@ function play(school, r, child, pc, startMs, endMs, timer, day) {
       events.push({ t, kind: 'er', n: v.n, slug: g.slug, err, sub }, { t, kind: 'gx', n: v.n, slug: g.slug, ms: 0, il: [0, 0, 0, 0, 0, 0], f: [0, 0, 0, 0] });
       continue;
     }
-    events.push({ t: t + 1, kind: 'ld', n: v.n, slug: g.slug, ms: Math.round(g.loadMs * (slow ? 1.9 : 1) * (0.7 + r.next() * 0.6)) });
+    const loadMs = Math.min(60000, Math.max(50, Math.round(g.loadMs * (slow ? 1.8 : 1) * release.loadMult * (0.7 + r.next() * 0.6))));
+    events.push({ t: t + 1, kind: 'ld', n: v.n, slug: g.slug, ms: loadMs });
     t += 2;
     if (g.tutorial && before === 0 && profile) events.push({ t, kind: 'tu', n: v.n, slug: g.slug, step: 's' });
     let at = 0, k = 0, lost = 0, keys = 0, leave = false;
@@ -306,8 +399,8 @@ function play(school, r, child, pc, startMs, endMs, timer, day) {
       leave = code === 'q' || k >= patience || (code === 'l' ? !r.chance(0.5 + g.persist / 2) : r.chance(0.05));
       t += r.int(1, 4);
     }
-    const frames = Math.round(v.ms / 1000 * 58), strain = (slow ? 2.5 : 1) * (g.heavy ? 2 : 1);
-    const f = g.frames ? spread(r, Math.min(frames, 3000), [100, 6 * strain, 1.5 * strain, 0.08 * strain]).map(c => Math.round(c * frames / Math.min(frames, 3000) || 0)) : [0, 0, 0, 0];
+    const frames = Math.round(v.ms / 1000 * 58), strain = (slow ? 2.2 : 1) * (g.heavy ? 1.8 : 1) * release.strainMult;
+    const f = g.frames ? spread(r, Math.min(frames, 3000), [100, 2.8 * strain, 0.7 * strain, 0.04 * strain]).map(c => Math.round(c * frames / Math.min(frames, 3000) || 0)) : [0, 0, 0, 0];
     t += r.int(1, 3);
     events.push({ t, kind: 'gx', n: v.n, slug: g.slug, ms: v.ms, il: spread(r, keys, slow ? [30, 35, 20, 8, 5, 2] : [60, 28, 8, 2, 1, 1]), f });
   }
@@ -324,7 +417,7 @@ function play(school, r, child, pc, startMs, endMs, timer, day) {
     events.push({ t: Math.max(t, timer && timerEnd <= limit ? timerEnd : 0) + (why === 'i' ? 1200 : r.int(2, 20)), kind: 'se', ms: engaged, why });
   }
   if (profile) { profile.sessions++; profile.last = day; }
-  return { events, profile, guest, old };
+  return { events, profile, guest, old, build: release.build };
 }
 
 // The event in its wire form (v3, or v2 for the old portal: no visit or round numbers and
@@ -395,11 +488,11 @@ function sends(events, every, old) {
 // with the time each arrives (late when the PC was offline) and w, the seconds from the
 // session's start to the send.
 function batchesOf(r, school, child, pc, startMs, played) {
-  const { events, old } = played, out = [];
+  const { events, old, build } = played, out = [];
   // Offline: from a point in the session, sends wait until the PC is back (hours or days later).
   const offline = r.chance(0.02) ? { from: r.int(0, 600), back: startMs + r.int(3, 50) * 3600000 } : null;
   const base = old ? { v: 2, s: r.hex(12), k: OLD_BUILD, m: pc.m, a: child.band, d: pc.d }
-    : { v: 3, s: r.hex(12), k: BUILD, m: pc.m, d: pc.d, p: pc.code, z: ZONE };
+    : { v: 3, s: r.hex(12), k: build || BUILD, m: pc.m, d: pc.d, p: pc.code, z: ZONE };
   for (const { at, ev } of sends(events, old ? 20 : 60, old)) {
     const wire = ev.map(e => render(e, old)).filter(Boolean);
     for (let i = 0; i < wire.length; i += MAX_EVENTS) {
@@ -423,7 +516,7 @@ const TIMETABLE = Array.from({ length: CLASSES }, (_, j) => (j % 3) * (CLASSES /
 
 // One school day: its lab slots (the day's six periods, or more and shorter ones on a busy
 // day), each with one class at the PCs, `sessions` in all, shared out between the slots.
-function schoolDay(school, r, day, dayIndex, sessions) {
+function schoolDay(school, r, day, dayIndex, sessions, daysAgo = 0) {
   const slots = Math.max(PERIODS, Math.ceil(sessions / CLASS_SIZE)), slotMs = Math.floor(360 / slots) * 60000;
   const out = [];
   let left = sessions;
@@ -436,7 +529,7 @@ function schoolDay(school, r, day, dayIndex, sessions) {
       // A child with two PCs takes turns: the second one first.
       const pc = school.pcs[child.second !== null && child.sessions++ % 2 === 0 ? child.second : child.home];
       const startMs = start + r.int(1, 180) * 1000 + r.int(0, 999);
-      const played = play(school, r, child, pc, startMs, end, timer, day);
+      const played = play(school, r, child, pc, startMs, end, timer, day, releaseFor(pc, daysAgo));
       out.push(...batchesOf(r, school, child, pc, startMs, played));
     }
     left -= kids.length;
@@ -454,7 +547,7 @@ export function* schoolDays({ days = 28, sessions = 120, seed = 1, now = Date.no
   for (let d = days - 1; d >= 0; d--) {
     const day = localDay(dayStart(today) - d * DAY_MS), weekday = new Date(day + 'T00:00:00Z').getUTCDay();
     const r = random(seed * 100003 + Date.parse(day) / DAY_MS);
-    let batches = weekday <= 4 ? schoolDay(school, r, day, dayIndex++, sessions).filter(b => b.startMs <= now) : [];
+    let batches = weekday <= 4 ? schoolDay(school, r, day, dayIndex++, sessions, d).filter(b => b.startMs <= now) : [];
     const end = dayStart(day) + DAY_MS;
     batches = [...batches, ...late].filter(b => b.now <= now);
     late = batches.filter(b => b.now >= end);
@@ -477,7 +570,7 @@ function playingNow({ sessions, seed, now = Date.now(), games = catalogSlugs() }
     // Children of each age band in turn (a band's classes hold a third of the children).
     const child = school.children[(i % 3) * (CHILDREN / 3) + r.int(0, CHILDREN / 3 - 1)], pc = school.pcs[child.home];
     const startMs = now - r.int(5, 30) * 60000;
-    const played = play(school, r, child, pc, startMs, startMs + 45 * 60000, 0, day);
+    const played = play(school, r, child, pc, startMs, startMs + 45 * 60000, 0, day, releaseFor(pc, 0));
     const cut = Math.floor((now - startMs) / 1000);
     played.events = played.events.filter(e => e.t <= cut);
     out.push(batchesOf(r, school, child, pc, startMs, played).map(({ batch }) => ({ batch, startMs })));

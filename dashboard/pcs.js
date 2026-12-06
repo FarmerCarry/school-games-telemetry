@@ -15,6 +15,49 @@
     render: function (ctx, view, data) {
       var T = ctx.t(), h = ctx.h, I = ctx.I, R = ctx.R, C = ctx.C;
       var pcs = R.pcRows(data.pcs);
+      var rawByP = {};
+      ((data.pcs && data.pcs.pcs) || []).forEach(function (rp) { if (rp && rp.p != null) rawByP[String(rp.p)] = rp; });
+      // Enrich PC rows with hardware, sample counts, open p95, and unified cell/flag severities.
+      pcs = pcs.map(function (p) {
+        var raw = rawByP[p.p] || {};
+        var frames = typeof raw.frames === 'number' && isFinite(raw.frames) ? raw.frames : null;
+        var loads = typeof raw.loads === 'number' && isFinite(raw.loads) ? raw.loads : null;
+        var inputs = typeof raw.inputs === 'number' && isFinite(raw.inputs) ? raw.inputs : null;
+        var p95 = I.p95Load(p.loadBuckets, p.p95LoadMs, typeof raw.p95LoadOpen === 'boolean' ? raw.p95LoadOpen : undefined);
+        var smoothShown = I.shownRate(p.smoothShare);
+        var smoothLvl = smoothShown != null && (frames == null || frames >= 60) && smoothShown < I.T.CHOPPY_SMOOTH
+          ? (smoothShown < I.PERF_T.CRIT_SMOOTH ? 'crit' : 'warn') : null;
+        var loadLvl = p.avgLoadMs != null && (loads == null || loads >= I.T.SLOW_LOAD_MIN) && Math.round(p.avgLoadMs / 100) * 100 >= I.T.SLOW_LOAD_MS
+          ? (p.avgLoadMs >= I.PERF_T.CRIT_LOAD_MS ? 'crit' : 'warn') : null;
+        var inputShown = I.shownRate(p.slowInputShare);
+        var inputLvl = inputShown != null && (inputs == null || inputs >= I.PERF_T.MIN_INPUTS) && inputShown >= I.T.SLOW_INPUT
+          ? (inputShown >= I.PERF_T.CRIT_SLOW_INPUT ? 'crit' : 'warn') : null;
+        var errLvl = (p.errors || 0) >= 3 ? ((p.errors || 0) >= 10 ? 'crit' : 'warn') : null;
+        var allFlags = [], flagLevels = {};
+        var addFlag = function (f, lvl) {
+          if (allFlags.indexOf(f) >= 0) return;
+          allFlags.push(f);
+          flagLevels[f] = lvl || 'warn';
+        };
+        if (smoothLvl) addFlag('choppy', smoothLvl);
+        if (loadLvl) addFlag('slowLoad', loadLvl);
+        if (inputLvl) addFlag('slowInput', inputLvl);
+        if (errLvl) addFlag('fails', errLvl);
+        p.flags.forEach(function (f) {
+          if (f === 'choppy' && !smoothLvl) return;
+          addFlag(f, f === 'choppy' && smoothLvl === 'crit' ? 'crit' : 'warn');
+        });
+        var critCount = allFlags.filter(function (f) { return flagLevels[f] === 'crit'; }).length;
+        return Object.assign({}, p, {
+          cores: typeof raw.cores === 'number' && isFinite(raw.cores) ? raw.cores : null,
+          mem: typeof raw.mem === 'number' && isFinite(raw.mem) ? raw.mem : null,
+          screen: typeof raw.screen === 'number' && isFinite(raw.screen) ? raw.screen : null,
+          frames: frames, loads: loads, inputs: inputs,
+          p95LoadMs: p95.ms, p95LoadOpen: p95.open,
+          smoothLvl: smoothLvl, loadLvl: loadLvl, inputLvl: inputLvl, errLvl: errLvl,
+          allFlags: allFlags, flagLevels: flagLevels, critCount: critCount
+        });
+      });
       var sec = ctx.section(view, 'pcs-intro', T.tabs.pcs, T.introPcs);
       ctx.note(sec, T.findPc);
       if (!ctx.failed(data.kpis) && data.kpis) {
@@ -41,7 +84,7 @@
           if (by === 'load') return (b.avgLoadMs == null ? -1 : b.avgLoadMs) - (a.avgLoadMs == null ? -1 : a.avgLoadMs) || b.sessions - a.sessions;
           if (by === 'errors') return (b.errors || 0) - (a.errors || 0) || b.sessions - a.sessions;
           if (by === 'minutes') return (b.minutes || 0) - (a.minutes || 0) || b.sessions - a.sessions;
-          return b.flags.length - a.flags.length || (a.smoothShare == null ? 2 : a.smoothShare) - (b.smoothShare == null ? 2 : b.smoothShare) || (b.errors || 0) - (a.errors || 0);
+          return b.critCount - a.critCount || b.allFlags.length - a.allFlags.length || (a.smoothShare == null ? 2 : a.smoothShare) - (b.smoothShare == null ? 2 : b.smoothShare) || (b.errors || 0) - (a.errors || 0);
         });
         var wrap = h('div', { class: 'table-wrap' }, box);
         var table = h('table', { class: 'data pcs' }, wrap);
@@ -55,35 +98,41 @@
           var th = h('th', { scope: 'row' }, tr);
           h('span', { dir: 'ltr' }, th, p.label);
           if ((p.sessions || 0) < 5) { th.appendChild(document.createTextNode(' ')); ctx.sampleChip(th, T.lowSample, true); }
+          var hw = [];
+          if (p.cores != null && p.cores > 0) hw.push(I.deviceLabel('cores', p.cores, ctx.lang()));
+          if (p.mem != null && p.mem > 0) hw.push(I.deviceLabel('memory', p.mem, ctx.lang()));
+          if (p.screen != null && p.screen > 0) hw.push(I.deviceLabel('screen', p.screen, ctx.lang()));
+          if (hw.length) h('span', { class: 'cell-sub' }, th, hw.join(' · '));
           h('td', { 'data-label': cols[1] }, tr, p.lastDay ? ctx.shortDay(p.lastDay) : '—');
-          var smoothLvl = p.smoothShare != null && p.smoothShare < I.T.CHOPPY_SMOOTH ? (p.smoothShare < I.PERF_T.CRIT_SMOOTH ? 'crit' : 'warn') : null;
-          var loadLvl = p.avgLoadMs != null && p.avgLoadMs >= I.T.SLOW_LOAD_MS ? (p.avgLoadMs >= I.PERF_T.CRIT_LOAD_MS ? 'crit' : 'warn') : null;
-          var inputLvl = p.slowInputShare != null && p.slowInputShare >= I.T.SLOW_INPUT ? (p.slowInputShare >= I.PERF_T.CRIT_SLOW_INPUT ? 'crit' : 'warn') : null;
-          var errLvl = (p.errors || 0) >= 3 ? ((p.errors || 0) >= 10 ? 'crit' : 'warn') : null;
+          var p95Text = p.p95LoadMs != null ? ctx.p95LoadText(p.p95LoadMs, p.p95LoadOpen) : null;
+          var loadTip = [p95Text ? T.p95LoadTip(p95Text) : '', p.loads ? T.nLoads(p.loads) : ''].filter(Boolean).join(' · ');
           var cells = [
-            [I.int(p.sessions), null], [ctx.minutesText(p.minutes || 0), null],
-            [I.pct(p.smoothShare), smoothLvl], [ctx.secondsText(p.avgLoadMs), loadLvl],
-            [I.pct(p.slowInputShare), inputLvl], [I.int(p.errors), errLvl]
+            [I.int(p.sessions), null, ''],
+            [ctx.minutesText(p.minutes || 0), null, ''],
+            [I.pct(p.smoothShare), p.smoothLvl, p.frames ? T.nFrames(p.frames) : ''],
+            [ctx.secondsText(p.avgLoadMs), p.loadLvl, loadTip],
+            [I.pct(p.slowInputShare), p.inputLvl, p.inputs ? T.nInputs(p.inputs) : ''],
+            [I.int(p.errors), p.errLvl, '']
           ];
           cells.forEach(function (cell, i) {
             var lvl = cell[1];
             var td = h('td', { class: 'num' + (lvl ? ' is-flagged is-' + (lvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': cols[i + 2] }, tr);
             if (lvl) h('span', { class: 'flag-dot is-' + (lvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, td);
-            if (i === 3 && p.p95LoadMs != null) td.title = T.p95LoadTip(ctx.secondsText(p.p95LoadMs));
+            if (cell[2]) td.title = cell[2];
             h('span', { dir: C.isNumeric(cell[0]) ? 'ltr' : null }, td, cell[0]);
-            if (i === 3 && p.p95LoadMs != null) h('span', { class: 'cell-sub' }, td, T.p95LoadShort(ctx.secondsText(p.p95LoadMs)));
+            if (i === 3 && p95Text) h('span', { class: 'cell-sub' }, td, T.p95LoadShort(p95Text));
           });
           h('td', { dir: 'ltr', class: 'build', 'data-label': cols[8] }, tr, p.build ? p.build.slice(0, 7) : '—');
           var flags = h('td', { class: 'flags' }, tr);
-          if (!p.flags.length) h('span', { class: 'flag-ok' }, flags, T.noProblem);
-          p.flags.forEach(function (f) {
-            var lvl = f === 'choppy' && smoothLvl === 'crit' ? 'crit' : 'warn';
-            ctx.flagChip(flags, T.pcFlag[f], lvl).title = T.pcFlagHint[f];
+          if (!p.allFlags.length) h('span', { class: 'flag-ok' }, flags, T.noProblem);
+          p.allFlags.forEach(function (f) {
+            var chipEl = ctx.flagChip(flags, T.pcFlag[f] || f, p.flagLevels[f]);
+            if (T.pcFlagHint[f]) chipEl.title = T.pcFlagHint[f];
           });
         });
         var foot = h('div', { class: 'card-foot' }, box);
         ctx.moreButton(foot, 'pcs-rows', sorted.length, T.showAllPcs, 20);
-        var flagged = pcs.filter(function (p) { return p.flags.length; }).length;
+        var flagged = pcs.filter(function (p) { return p.allFlags.length; }).length;
         ctx.note(foot, T.pcsFlagged(flagged, pcs.length));
       }
 
@@ -99,7 +148,7 @@
           return { label: T.pcLabel(p.label), value: p.minutes, valueText: ctx.minutesText(p.minutes),
             tip: { title: T.pcLabel(p.label), rows: [{ value: ctx.minutesText(p.minutes), label: T.ofPlay }, { value: ctx.t().nSessions(p.sessions) }, { value: T.nDays(p.days) }] } };
         }) });
-      });
+      }, c.chart);
       ctx.moreButton(c.foot, 'pc-play', list.length, T.showAllPcs);
       C.table(c.table, T.playPerPc, [{ label: T.pcCol }, { label: T.playTime, num: true }, { label: T.playSessions, num: true }, { label: T.daysPlayed, num: true }],
         list.map(function (p) { return [p.label, ctx.minutesText(p.minutes), I.int(p.sessions), I.int(p.days)]; }));
@@ -132,12 +181,12 @@
               { value: I.pct(d.smooth), label: T.smooth, color: 'var(--s1)', swatch: 'bar' },
               { value: ctx.secondsText(d.loadMs), label: T.loadTime }
             ];
-            if (d.p95LoadMs != null) tipRows.push({ value: T.p95LoadShort(ctx.secondsText(d.p95LoadMs)) });
+            if (d.p95LoadMs != null) tipRows.push({ value: T.p95LoadShort(ctx.p95LoadText(d.p95LoadMs, d.p95LoadOpen)) });
             tipRows.push({ value: I.pct(d.slowInput), label: T.inputDelay }, { value: ctx.t().nSessions(d.sessions) });
             return { label: I.deviceLabel(dim, d.value, ctx.lang()), value: d.smooth || 0, valueText: I.pct(d.smooth),
               tip: { title: T.dims[dim] + ': ' + I.deviceLabel(dim, d.value, ctx.lang()), rows: tipRows } };
           }) });
-      });
+      }, c.chart);
     });
     C.table(c.table, T.byType, [{ label: T.pcType }, { label: '' }, { label: T.playSessions, num: true }, { label: T.smooth, num: true },
       { label: T.loadTime, num: true }, { label: T.inputDelay, num: true }], typeRows);
@@ -147,6 +196,7 @@
     improved: 'M12 19V5m0 0-5 5m5-5 5 5',
     steady: 'M5 12h14',
     regressed: 'M12 5v14m0 0-5-5m5 5 5-5',
+    low: 'M6 12h.01M12 12h.01M18 12h.01',
     baseline: 'M7 12h10'
   };
   // Compact Recent Deploys Quality Gate card: performance and Portal Web Vitals per build with delta vs prior build.
@@ -168,7 +218,7 @@
       var tr = h('tr', { 'data-build': b.build, 'data-status': b.status }, body);
       var th = h('th', { scope: 'row' }, tr);
       h('span', { dir: 'ltr', class: 'build-hash', title: b.build }, th, b.shortBuild);
-      if (b.sessions < 5) { th.appendChild(document.createTextNode(' ')); ctx.sampleChip(th, T.lowSample, true); }
+      if (b.lowSample) { th.appendChild(document.createTextNode(' ')); ctx.sampleChip(th, T.lowSample, true); }
       if (b.firstDay) {
         var spanText = b.lastDay && b.lastDay !== b.firstDay
           ? T.range(ctx.shortDay(b.firstDay), ctx.shortDay(b.lastDay))
@@ -182,10 +232,12 @@
       h('span', { class: 'cell-sub' }, tdSess, T.nOpens(b.opens));
 
       // Smooth motion + delta vs prior build.
-      var smoothLvl = b.smoothShare != null && b.smoothShare < I.T.CHOPPY_SMOOTH
-        ? (b.smoothShare < I.PERF_T.CRIT_SMOOTH ? 'crit' : 'warn') : null;
+      var smoothShown = I.shownRate(b.smoothShare);
+      var smoothLvl = smoothShown != null && smoothShown < I.T.CHOPPY_SMOOTH
+        ? (smoothShown < I.PERF_T.CRIT_SMOOTH ? 'crit' : 'warn') : null;
       var tdSmooth = h('td', { class: 'num' + (smoothLvl ? ' is-flagged is-' + (smoothLvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': cols[2] }, tr);
       if (smoothLvl) h('span', { class: 'flag-dot is-' + (smoothLvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, tdSmooth);
+      if (b.frames) tdSmooth.title = T.nFrames(b.frames);
       var smoothText = I.pct(b.smoothShare);
       h('span', { dir: C.isNumeric(smoothText) ? 'ltr' : null }, tdSmooth, smoothText);
       if (b.smoothDelta != null) {
@@ -196,25 +248,34 @@
       }
 
       // Load time + p95 + delta vs prior build.
-      var loadLvl = b.avgLoadMs != null && b.avgLoadMs >= I.T.SLOW_LOAD_MS
+      var loadLvl = b.avgLoadMs != null && Math.round(b.avgLoadMs / 100) * 100 >= I.T.SLOW_LOAD_MS
         ? (b.avgLoadMs >= I.PERF_T.CRIT_LOAD_MS ? 'crit' : 'warn') : null;
       var tdLoad = h('td', { class: 'num' + (loadLvl ? ' is-flagged is-' + (loadLvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': cols[3] }, tr);
       if (loadLvl) h('span', { class: 'flag-dot is-' + (loadLvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, tdLoad);
-      if (b.p95LoadMs != null) tdLoad.title = T.p95LoadTip(ctx.secondsText(b.p95LoadMs));
+      var p95Text = b.p95LoadMs != null ? ctx.p95LoadText(b.p95LoadMs, b.p95LoadOpen) : null;
+      var loadTip = [p95Text ? T.p95LoadTip(p95Text) : '', b.loads ? T.nLoads(b.loads) : ''].filter(Boolean).join(' · ');
+      if (loadTip) tdLoad.title = loadTip;
       var loadText = ctx.secondsText(b.avgLoadMs);
       h('span', { dir: C.isNumeric(loadText) ? 'ltr' : null }, tdLoad, loadText);
       if (b.loadDeltaMs != null && Math.abs(b.loadDeltaMs) >= 100) {
         addDelta(tdLoad, T.deployDeltaSec(b.loadDeltaMs / 1000), b.loadDeltaMs < 0 ? 'is-good' : b.loadDeltaMs >= 400 ? 'is-crit' : 'is-warn');
       }
-      if (b.p95LoadMs != null) h('span', { class: 'cell-sub' }, tdLoad, T.p95LoadShort(ctx.secondsText(b.p95LoadMs)));
+      if (p95Text) h('span', { class: 'cell-sub' }, tdLoad, T.p95LoadShort(p95Text));
 
-      // Error rate + count.
-      var failLvl = b.opens >= I.T.FAIL_MIN_OPENS && b.failRate != null && b.failRate >= I.T.FAIL_RATE
-        ? (b.failRate >= I.PERF_T.CRIT_FAIL_RATE ? 'crit' : 'warn') : null;
+      // Error rate + delta + count.
+      var failShown = I.shownRate(b.failRate);
+      var failLvl = b.opens >= I.T.FAIL_MIN_OPENS && failShown != null && failShown >= I.T.FAIL_RATE
+        ? (failShown >= I.PERF_T.CRIT_FAIL_RATE ? 'crit' : 'warn') : null;
       var tdFail = h('td', { class: 'num' + (failLvl ? ' is-flagged is-' + (failLvl === 'crit' ? 'critical' : 'warn') : ''), 'data-label': cols[4] }, tr);
       if (failLvl) h('span', { class: 'flag-dot is-' + (failLvl === 'crit' ? 'critical' : 'warn'), 'aria-hidden': 'true' }, tdFail);
       var failText = I.pct(b.failRate);
       h('span', { dir: C.isNumeric(failText) ? 'ltr' : null }, tdFail, failText);
+      if (b.failDelta != null) {
+        var fpp = Math.round(b.failDelta * 100);
+        if (Math.abs(fpp) >= 1) {
+          addDelta(tdFail, T.deployDeltaSmooth(fpp), fpp < 0 ? 'is-good' : fpp >= 2 ? 'is-crit' : 'is-warn');
+        }
+      }
       if (b.errors > 0) h('span', { class: 'cell-sub' }, tdFail, I.int(b.errors));
 
       // Portal LCP / INP + delta vs prior build.
@@ -229,6 +290,10 @@
         if (b.lcpGoodShare != null) cwvParts.push(T.deployLcpGood(I.pct(b.lcpGoodShare)));
         if (b.inpGoodShare != null) cwvParts.push(T.deployInpGood(I.pct(b.inpGoodShare)));
         if (cwvParts.length) h('span', { class: 'cell-sub' }, tdCwv, cwvParts.join(' · '));
+        var cwvTip = [];
+        if (b.lcpSamples) cwvTip.push(T.cwvMetrics.lcp + ': ' + T.cwvSamples(b.lcpSamples));
+        if (b.inpSamples) cwvTip.push(T.cwvMetrics.inp + ': ' + T.cwvSamples(b.inpSamples));
+        if (cwvTip.length) tdCwv.title = cwvTip.join(' · ');
       } else {
         h('span', { class: 'muted' }, tdCwv, '—');
       }

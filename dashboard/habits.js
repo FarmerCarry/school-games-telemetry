@@ -20,7 +20,7 @@
       var rows = R.statRows(data.stats);
       var sec = ctx.section(view, 'habits-intro', T.tabs.habits, T.introHabits);
       var box = h('div', { class: 'card insights-card', id: 'habit-insights' }, sec);
-      ctx.sentences(box, I.researchInsights(habitFacts(ctx, rows), { lang: ctx.lang(), name: ctx.gameName, weekday: ctx.weekdayName }));
+      ctx.sentences(box, I.researchInsights(habitFacts(ctx, rows, data.stats), { lang: ctx.lang(), name: ctx.gameName, weekday: ctx.weekdayName }));
 
       // The full-size heatmap.
       var when = ctx.section(view, 'habits-when', T.whenTitle);
@@ -39,9 +39,13 @@
   };
 
   // The facts the Habits sentences are built from (insights.js researchInsights).
-  function habitFacts(ctx, rows) {
+  function habitFacts(ctx, rows, statsAnswer) {
     var R = ctx.R, r = ctx.range();
-    var hours = R.weekHours(rows, { from: r.from, to: r.to, weekStart: ctx.weekStart() });
+    var rolled = statsAnswer && statsAnswer.range && R.isDay(statsAnswer.range.rolledThrough) ? statsAnswer.range.rolledThrough : R.shift(ctx.today(), -1);
+    var to = r.to < rolled ? r.to : rolled;
+    var cut = ctx.cutover();
+    var from = cut && r.from < cut.factsSince ? cut.factsSince : r.from;
+    var hours = R.weekHours(rows, { from: from, to: to, weekStart: ctx.weekStart() });
     var peak = null, all = 0;
     hours.forEach(function (row) { row.cells.forEach(function (c) { all += c.minutes; if (!peak || c.minutes > peak.minutes) peak = { weekday: row.weekday, hour: c.hour, minutes: c.minutes }; }); });
     var own = rows.filter(function (x) { return x.metric === 'sesslen'; });

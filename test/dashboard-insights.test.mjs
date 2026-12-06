@@ -249,20 +249,20 @@ test('names.js carries every catalog game\'s names (rebuild: node dashboard/make
 });
 
 test('the sentences: at most five, one kind at a time, in the documented order', () => {
-  assert.deepEqual(I.KIND_ORDER, ['regression', 'stuck', 'hard', 'favourite', 'health', 'returning', 'trend', 'easy', 'hearts']);
+  assert.deepEqual(I.KIND_ORDER, ['regression', 'health', 'stuck', 'hard', 'favourite', 'returning', 'trend', 'easy', 'hearts']);
   const en = I.insights(sample(), opts('en'));
-  assert.deepEqual(en.map(s => s.kind), ['stuck', 'hard', 'favourite', 'health', 'returning']);
-  assert.equal(en[0].text, 'Children leave Bravo Hop level 1 unfinished in 40% of tries (20 of 50).');
-  assert.equal(en[1].text, 'Alpha Run looks too hard for children: they win 33% of the rounds they finish and leave 10% of their rounds unfinished.');
-  assert.equal(en[2].text, 'Alpha Run is the most opened game: 120 opens, 36% of all game opens.');
-  assert.equal(en[3].text, 'Delta Drive failed to start 4 times (7 in every 100 opens).');
+  assert.deepEqual(en.map(s => s.kind), ['health', 'stuck', 'hard', 'favourite', 'returning']);
+  assert.equal(en[0].text, 'Delta Drive failed to start 4 times (7 in every 100 opens).');
+  assert.equal(en[1].text, 'Children leave Bravo Hop level 1 unfinished in 40% of tries (20 of 50).');
+  assert.equal(en[2].text, 'Alpha Run looks too hard for children: they win 33% of the rounds they finish and leave 10% of their rounds unfinished.');
+  assert.equal(en[3].text, 'Alpha Run is the most opened game: 120 opens, 36% of all game opens.');
   assert.equal(en[4].text, 'Children come back to Bravo Hop the most: 89% of its opens were by someone who had played it before.');
   assert.deepEqual(I.insights(sample(), opts('en')), en, 'the same input gives the same sentences');
   // Without the first kinds, the later ones (trend, too easy) come in.
   const quiet = sample({ levels: [] });
   quiet.games[0] = game('alpha', { opens: 120, sessions: 80 });
   const kinds = I.insights(quiet, opts('en')).map(s => s.kind);
-  assert.deepEqual(kinds, ['favourite', 'health', 'returning', 'trend', 'easy']);
+  assert.deepEqual(kinds, ['health', 'favourite', 'returning', 'trend', 'easy']);
   const trend = I.insights(quiet, opts('en')).find(s => s.kind === 'trend');
   // Today (21 October) is left out: 14-20 October against 7-13 October.
   assert.equal(trend.text, 'Play sessions went up 43% in the last 7 full days compared with the 7 days before (100 against 70).');
@@ -282,9 +282,9 @@ test('both languages: Arabic sentences are Arabic with Western digits, English o
     assert.ok(!ARABIC_INDIC_DIGITS.test(s.text), 'Western digits: ' + s.text);
     assert.match(s.text, /«\u2068[^»]+\u2069»/, 'a game name in guillemets, isolated');
   }
-  assert.equal(strip(ar[0].text), 'يترك الأطفال المرحلة 1 من «قفز برافو» دون إكمال في 40% من المحاولات (20 من أصل 50).');
-  assert.equal(strip(ar[1].text), 'تبدو لعبة «جري ألفا» صعبة جدًا على الأطفال: يفوزون في 33% من الجولات التي يُنهونها، ويتركون 10% من جولاتهم دون إكمال.');
-  assert.equal(strip(ar[3].text), 'تعذّر تشغيل «قيادة دلتا» 4 مرات (7 من كل 100 مرة فتح).');
+  assert.equal(strip(ar[0].text), 'تعذّر تشغيل «قيادة دلتا» 4 مرات (7 من كل 100 مرة فتح).');
+  assert.equal(strip(ar[1].text), 'يترك الأطفال المرحلة 1 من «قفز برافو» دون إكمال في 40% من المحاولات (20 من أصل 50).');
+  assert.equal(strip(ar[2].text), 'تبدو لعبة «جري ألفا» صعبة جدًا على الأطفال: يفوزون في 33% من الجولات التي يُنهونها، ويتركون 10% من جولاتهم دون إكمال.');
   // Labels and Arabic counting.
   assert.equal(I.levelLabel('w1-2', 'en'), 'world 1, level 2');
   assert.equal(I.levelLabel('L3', 'ar'), 'المرحلة 3');
@@ -528,18 +528,18 @@ const SHAPES = {
   live: ['v', 'clock', 'windowSec', 'minSessions', 'total', 'pcs', 'games'],
   settings: ['v', 'clock', 'keep', 'storage', 'usage', 'rebuild', 'accepts', 'pcs', 'clearing'],
   settingsClock: [...CLOCK, 'now', 'weekStart', 'weekSource', 'detected', 'factsSince', 'legacyUntil', 'v3Since'],
-  game: ['v', 'clock', 'slug', 'range', 'loadBuckets', 'p95LoadMs', 'errorSubs', 'daily', 'perfDaily', 'stats', 'flowsIn', 'flowsOut'],
+  game: ['v', 'clock', 'slug', 'range', 'loadBuckets', 'p95LoadMs', 'p95LoadOpen', 'errorSubs', 'daily', 'perfDaily', 'stats', 'flowsIn', 'flowsOut'],
   stats: ['v', 'clock', 'range', 'metrics', 'slug', 'columns', 'rows'],
   pcs: ['v', 'clock', 'range', 'pcs'],
   pcRow: ['p', 'label', 'firstDay', 'lastDay', 'days', 'sessions', 'minutes', 'smoothShare', 'stallShare', 'avgLoadMs',
-    'loadBuckets', 'p95LoadMs', 'slowInputShare', 'errors', 'z', 'build', 'flags']
+    'loadBuckets', 'p95LoadMs', 'p95LoadOpen', 'slowInputShare', 'errors', 'cores', 'mem', 'screen', 'frames', 'loads', 'inputs', 'z', 'build', 'flags']
 };
 // What the research server adds to the milestone-2 KPI answer, all of which the tabs read.
-const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'portalVitals.samples', 'portalVitals.avgLcpMs', 'portalVitals.lightModeShare',
-  'loadBuckets[]', 'p95LoadMs', 'perfDaily[].day', 'perfDaily[].build', 'perfDaily[].errors.t', 'perfDaily[].loadBuckets[]', 'perfDaily[].p95LoadMs',
-  'builds[].build', 'builds[].firstDay', 'builds[].lastDay', 'builds[].sessions', 'builds[].opens', 'builds[].smoothShare', 'builds[].avgLoadMs', 'builds[].p95LoadMs',
-  'games[].loadBuckets[]', 'games[].p95LoadMs', 'games[].errorSubs.webgl', 'games[].errorSubs.script', 'games[].errorSubs.boot',
-  'devices.cores[].loadBuckets[]', 'devices.cores[].p95LoadMs',
+const KPI_ADDITIONS = ['range.legacyUntil', 'range.factsSince', 'portalVitals.samples', 'portalVitals.inpSamples', 'portalVitals.clsSamples', 'portalVitals.avgLcpMs', 'portalVitals.lightModeShare',
+  'loadBuckets[]', 'p95LoadMs', 'p95LoadOpen', 'perfDaily[].day', 'perfDaily[].build', 'perfDaily[].errors.t', 'perfDaily[].loadBuckets[]', 'perfDaily[].p95LoadMs', 'perfDaily[].p95LoadOpen',
+  'builds[].build', 'builds[].wire', 'builds[].firstDay', 'builds[].lastDay', 'builds[].sessions', 'builds[].opens', 'builds[].smoothShare', 'builds[].avgLoadMs', 'builds[].p95LoadMs', 'builds[].p95LoadOpen',
+  'games[].loadBuckets[]', 'games[].p95LoadMs', 'games[].p95LoadOpen', 'games[].errorSubs.webgl', 'games[].errorSubs.script', 'games[].errorSubs.boot',
+  'devices.cores[].loadBuckets[]', 'devices.cores[].p95LoadMs', 'devices.cores[].p95LoadOpen',
   'games[].hearts.on', 'games[].hearts.off',
   'games[].tutorials.start', 'games[].tutorials.done', 'games[].wallMinutes', 'games[].actionsPerMinute', 'games[].avgScore', 'games[].unended',
   'games[].duoRounds', 'games[].replay.pcRepeatOpens', 'games[].organic.opens', 'games[].organic.engagedMinutes', 'games[].organic.avgSec',
@@ -647,7 +647,7 @@ test('demo/ has an answer for every period and page the sample shows, in the sha
     assert.equal(f, 'game-' + g.slug + '.json');
     assert.ok(slugs.has(g.slug));
     g.daily.forEach(d => keysOf(d, ['day', 'minutes', 'opens'], f + ' daily'));
-    g.perfDaily.forEach(d => keysOf(d, ['day', 'opens', 'smoothShare', 'stallShare', 'frames', 'avgLoadMs', 'loads', 'loadBuckets', 'p95LoadMs', 'errors', 'errorSubs'], f + ' perfDaily'));
+    g.perfDaily.forEach(d => keysOf(d, ['day', 'opens', 'smoothShare', 'stallShare', 'frames', 'avgLoadMs', 'loads', 'loadBuckets', 'p95LoadMs', 'p95LoadOpen', 'errors', 'errorSubs'], f + ' perfDaily'));
     assert.deepEqual(g.stats.columns.slice(0, 3), ['metric', 'k1', 'k2'], 'a game\'s own stats rows have no slug column');
     g.flowsIn.forEach(x => keysOf(x, ['from', 'n'], f + ' flowsIn'));
     g.flowsOut.forEach(x => keysOf(x, ['to', 'n'], f + ' flowsOut'));
@@ -766,12 +766,17 @@ test('perfRegressions, fleetHealth (3D vs 2D + deploy markers + tiered severity)
 test('Schema-7 insights: p95LoadMs, portalVitals ratings + empty state, errorSubs, and Arabic RTL hygiene for CWV & load bands', () => {
   const { SGDashText: TEXT, SG_GAME_INFO: INFO } = loadScripts('insights.js', 'i18n.js', 'names.js');
   // 1. p95LoadMs interpolation across load buckets [<250, 250-499, 500-999, 1000-2499, >=2500].
+  // Never fabricates a value > 2500 inside open-ended ld4: reports lower bound 2500 with p95LoadOpen = true.
   assert.equal(I.p95LoadMs(null), null);
   assert.equal(I.p95LoadMs([0, 0, 0, 0, 0]), null);
   assert.equal(I.p95LoadMs([100, 0, 0, 0, 0]), 238);
   assert.equal(I.p95LoadMs([50, 45, 5, 0, 0]), 500);
   assert.equal(I.p95LoadMs([10, 20, 50, 15, 5]), 2500);
-  assert.ok(I.p95LoadMs([0, 0, 0, 0, 10]) > 4500);
+  assert.equal(I.p95LoadOpen([10, 20, 50, 15, 5]), false);
+  assert.equal(I.p95LoadMs([10, 20, 50, 14, 6]), 2500);
+  assert.equal(I.p95LoadOpen([10, 20, 50, 14, 6]), true);
+  assert.equal(I.p95LoadMs([0, 0, 0, 0, 10]), 2500);
+  assert.equal(I.p95LoadOpen([0, 0, 0, 0, 10]), true);
 
   // 2. portalVitals: empty/collecting state vs populated ratings (good / warn / poor).
   const empty = I.portalVitals({ portalVitals: { samples: 0, avgLcpMs: null, avgInpMs: null, avgCls: null, avgFcpMs: null, lightModeShare: null, lightSessions: 0 } });
@@ -1008,4 +1013,135 @@ test('duoSummary: 2-player shared-PC split sorting, metrics, null safety, demo p
   assert.equal(TEXT.ar.duoSummaryNote(1, 1), 'جولة ثنائية واحدة عبر لعبة واحدة.');
   assert.equal(TEXT.ar.duoSummaryNote(2, 2), 'جولتان ثنائيتان عبر لعبتين.');
   assert.equal(TEXT.ar.duoSummaryNote(669, 3), '669 جولة ثنائية عبر 3 ألعاب.');
+});
+
+test('Phase-2 dashboard fixes: errorBreakdown, open p95, non-LCP portalVitals, deploy sample floors & fail/INP gate, pcHealth floors, error-only copy, and i18n', () => {
+  const LRI = '\u2066', PDI = '\u2069';
+
+  // 1. errorBreakdown never double-counts or sums above total fails (t + x + l).
+  const sumCounts = list => list.reduce((a, p) => a + p.count, 0);
+  const bubbleErr = I.errorBreakdown({ t: 0, x: 1, l: 1 }, { webgl: 0, script: 1, boot: 1 });
+  assert.equal(sumCounts(bubbleErr), 2, 'bubble-bop: 1 JS + 1 boot === 2 total fails (no extra 1 load)');
+  assert.deepEqual(bubbleErr.map(p => [p.kind, p.count]), [['x', 1], ['boot', 1]]);
+  const dinoErr = I.errorBreakdown({ t: 1, x: 2, l: 0 }, { webgl: 2, script: 1, boot: 0 });
+  assert.equal(sumCounts(dinoErr), 3, 'dino-3d: 2 WebGL + 1 JS === 3 total fails (no extra 1 timeout)');
+  assert.deepEqual(dinoErr.map(p => [p.kind, p.count]), [['webgl', 2], ['x', 1]]);
+  const mixedErr = I.errorBreakdown({ t: 2, x: 5, l: 1 }, { webgl: 1, script: 2, boot: 1 });
+  assert.equal(sumCounts(mixedErr), 8, 'mixed legacy+v3 breakdown sums to exact total');
+  assert.deepEqual(I.errorBreakdown({ t: 2, x: 3, l: 1 }, null).map(p => [p.kind, p.count]), [['x', 3], ['t', 2], ['l', 1]]);
+  assert.deepEqual(I.errorBreakdown({ t: 0, x: 0, l: 0 }, { webgl: 2, script: 1, boot: 1 }), []);
+
+  // 2. p95Load handles open ld4, explicit p95LoadOpen, and legacy >2500 clamping cleanly.
+  assert.deepEqual(I.p95Load([1, 2, 3, 5, 1]), { ms: 2500, open: true });
+  assert.deepEqual(I.p95Load([10, 20, 50, 15, 5]), { ms: 2500, open: false });
+  assert.deepEqual(I.p95Load(null, 3500, undefined), { ms: 2500, open: true });
+  assert.deepEqual(I.p95Load(null, 2500, true), { ms: 2500, open: true });
+  assert.deepEqual(I.p95Load(null, 900, false), { ms: 900, open: false });
+  assert.equal(TEXT.en.atLeast('2.5 s'), '≥2.5 s');
+  assert.ok(!/[<>≤≥]/.test(TEXT.ar.atLeast('2.5 ث')) && TEXT.ar.atLeast('2.5 ث').includes('فأكثر'));
+
+  // 3. portalVitals evaluates INP/CLS/Light Mode independently even when samples (LCP) === 0.
+  const noLcp = I.portalVitals({
+    portalVitals: {
+      samples: 0, avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null,
+      inpSamples: 14, avgInpMs: 140, inpGoodShare: 0.92, inpPoorShare: 0,
+      clsSamples: 10, avgCls: 0.03, clsGoodShare: 0.9, clsPoorShare: 0,
+      avgFcpMs: null, lightModeShare: 0.25, lightSessions: 5
+    }
+  });
+  assert.equal(noLcp.hasAny, true);
+  assert.equal(noLcp.samples, 0);
+  assert.equal(noLcp.inpSamples, 14);
+  assert.equal(noLcp.clsSamples, 10);
+  assert.equal(noLcp.lcpRating, null);
+  assert.equal(noLcp.inpRating, 'good');
+  assert.equal(noLcp.clsRating, 'good');
+  assert.equal(noLcp.lightModeShare, 0.25);
+
+  // 4. deployBuilds enforces sample floors and detects failRate spikes & INP drops.
+  const deployKpis = {
+    builds: [
+      // Too few sessions (<10) -> low sample, not regressed despite terrible numbers.
+      { build: 'eee555555555', sessions: 3, opens: 5, frames: 100, loads: 2, smoothShare: 0.50, avgLoadMs: 3000, errors: 4, failRate: 0.80, avgLcpMs: 4500, lcpSamples: 2, inpSamples: 2, inpGoodShare: 0.20 },
+      // Enough sessions/opens, steady smooth/load/LCP, but failRate spiked +5pp (to 6%) -> regressed!
+      { build: 'ddd444444444', sessions: 40, opens: 100, frames: 2000, loads: 80, smoothShare: 0.93, avgLoadMs: 500, errors: 6, failRate: 0.06, avgLcpMs: 1600, lcpSamples: 30, inpSamples: 30, inpGoodShare: 0.90 },
+      // Enough sessions/inpSamples, steady smooth/load/fail, but INP good share dropped -10pp -> regressed!
+      { build: 'ccc333333333', sessions: 40, opens: 100, frames: 2000, loads: 80, smoothShare: 0.93, avgLoadMs: 500, errors: 1, failRate: 0.01, avgLcpMs: 1600, lcpSamples: 30, inpSamples: 30, inpGoodShare: 0.80 },
+      // Below frame/load sample floor on smooth/load deltas -> steady (not false regressed).
+      { build: 'bbb222222222', sessions: 15, opens: 30, frames: 200, loads: 5, smoothShare: 0.70, avgLoadMs: 1800, errors: 0, failRate: 0, avgLcpMs: 2900, lcpSamples: 5, inpSamples: 20, inpGoodShare: 0.90 },
+      // Baseline build.
+      { build: 'aaa111111111', sessions: 50, opens: 120, frames: 3000, loads: 100, smoothShare: 0.93, avgLoadMs: 500, errors: 1, failRate: 0.0083, avgLcpMs: 1600, lcpSamples: 40, inpSamples: 40, inpGoodShare: 0.90 }
+    ]
+  };
+  const db = I.deployBuilds(deployKpis);
+  assert.deepEqual(db.map(b => [b.shortBuild, b.status]), [
+    ['eee5555', 'low'],
+    ['ddd4444', 'regressed'],
+    ['ccc3333', 'regressed'],
+    ['bbb2222', 'steady'],
+    ['aaa1111', 'baseline']
+  ]);
+
+  // 4b. deployBuilds skips lowSample and incompatible wire versions when selecting prev.
+  const wireKpis = {
+    builds: [
+      { build: 'v3new0000001', wire: 3, sessions: 60, opens: 120, frames: 3000, loads: 100, smoothShare: 0.94, avgLoadMs: 420, errors: 1, failRate: 0.008, avgLcpMs: 1400, lcpSamples: 40, inpSamples: 40, inpGoodShare: 0.94 },
+      // Intervening lowSample v3 canary (<10 sessions) MUST be skipped by v3new00.
+      { build: 'v3tiny000002', wire: 3, sessions: 4, opens: 8, frames: 200, loads: 8, smoothShare: 0.95, avgLoadMs: 400, errors: 0, failRate: 0, avgLcpMs: 1300, lcpSamples: 3, inpSamples: 3, inpGoodShare: 0.95 },
+      // Intervening legacy v2 build MUST be skipped by v3new00 even with >= 10 sessions.
+      { build: 'v2old0000003', wire: 2, sessions: 25, opens: 60, frames: 1500, loads: 50, smoothShare: 0.94, avgLoadMs: 430, errors: 0, failRate: 0, avgLcpMs: null, lcpSamples: 0, inpSamples: 0, inpGoodShare: null },
+      // Real prior v3 build (regressed): v3new00 compares against this -> improved!
+      { build: 'v3prev000004', wire: 3, sessions: 50, opens: 110, frames: 2500, loads: 90, smoothShare: 0.84, avgLoadMs: 950, errors: 3, failRate: 0.027, avgLcpMs: 2200, lcpSamples: 35, inpSamples: 35, inpGoodShare: 0.82 },
+      // Older legacy v2 build: v3prev00 MUST NOT compare against it (stays baseline), while v2old00 compares against it.
+      { build: 'v2base000005', wire: 2, sessions: 30, opens: 70, frames: 1800, loads: 60, smoothShare: 0.80, avgLoadMs: 1000, errors: 1, failRate: 0.014, avgLcpMs: null, lcpSamples: 0, inpSamples: 0, inpGoodShare: null }
+    ]
+  };
+  const wb = I.deployBuilds(wireKpis);
+  assert.deepEqual(wb.map(b => [b.shortBuild, b.wire, b.status, b.smoothDelta, b.lcpDeltaMs]), [
+    ['v3new00', 3, 'improved', 0.1, -800],
+    ['v3tiny0', 3, 'low', 0.11, -900],
+    ['v2old00', 2, 'improved', 0.14, null],
+    ['v3prev0', 3, 'baseline', null, null],
+    ['v2base0', 2, 'baseline', null, null]
+  ]);
+
+  // 5. pcHealth enforces MIN_CHOPPY_FRAMES (300) and MIN_INPUTS (20) floors.
+  const lowSampleHealth = I.pcHealth({
+    games: [
+      { slug: 'tiny', opens: 5, sessions: 3, frames: { counts: [10, 5, 5, 0], smoothShare: 0.5, stallShare: 0 }, loads: 5, avgLoadMs: 200, il: [0, 0, 0, 0, 1, 1], errors: { t: 0, x: 0, l: 0 } },
+      { slug: 'enough', opens: 40, sessions: 30, frames: { counts: [250, 50, 50, 0], smoothShare: 0.714, stallShare: 0 }, loads: 30, avgLoadMs: 200, il: [10, 5, 0, 0, 3, 2], errors: { t: 0, x: 0, l: 0 } }
+    ]
+  });
+  assert.deepEqual(lowSampleHealth.rows.find(r => r.slug === 'tiny').flags, [], '20 frames and 2 inputs do not flag choppy or slowInput');
+  assert.deepEqual(lowSampleHealth.rows.find(r => r.slug === 'enough').flags.sort(), ['choppy', 'slowInput']);
+
+  // 6. Error-only perf regression wording does NOT say "slowed down" in EN or AR.
+  const errOnlyKpis = sample({
+    levels: [],
+    games: [
+      game('alpha', {
+        opens: 80, sessions: 60, c: codes(60, 30, 10),
+        trend: {
+          recent: { opens: 25, avgSec: 120, bounce25Rate: 0.1, allOpens: 40, frames: 1000, smoothShare: 0.94, loads: 30, avgLoadMs: 250, errors: 4, failRate: 0.10 },
+          prior: { opens: 60, avgSec: 120, bounce25Rate: 0.1, allOpens: 100, frames: 2500, smoothShare: 0.94, loads: 80, avgLoadMs: 250, errors: 1, failRate: 0.01 }
+        }
+      })
+    ]
+  });
+  const enErrIns = I.insights(errOnlyKpis, opts('en')).find(s => s.key === 'perf alpha');
+  const arErrIns = I.insights(errOnlyKpis, opts('ar')).find(s => s.key === 'perf alpha');
+  assert.ok(enErrIns && !enErrIns.text.includes('slowed down') && enErrIns.text.includes('failed to start more often'), enErrIns && enErrIns.text);
+  assert.ok(arErrIns && arErrIns.text.includes('تكرّر تعذّر تشغيل') && !LATIN_WORD.test(strip(arErrIns.text)) && !ARABIC_INDIC_DIGITS.test(arErrIns.text), arErrIns && arErrIns.text);
+
+  // 7. Data Quality v2Share vs oldVersionSessionShare labels are distinct and new AR strings preserve RTL hygiene.
+  assert.notEqual(TEXT.en.q.v2Share, TEXT.en.q.oldVersionSessionShare);
+  assert.notEqual(TEXT.ar.q.v2Share, TEXT.ar.q.oldVersionSessionShare);
+  assert.ok(TEXT.en.q.v2Share.toLowerCase().includes('play time'));
+  assert.ok(TEXT.ar.q.v2Share.includes('وقت اللعب'));
+  assert.ok(TEXT.ar.quotaIngestPaused('75%').includes(LRI + '75%' + PDI));
+  assert.ok(TEXT.ar.quotaReadsHigh('72%').includes(LRI + '72%' + PDI));
+  for (const k of ['slowLoad', 'slowInput', 'fails']) {
+    assert.ok(TEXT.en.pcFlag[k] && ARABIC.test(TEXT.ar.pcFlag[k]), 'pcFlag ' + k);
+    assert.ok(TEXT.en.pcFlagHint[k] && ARABIC.test(TEXT.ar.pcFlagHint[k]), 'pcFlagHint ' + k);
+  }
 });

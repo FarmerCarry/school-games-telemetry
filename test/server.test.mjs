@@ -649,10 +649,9 @@ test('names, user agents, PC labels, typed text, profile keys, avatars, colours 
   const db = s.app.store.db;
   const tables = (await db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all()).results.map(r => r.name);
   assert.deepEqual(tables.sort(), Object.keys(COLUMNS).sort());
-  // One named index (the spec's five, less r_stat's by metric: every r_stat read finds its
-  // rows by day and a, and less the three of per-student tables), and the one UNIQUE (s) of st_sessions; no other.
+  // Three named indexes (st_pcs_last, st_sessions_k, st_sessions_time), and the one UNIQUE (s) of st_sessions; no other.
   const indexes = (await db.prepare("SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'index' ORDER BY name").all()).results;
-  assert.deepEqual(indexes.filter(i => i.sql).map(i => i.name), ['st_sessions_time']);
+  assert.deepEqual(indexes.filter(i => i.sql).map(i => i.name), ['st_pcs_last', 'st_sessions_k', 'st_sessions_time']);
   assert.deepEqual(indexes.filter(i => !i.sql).map(i => i.tbl_name), ['st_sessions']);
   for (const table of tables) {
     const info = (await db.prepare(`PRAGMA table_info(${table})`).all()).results;
@@ -823,6 +822,7 @@ test('admin endpoints are 404 without ADMIN_TOKEN and 401 without the right bear
   }
   const s = await start(t);
   for (const pathname of ['/v1/admin/kpis', '/v1/admin/live', '/v1/admin/settings']) {
+    s.clock.now += 60000;
     const none = await s.send('GET', pathname);
     assert.equal(none.status, 401);
     assert.match(none.headers['www-authenticate'], /^Bearer/);
@@ -910,7 +910,7 @@ test('settings: the school\'s clock, retention, storage and usage; the dashboard
   assert.equal((await s.post(envelope3('ca0000000001', [['ct', 1, 'c', 0]], { z: 'Europe/London' }))).status, 204);
   s.clock.now += 6 * 60000;
   answer = await get();
-  assert.deepEqual([answer.clock.tz, answer.clock.source, answer.clock.weekStart, answer.clock.detected], ['Europe/London', 'pc', 'mon', []]);
+  assert.deepEqual([answer.clock.tz, answer.clock.source, answer.clock.weekStart, answer.clock.detected], ['Europe/London', 'pc', 'mon', [{ tz: 'Europe/London', pcs: 1 }]]);
   assert.deepEqual(await days(), [0, 2]);
   await clean();
   assert.equal((await s.post(envelope3('ca0000000002', [['ss', 0, 0, 3, 1, 2, 4, 0]], { z: 'Europe/London' }))).status, 204);
@@ -991,23 +991,23 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
   assert.equal(res.status, 200);
   const z6 = [0, 0, 0, 0, 0, 0], z5 = [0, 0, 0, 0, 0], empty = { counts: [0, 0, 0, 0], smoothShare: null, stallShare: null };
   const noSubs = { webgl: 0, script: 0, boot: 0 };
-  const noVitals = { samples: 0, avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null, avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
-    avgCls: null, clsGoodShare: null, clsPoorShare: null, avgFcpMs: null, lightModeShare: null, lightSessions: 0 };
+  const noVitals = { samples: 0, avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null, inpSamples: 0, avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
+    clsSamples: 0, avgCls: null, clsGoodShare: null, clsPoorShare: null, avgFcpMs: null, lightModeShare: null, lightSessions: 0 };
   assert.deepEqual(res.json(), {
     v: 1, range: { from: '2026-10-20', to: '2026-10-21', days: 2, legacyUntil: '', factsSince: '2026-10-20' }, minSessions: 0,
     clock: UTC_CLOCK('2026-10-21'),
     totals: { sessions: 4, engagedMinutes: 2.8, avgEngagedMinutesPerSession: 0.71, gameOpens: 5, roundsStarted: 5, roundsEnded: 5, errors: 1 },
-    portalVitals: noVitals, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388,
+    portalVitals: noVitals, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false,
     daily: [{ day: '2026-10-20', sessions: 3, engagedMinutes: 2.8, opens: 4 }, { day: '2026-10-21', sessions: 1, engagedMinutes: 0, opens: 1 }],
     perfDaily: [
-      { day: '2026-10-20', opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300, avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, slowInputShare: 0, errors: { t: 0, x: 0, l: 0 }, build: 'src' },
-      { day: '2026-10-21', opens: 1, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, slowInputShare: null, errors: { t: 1, x: 0, l: 0 }, build: '5c18c6d2d1c052ad' }
+      { day: '2026-10-20', opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300, avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false, slowInputShare: 0, errors: { t: 0, x: 0, l: 0 }, build: 'src' },
+      { day: '2026-10-21', opens: 1, smoothShare: null, stallShare: null, frames: 0, avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false, slowInputShare: null, errors: { t: 1, x: 0, l: 0 }, build: '5c18c6d2d1c052ad' }
     ],
     builds: [
-      { build: '5c18c6d2d1c052ad', firstDay: '2026-10-21', lastDay: '2026-10-21', sessions: 1, opens: 1, smoothShare: null, stallShare: null, frames: 0,
-        avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, errors: 1, failRate: 1, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null },
-      { build: 'src', firstDay: '2026-10-20', lastDay: '2026-10-20', sessions: 3, opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300,
-        avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, errors: 0, failRate: 0, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null }
+      { build: '5c18c6d2d1c052ad', wire: 2, firstDay: '2026-10-21', lastDay: '2026-10-21', sessions: 1, opens: 1, smoothShare: null, stallShare: null, frames: 0,
+        avgLoadMs: null, loads: 0, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false, errors: 1, failRate: 1, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null },
+      { build: 'src', wire: 2, firstDay: '2026-10-20', lastDay: '2026-10-20', sessions: 3, opens: 4, smoothShare: 0.8261, stallShare: 0.0065, frames: 2300,
+        avgLoadMs: 1000, loads: 3, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false, errors: 0, failRate: 0, lcpSamples: 0, avgLcpMs: null, lcpGoodShare: null, inpSamples: 0, inpGoodShare: null }
     ],
     games: [
       {
@@ -1016,7 +1016,7 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
         completionRate: 0.6, winRate: 0.75, dropOffRate: 0.2, avgTier: 1.25, hits: 27, misses: 12, accuracy: 0.6923,
         rt: [10, 11, 9, 5, 2, 1], il: [70, 20, 7, 5, 0, 0],
         frames: { counts: [1400, 280, 105, 15], smoothShare: 0.7778, stallShare: 0.0083 },
-        loads: 3, avgLoadMs: 1000, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388,
+        loads: 3, avgLoadMs: 1000, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false,
         errors: { t: 0, x: 0, l: 0 }, errorSubs: noSubs, sources: { featured: 2, recent: 1 },
         replay: { replayIndex: [4, 1, 0, 0, 0, 0], playsBefore: [1, 1, 1, 0, 0], pcRepeatOpens: 0 },
         ...NO_EXTRAS, avgScore: 112.5,
@@ -1028,7 +1028,7 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
         rounds: { starts: 0, ends: 0, codes: { w: 0, l: 0, d: 0, e: 0, q: 0 } },
         completionRate: null, winRate: null, dropOffRate: null, avgTier: null, hits: 0, misses: 0, accuracy: null,
         rt: z6, il: [10, 0, 0, 0, 0, 0], frames: { counts: [500, 0, 0, 0], smoothShare: 1, stallShare: 0 },
-        loads: 0, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null,
+        loads: 0, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false,
         errors: { t: 1, x: 0, l: 0 }, errorSubs: noSubs, sources: { featured: 1, catalog: 1 },
         replay: { replayIndex: z6, playsBefore: [1, 0, 0, 0, 1], pcRepeatOpens: 0 }, ...NO_EXTRAS, avgScore: null,
         organic: { opens: 2, engagedMinutes: 0.5, avgSec: 15, bounce25Rate: 0.5, stay2mRate: 0 }, trend: null
@@ -1048,18 +1048,18 @@ test('KPIs are exact for a hand-built dataset, and every group is shown with its
     devices: {
       cores: [
         { value: 4, sessions: 3, frames: { counts: [1900, 280, 105, 15], smoothShare: 0.8261, stallShare: 0.0065 },
-          il: [80, 20, 7, 5, 0, 0], avgLoadMs: 1000, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388 },
-        { value: 8, sessions: 1, frames: empty, il: z6, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null }
+          il: [80, 20, 7, 5, 0, 0], avgLoadMs: 1000, loadBuckets: [0, 0, 1, 2, 0], p95LoadMs: 2388, p95LoadOpen: false },
+        { value: 8, sessions: 1, frames: empty, il: z6, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false }
       ],
       memory: [
-        { value: 2, sessions: 1, frames: { counts: [400, 200, 90, 10], smoothShare: 0.5714, stallShare: 0.0143 }, il: [20, 10, 5, 5, 0, 0], avgLoadMs: 1200, loadBuckets: [0, 0, 0, 1, 0], p95LoadMs: 2425 },
-        { value: 4, sessions: 2, frames: { counts: [1500, 80, 15, 5], smoothShare: 0.9375, stallShare: 0.0031 }, il: [60, 10, 2, 0, 0, 0], avgLoadMs: 900, loadBuckets: [0, 0, 1, 1, 0], p95LoadMs: 2350 },
-        { value: 8, sessions: 1, frames: empty, il: z6, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null }
+        { value: 2, sessions: 1, frames: { counts: [400, 200, 90, 10], smoothShare: 0.5714, stallShare: 0.0143 }, il: [20, 10, 5, 5, 0, 0], avgLoadMs: 1200, loadBuckets: [0, 0, 0, 1, 0], p95LoadMs: 2425, p95LoadOpen: false },
+        { value: 4, sessions: 2, frames: { counts: [1500, 80, 15, 5], smoothShare: 0.9375, stallShare: 0.0031 }, il: [60, 10, 2, 0, 0, 0], avgLoadMs: 900, loadBuckets: [0, 0, 1, 1, 0], p95LoadMs: 2350, p95LoadOpen: false },
+        { value: 8, sessions: 1, frames: empty, il: z6, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false }
       ],
       screen: [
-        { value: 1366, sessions: 1, frames: { counts: [400, 200, 90, 10], smoothShare: 0.5714, stallShare: 0.0143 }, il: [20, 10, 5, 5, 0, 0], avgLoadMs: 1200, loadBuckets: [0, 0, 0, 1, 0], p95LoadMs: 2425 },
-        { value: 1920, sessions: 2, frames: { counts: [1500, 80, 15, 5], smoothShare: 0.9375, stallShare: 0.0031 }, il: [60, 10, 2, 0, 0, 0], avgLoadMs: 900, loadBuckets: [0, 0, 1, 1, 0], p95LoadMs: 2350 },
-        { value: 2560, sessions: 1, frames: empty, il: z6, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null }
+        { value: 1366, sessions: 1, frames: { counts: [400, 200, 90, 10], smoothShare: 0.5714, stallShare: 0.0143 }, il: [20, 10, 5, 5, 0, 0], avgLoadMs: 1200, loadBuckets: [0, 0, 0, 1, 0], p95LoadMs: 2425, p95LoadOpen: false },
+        { value: 1920, sessions: 2, frames: { counts: [1500, 80, 15, 5], smoothShare: 0.9375, stallShare: 0.0031 }, il: [60, 10, 2, 0, 0, 0], avgLoadMs: 900, loadBuckets: [0, 0, 1, 1, 0], p95LoadMs: 2350, p95LoadOpen: false },
+        { value: 2560, sessions: 1, frames: empty, il: z6, avgLoadMs: null, loadBuckets: z5, p95LoadMs: null, p95LoadOpen: false }
       ]
     },
     modes: [{ mode: 'web', sessions: 3 }, { mode: 'app', sessions: 1 }],
@@ -1215,6 +1215,7 @@ const VALID = { kpis: ['GET', ''], live: ['GET', ''], settings: ['GET', ''], gam
 test('the admin router: each route takes its own methods only (405 with Allow), and every one needs the dashboard password', async t => {
   const closed = await start(t, { adminToken: '' }), s = await start(t);
   for (const [name, methods] of Object.entries(ROUTES)) {
+    s.clock.now += 60000;
     const pathname = '/v1/admin/' + name, allow = [...methods, ...(methods.includes('GET') ? ['HEAD'] : []), 'OPTIONS'].join(', ');
     for (const method of ['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH']) {
       const takes = methods.includes(method === 'HEAD' ? 'GET' : method);
@@ -1299,17 +1300,18 @@ async function studentDays(t) {
 const RANGE = { from: '2026-10-19', to: '2026-10-20', days: 2 };
 const GAME = {
   v: 1, slug: 'road-hopper', range: RANGE,
-  loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, errorSubs: { webgl: 0, script: 0, boot: 0 },
+  loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, p95LoadOpen: false, errorSubs: { webgl: 0, script: 0, boot: 0 },
   daily: [{ day: '2026-10-19', minutes: 3, opens: 1 }, { day: '2026-10-20', minutes: 6.8, opens: 4 }],
   perfDaily: [
-    { day: '2026-10-19', opens: 1, smoothShare: 1, stallShare: 0, frames: 100, avgLoadMs: null, loads: 0, loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } },
-    { day: '2026-10-20', opens: 4, smoothShare: 1, stallShare: 0, frames: 300, avgLoadMs: null, loads: 0, loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } }
+    { day: '2026-10-19', opens: 1, smoothShare: 1, stallShare: 0, frames: 100, avgLoadMs: null, loads: 0, loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, p95LoadOpen: false, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } },
+    { day: '2026-10-20', opens: 4, smoothShare: 1, stallShare: 0, frames: 300, avgLoadMs: null, loads: 0, loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, p95LoadOpen: false, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } }
   ]
 };
 const STAT_COLUMNS = ['n', 'w', 'l', 'q', 'ms', 'win_ms', 'hits', 'misses', 'rt_sum', 'rt_n', 'inputs', 'gap_sum', 'gap_n'];
 const pcRow = (p, fields) => ({ p, label: p.slice(0, 4).toUpperCase(), firstDay: '2026-10-19', lastDay: '2026-10-20', days: 2, smoothShare: 1, stallShare: 0,
-  avgLoadMs: null, loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, slowInputShare: 0, errors: 0, z: '', build: 'src', flags: [], ...fields });
-const PCS_ANSWER = { v: 1, range: RANGE, pcs: [pcRow(P2, { sessions: 3, minutes: 7.5 }), pcRow(P, { sessions: 4, minutes: 6.5 })] };
+  avgLoadMs: null, loadBuckets: [0, 0, 0, 0, 0], p95LoadMs: null, p95LoadOpen: false, slowInputShare: 0, errors: 0, z: '', build: 'src',
+  cores: 4, mem: 4, screen: 1920, loads: 0, flags: [], ...fields });
+const PCS_ANSWER = { v: 1, range: RANGE, pcs: [pcRow(P2, { sessions: 3, minutes: 7.5, frames: 400, inputs: 36 }), pcRow(P, { sessions: 4, minutes: 6.5, frames: 300, inputs: 27 })] };
 
 test('a game, the r_stat metrics and the PCs are exact for a hand-built school, from the facts and from the rollups alike', async t => {
   const s = await studentDays(t);
@@ -1452,11 +1454,11 @@ test('export lines are exact for a hand-built school: dates and times on the sch
   assert.equal(sessions.length, 7);
   // A Tuesday (weekday 3, Sunday being 1); an older portal's student code, band and profile fields are nowhere.
   assert.equal(sessions.find(line => line.startsWith('b20000000001')), ['b20000000001', P, 3, '2026-10-20', 3, '09:13:25', 553,
-    '2026-10-20T09:13:25Z', 'w', 'web', 'src', 4, 4, 1920, 1, 2, '120.0', '', '', '', ''].join(','));
+    '2026-10-20T09:13:25Z', 'w', 'web', 'src', 4, 4, 1920, 1, 2, '120.0', '', '', '', '', '', '', '', '', ''].join(','));
   assert.equal(sessions.find(line => line.startsWith('b20000000004')), ['b20000000004', P, 3, '2026-10-20', 3, '09:14:23', 554,
-    '2026-10-20T09:14:23Z', 'w', 'web', 'src', 4, 4, 1920, 1, 0, '30.0', '', '', '', ''].join(','));
+    '2026-10-20T09:14:23Z', 'w', 'web', 'src', 4, 4, 1920, 1, 0, '30.0', '', '', '', '', '', '', '', '', ''].join(','));
   // One ended by the idle hand-over.
-  assert.match(sessions.find(line => line.startsWith('b20000000003')), /,50,idle,,$/);
+  assert.match(sessions.find(line => line.startsWith('b20000000003')), /,50,idle,,,,,,,$/);
   const rounds = await lines('rounds');
   assert.deepEqual(rounds, [
     ['b20000000001', 1, 1, P, '2026-10-20', 3, '09:13:29', 4, 0.1, 'road-hopper', 'L1', 'win', '', 0, 0, 30000, 30000, 50, 2, 2, 500,
@@ -1476,8 +1478,8 @@ test('export lines are exact for a hand-built school: dates and times on the sch
     ['2026-10-19', 'school', 'road-hopper', '1', '1'], ['2026-10-20', 'school', 'maze-dash', '1', '1'],
     ['2026-10-20', 'school', 'road-hopper', '4', '4'], ['2026-10-20', 'school', 'tank-splat', '1', '1']]);
   assert.equal(games[3], '2026-10-20,school,road-hopper,4,4,6.8,2,2,1,1,0,0,0,1,0,2.0,0.6818');
-  assert.deepEqual(await lines('pcs'), [`${P2},0A0B,2026-10-19,2026-10-20,2,,src,4,4,1920,3,7.5,1.0,0.0,,0.0,0`,
-    `${P},8C21,2026-10-19,2026-10-20,2,,src,4,4,1920,4,6.5,1.0,0.0,,0.0,0`]);
+  assert.deepEqual(await lines('pcs'), [`${P2},0A0B,2026-10-19,2026-10-20,2,,src,4,4,1920,3,7.5,1.0,0.0,,0.0,0,0,0,0,0,0,`,
+    `${P},8C21,2026-10-19,2026-10-20,2,,src,4,4,1920,4,6.5,1.0,0.0,,0.0,0,0,0,0,0,0,`]);
   // Every file, rolled up or not, holds no student code, age band or profile.
   s.clock.now = Date.parse('2026-10-21T02:00:00Z');
   await s.app.roll();
@@ -2197,18 +2199,21 @@ test('P0 + P1b: live schema 6 -> schema 7 migration is additive (<50 statements,
     { day: '2026-10-19', dirty: 2 }, { day: '2026-10-20', dirty: 2 }
   ]);
 
-  // Subsequent cron ticks rebuild the rolled days, backfilling ld0..ld4 and p95LoadMs from historical st_visits.load_ms!
+  // Subsequent cron ticks rebuild the rolled days, backfilling ld0..ld4 and p95LoadMs/p95LoadOpen from historical st_visits.load_ms!
   assert.deepEqual(pick(await upgraded.rollupStep(midDay + 600000), ['rolled', 'kind']), { rolled: '2026-10-20', kind: 'full' });
   assert.deepEqual(pick(await upgraded.rollupStep(midDay + 900000), ['rolled', 'kind']), { rolled: '2026-10-19', kind: 'full' });
   const kpis = await upgraded.kpis({ from: '2026-10-19', to: '2026-10-20' }, midDay + 960000);
   assert.deepEqual(kpis.loadBuckets, [1, 1, 1, 1, 1], 'all 5 load buckets backfilled from historical visits');
-  assert.equal(kpis.p95LoadMs, 4375);
+  assert.equal(kpis.p95LoadMs, 2500);
+  assert.equal(kpis.p95LoadOpen, true);
   const rh = kpis.games.find(g => g.slug === 'road-hopper');
   assert.deepEqual(rh.loadBuckets, [1, 1, 1, 1, 1]);
-  assert.equal(rh.p95LoadMs, 4375);
+  assert.equal(rh.p95LoadMs, 2500);
+  assert.equal(rh.p95LoadOpen, true);
   const gameView = await upgraded.game({ slug: 'road-hopper', from: '2026-10-19', to: '2026-10-20' }, midDay + 960000);
   assert.deepEqual(gameView.loadBuckets, [1, 1, 1, 1, 1]);
-  assert.equal(gameView.p95LoadMs, 4375);
+  assert.equal(gameView.p95LoadMs, 2500);
+  assert.equal(gameView.p95LoadOpen, true);
   const pcsView = await upgraded.pcs({ from: '2026-10-19', to: '2026-10-20' }, midDay + 960000);
   assert.equal(pcsView.pcs.length, 5);
   assert.deepEqual(pcsView.pcs.reduce((a, p) => a.map((v, i) => v + p.loadBuckets[i]), [0, 0, 0, 0, 0]), [1, 1, 1, 1, 1]);
@@ -2252,8 +2257,8 @@ test('P1b: wire v3 pw event validates bounds, maps -1 -> NULL, merges monotonica
   assert.deepEqual(emptyKpis.portalVitals, {
     samples: 0,
     avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null,
-    avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
-    avgCls: null, clsGoodShare: null, clsPoorShare: null,
+    inpSamples: 0, avgInpMs: null, inpGoodShare: null, inpPoorShare: null,
+    clsSamples: 0, avgCls: null, clsGoodShare: null, clsPoorShare: null,
     avgFcpMs: null, lightModeShare: null, lightSessions: 0
   });
 
@@ -2307,8 +2312,8 @@ test('P1b: wire v3 pw event validates bounds, maps -1 -> NULL, merges monotonica
   const expectedVitals = {
     samples: 3,
     avgLcpMs: 3200, lcpGoodShare: 0.3333, lcpPoorShare: 0.3333,
-    avgInpMs: 390, inpGoodShare: 0.5, inpPoorShare: 0.5,
-    avgCls: 0.2, clsGoodShare: 0.5, clsPoorShare: 0.5,
+    inpSamples: 2, avgInpMs: 390, inpGoodShare: 0.5, inpPoorShare: 0.5,
+    clsSamples: 2, avgCls: 0.2, clsGoodShare: 0.5, clsPoorShare: 0.5,
     avgFcpMs: 1000, lightModeShare: 0.6667, lightSessions: 2
   };
   const nextDay = Date.parse('2026-10-20T05:00:00Z');
@@ -2320,7 +2325,7 @@ test('P1b: wire v3 pw event validates bounds, maps -1 -> NULL, merges monotonica
   db.close();
 });
 
-test('P1b: wire v3 er accepts 5-elem & 6-elem ERROR_SUBS (rejecting raw strings) and exposes errorSubs + loadBuckets/p95LoadMs across kpis, game, and pcs', async () => {
+test('P1b: wire v3 er accepts 5-elem & 6-elem ERROR_SUBS (rejecting raw strings) and exposes errorSubs + loadBuckets/p95LoadMs/p95LoadOpen across kpis, game, and pcs', async () => {
   const db = openDatabase(':memory:');
   const store = openStore(db);
   const t0 = Date.parse('2026-10-19T09:00:00Z');
@@ -2352,28 +2357,206 @@ test('P1b: wire v3 er accepts 5-elem & 6-elem ERROR_SUBS (rejecting raw strings)
     assert.deepEqual(g.errors, { t: 1, x: 3, l: 1 }, label + ': existing errors intact');
     assert.deepEqual(g.errorSubs, { webgl: 1, script: 2, boot: 1 }, label + ': script+reject summed into err_script');
     assert.deepEqual(g.loadBuckets, [1, 0, 1, 1, 1], label + ': game loadBuckets');
-    assert.equal(g.p95LoadMs, 4500, label + ': game p95LoadMs');
+    assert.equal(g.p95LoadMs, 2500, label + ': game p95LoadMs lower bound');
+    assert.equal(g.p95LoadOpen, true, label + ': game p95LoadOpen');
     assert.deepEqual(k.loadBuckets, [1, 0, 1, 1, 1], label + ': fleet loadBuckets');
-    assert.equal(k.p95LoadMs, 4500, label + ': fleet p95LoadMs');
+    assert.equal(k.p95LoadMs, 2500, label + ': fleet p95LoadMs lower bound');
+    assert.equal(k.p95LoadOpen, true, label + ': fleet p95LoadOpen');
     assert.deepEqual(k.perfDaily[0].loadBuckets, [1, 0, 1, 1, 1], label + ': perfDaily loadBuckets');
-    assert.equal(k.perfDaily[0].p95LoadMs, 4500, label + ': perfDaily p95LoadMs');
+    assert.equal(k.perfDaily[0].p95LoadMs, 2500, label + ': perfDaily p95LoadMs lower bound');
+    assert.equal(k.perfDaily[0].p95LoadOpen, true, label + ': perfDaily p95LoadOpen');
     assert.deepEqual(k.devices.cores[0].loadBuckets, [1, 0, 1, 1, 1], label + ': device loadBuckets');
-    assert.equal(k.devices.cores[0].p95LoadMs, 4500, label + ': device p95LoadMs');
+    assert.equal(k.devices.cores[0].p95LoadMs, 2500, label + ': device p95LoadMs lower bound');
+    assert.equal(k.devices.cores[0].p95LoadOpen, true, label + ': device p95LoadOpen');
 
     const gv = await store.game({ slug: 'dino-3d', from: '2026-10-19', to: '2026-10-19' }, at);
     assert.deepEqual(gv.loadBuckets, [1, 0, 1, 1, 1], label + ': /game loadBuckets');
-    assert.equal(gv.p95LoadMs, 4500, label + ': /game p95LoadMs');
+    assert.equal(gv.p95LoadMs, 2500, label + ': /game p95LoadMs lower bound');
+    assert.equal(gv.p95LoadOpen, true, label + ': /game p95LoadOpen');
     assert.deepEqual(gv.errorSubs, { webgl: 1, script: 2, boot: 1 }, label + ': /game errorSubs');
     assert.deepEqual(gv.perfDaily[0].errorSubs, { webgl: 1, script: 2, boot: 1 }, label + ': /game perfDaily errorSubs');
 
     const pv = await store.pcs({ from: '2026-10-19', to: '2026-10-19' }, at);
     assert.deepEqual(pv.pcs[0].loadBuckets, [1, 0, 1, 1, 1], label + ': /pcs loadBuckets');
-    assert.equal(pv.pcs[0].p95LoadMs, 4500, label + ': /pcs p95LoadMs');
+    assert.equal(pv.pcs[0].p95LoadMs, 2500, label + ': /pcs p95LoadMs lower bound');
+    assert.equal(pv.pcs[0].p95LoadOpen, true, label + ': /pcs p95LoadOpen');
   };
   await checkAll('before rollup');
   assert.equal((await store.rollupStep(Date.parse('2026-10-20T05:00:00Z'))).rolled, '2026-10-19');
   await checkAll('after rollup');
   db.close();
+});
+
+test('Phase 2: builds sort by wire DESC then global first-seen DESC across full and 1d/7d sub-windows so stale v3 or legacy v2 PCs cannot invert deploy order', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const d1 = Date.parse('2026-10-18T08:00:00Z');
+  const d2 = Date.parse('2026-10-19T08:00:00Z');
+  const d3Early = Date.parse('2026-10-20T08:00:00Z');
+  const d3Mid = Date.parse('2026-10-20T10:00:00Z');
+  const d3Late = Date.parse('2026-10-20T11:00:00Z');
+  // Oct 18: older v3 build + concurrent legacy v2 build.
+  await store.ingest(validateBatch(envelope3('aa0000000001', [['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 2, 1, 'road-hopper', 300],
+    ['gx', 20, 1, 'road-hopper', 18000, z6, [300, 0, 0, 0]]], { k: '1111111111111111', p: 'a10000000001', z: 'UTC', w: 25 })), d1);
+  await store.ingest(validateBatch(envelope('aa0000000010', [['ss', 0, 0, 1, 1, 3], ['go', 1, 'road-hopper', 'catalog', 0],
+    ['gx', 20, 'road-hopper', 18000, z6, [300, 0, 0, 0]]], { k: '0000000000000002' })), d1 + 60000);
+  // Oct 19: newer v3 build ships.
+  await store.ingest(validateBatch(envelope3('aa0000000002', [['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 2, 1, 'road-hopper', 400],
+    ['gx', 20, 1, 'road-hopper', 18000, z6, [300, 0, 0, 0]]], { k: '2222222222222222', p: 'a10000000002', z: 'UTC', w: 25 })), d2);
+  // Oct 20 (1d sub-window): newest v3 opens earliest (08:00), older v3 opens later (10:00), legacy v2 opens latest (11:00).
+  await store.ingest(validateBatch(envelope3('aa0000000004', [['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 2, 1, 'road-hopper', 450],
+    ['gx', 20, 1, 'road-hopper', 18000, z6, [300, 0, 0, 0]]], { k: '2222222222222222', p: 'a10000000002', z: 'UTC', w: 25 })), d3Early);
+  await store.ingest(validateBatch(envelope3('aa0000000003', [['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 2, 1, 'road-hopper', 3000],
+    ['gx', 20, 1, 'road-hopper', 18000, z6, [300, 0, 0, 0]]], { k: '1111111111111111', p: 'a10000000001', z: 'UTC', w: 25 })), d3Mid);
+  await store.ingest(validateBatch(envelope('aa0000000011', [['ss', 0, 0, 1, 1, 3], ['go', 1, 'road-hopper', 'catalog', 0],
+    ['gx', 20, 'road-hopper', 18000, z6, [300, 0, 0, 0]]], { k: '0000000000000002' })), d3Late);
+
+  const expectedOrder = [['2222222222222222', 3], ['1111111111111111', 3], ['0000000000000002', 2]];
+  const full = await store.kpis({ from: '2026-10-18', to: '2026-10-20' }, d3Late + 60000);
+  assert.deepEqual(full.builds.map(b => [b.build, b.wire]), expectedOrder, '3d window preserves wire + global deploy chronology');
+  assert.equal(full.builds[0].p95LoadOpen, false);
+  assert.equal(full.builds[1].p95LoadMs, 2500);
+  assert.equal(full.builds[1].p95LoadOpen, true);
+
+  const sub1d = await store.kpis({ from: '2026-10-20', to: '2026-10-20' }, d3Late + 60000);
+  assert.deepEqual(sub1d.builds.map(b => [b.build, b.wire]), expectedOrder, '1d sub-window uses global first_start_s, not in-window MIN(start_s)');
+  const sub2d = await store.kpis({ from: '2026-10-19', to: '2026-10-20' }, d3Late + 60000);
+  assert.deepEqual(sub2d.builds.map(b => [b.build, b.wire]), expectedOrder, '2d sub-window keeps newest v3 -> older v3 -> legacy v2');
+  db.close();
+});
+
+test('Phase 2: portalVitals keeps INP, CLS, and lightModeShare (over total sessions) when LCP samples === 0', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T08:00:00Z');
+  await store.ingest(validateBatch(envelope3('ab0000000001', [['ss', 0], ['pw', 2, -1, 150, 50, -1, 1]], { p: P, z: 'UTC', w: 5 })), t0);
+  await store.ingest(validateBatch(envelope3('ab0000000002', [['ss', 0]], { p: P, z: 'UTC', w: 5 })), t0 + 10000);
+  await store.ingest(validateBatch(envelope3('ab0000000003', [['ss', 0]], { p: P, z: 'UTC', w: 5 })), t0 + 20000);
+  await store.ingest(validateBatch(envelope3('ab0000000004', [['ss', 0], ['pw', 2, -1, 600, 300, -1, 0]], { p: P, z: 'UTC', w: 5 })), t0 + 30000);
+
+  const expected = {
+    samples: 0, avgLcpMs: null, lcpGoodShare: null, lcpPoorShare: null,
+    inpSamples: 2, avgInpMs: 375, inpGoodShare: 0.5, inpPoorShare: 0.5,
+    clsSamples: 2, avgCls: 0.175, clsGoodShare: 0.5, clsPoorShare: 0.5,
+    avgFcpMs: null, lightModeShare: 0.25, lightSessions: 1
+  };
+  const next = Date.parse('2026-10-20T05:00:00Z');
+  assert.deepEqual((await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, next)).portalVitals, expected, 'open day');
+  assert.equal((await store.rollupStep(next)).rolled, '2026-10-19');
+  assert.deepEqual((await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, next + 60000)).portalVitals, expected, 'rolled day');
+  db.close();
+});
+
+test('Phase 2: /v1/admin/pcs picks dominant in-range build, applies choppy 60-frame floor + shownRate rounding, exposes hardware/samples, and upserts st_pcs without ss', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T08:00:00Z');
+  await store.ingest(validateBatch(envelope3('ac0000000001', [['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 2, 1, 'road-hopper', 400],
+    ['gx', 30, 1, 'road-hopper', 20000, [10, 0, 0, 0, 2, 0], [8984, 1016, 0, 0]]], { k: '2222222222222222', p: 'c10000000001', d: [4, 8, 1920], z: 'UTC', w: 35 })), t0);
+  await store.ingest(validateBatch(envelope3('ac0000000002', [['go', 1, 1, 'road-hopper', 'catalog', 0, 0],
+    ['gx', 30, 1, 'road-hopper', 20000, z6, [25, 25, 0, 0]]], { k: '2222222222222222', p: 'c10000000002', d: [2, 4, 1366], z: 'UTC', w: 35 })), t0 + 10000);
+  await store.ingest(validateBatch(envelope3('ac0000000003', [['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['ld', 2, 1, 'road-hopper', 3200],
+    ['gx', 30, 1, 'road-hopper', 20000, [5, 0, 0, 0, 0, 1], [89, 11, 0, 0]]], { k: '2222222222222222', p: 'c10000000003', d: [8, 8, 2560], z: 'UTC', w: 35 })), t0 + 20000);
+  await store.ingest(validateBatch(envelope3('ac0000000004', [['ss', 0], ['go', 1, 1, 'road-hopper', 'catalog', 0, 0],
+    ['gx', 30, 1, 'road-hopper', 20000, z6, [100, 0, 0, 0]]], { k: '1111111111111111', p: 'c10000000004', d: [4, 4, 1920], z: 'UTC', w: 35 })), t0 + 60000);
+
+  const pv = await store.pcs({ from: '2026-10-19', to: '2026-10-19' }, t0 + 120000);
+  const byP = Object.fromEntries(pv.pcs.map(p => [p.p, p]));
+  assert.deepEqual(byP.c10000000001.flags, [], '89.84% rounds to 90% (not choppy) and is on dominant build');
+  assert.deepEqual(pick(byP.c10000000001, ['cores', 'mem', 'screen', 'frames', 'loads', 'inputs', 'p95LoadOpen']),
+    { cores: 4, mem: 8, screen: 1920, frames: 10000, loads: 1, inputs: 12, p95LoadOpen: false });
+  assert.deepEqual(byP.c10000000002.flags, [], '50 frames below 60-frame floor is not choppy');
+  assert.deepEqual(pick(byP.c10000000002, ['cores', 'mem', 'screen', 'build', 'frames']),
+    { cores: 2, mem: 4, screen: 1366, build: '2222222222222222', frames: 50 }, 'st_pcs populated even without ss');
+  assert.deepEqual(byP.c10000000003.flags, ['choppy'], '89% with 100 frames is choppy');
+  assert.deepEqual(pick(byP.c10000000003, ['p95LoadMs', 'p95LoadOpen']), { p95LoadMs: 2500, p95LoadOpen: true });
+  assert.deepEqual(byP.c10000000004.flags, ['old'], 'only stale PC is flagged old despite having latest last_s');
+
+  // Verify st_pcs_last and st_sessions_k auto-creation on existing Schema 7 DB without bumping SCHEMA_VERSION.
+  await db.prepare('DROP INDEX st_pcs_last').run();
+  await db.prepare('DROP INDEX st_sessions_k').run();
+  const reopened = openStore(db);
+  assert.equal(await reopened.setup(t0 + 180000), 'ready');
+  const idxs = (await db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('st_pcs_last', 'st_sessions_k') ORDER BY name").all()).results.map(r => r.name);
+  assert.deepEqual(idxs, ['st_pcs_last', 'st_sessions_k']);
+  assert.equal((await db.prepare("SELECT value FROM meta WHERE key = 'schema'").first()).value, SCHEMA_VERSION);
+  db.close();
+});
+
+test('Phase 2: Schema 7 export.mjs exports CWV/light on sessions, err_sub on visits, and load buckets + open-bounded p95_load_ms on pcs', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T09:00:00Z');
+  await store.ingest(validateBatch(envelope3('ad0000000001', [
+    ['ss', 0], ['pw', 2, 1800, 110, 42, 650, 1],
+    ['go', 3, 1, 'dino-3d', 'catalog', 0, 0], ['ld', 4, 1, 'dino-3d', 300], ['er', 5, 1, 'dino-3d', 'x', 'webgl'],
+    ['gx', 20, 1, 'dino-3d', 15000, [5, 0, 0, 0, 0, 0], [300, 0, 0, 0]],
+    ['go', 25, 2, 'road-hopper', 'catalog', 0, 0], ['ld', 26, 2, 'road-hopper', 4000],
+    ['gx', 40, 2, 'road-hopper', 12000, [5, 0, 0, 0, 0, 0], [300, 0, 0, 0]]
+  ], { p: P, z: 'UTC', w: 45 })), t0);
+
+  const { COLUMNS } = await import('../export.mjs');
+  const sessCols = (await store.exportPage({ file: 'sessions', from: '2026-10-19', to: '2026-10-19' }, t0 + 60000)).text.trim().split(',');
+  assert.equal(sessCols.length, COLUMNS.sessions.length);
+  assert.deepEqual(sessCols.slice(-5), ['1800', '110', '42', '650', '1'], 'sessions exports lcp_ms, inp_ms, cls_x1000, fcp_ms, gfx_light');
+
+  const visitLines = (await store.exportPage({ file: 'visits', from: '2026-10-19', to: '2026-10-19' }, t0 + 60000)).text.trim().split('\n');
+  assert.equal(visitLines[0].split(',').at(-1), 'webgl', 'visits exports err_sub');
+  assert.equal(visitLines[1].split(',').at(-1), '', 'empty err_sub when no error');
+
+  const pcCols = (await store.exportPage({ file: 'pcs', from: '2026-10-19', to: '2026-10-19' }, t0 + 60000)).text.trim().split(',');
+  assert.equal(pcCols.length, COLUMNS.pcs.length);
+  assert.deepEqual(pcCols.slice(-6), ['0', '1', '0', '0', '1', '2500'], 'pcs exports ld0..ld4 and honest lower-bound p95_load_ms=2500');
+  db.close();
+});
+
+test('Phase 2: failed-auth rate limit throttles brute force on /v1/admin/* without affecting valid traffic; admin CORS exposes X-Next, X-Rows', async t => {
+  const s = await start(t);
+  for (let i = 0; i < 25; i++) {
+    assert.equal((await s.admin('/v1/admin/live')).status, 200, 'valid request ' + i);
+  }
+  const expCors = await s.send('GET', '/v1/admin/export?file=sessions', { headers: { authorization: 'Bearer ' + TOKEN, origin: ORIGIN } });
+  assert.equal(expCors.status, 200);
+  assert.match(expCors.headers['access-control-expose-headers'], /\bX-Next\b/);
+  assert.match(expCors.headers['access-control-expose-headers'], /\bX-Rows\b/);
+
+  for (let i = 0; i < 20; i++) {
+    assert.equal((await s.send('GET', '/v1/admin/live', { headers: { authorization: 'Bearer wrong-token-0123456789' } })).status, 401, 'fail ' + i);
+  }
+  const locked = await s.send('GET', '/v1/admin/live', { headers: { authorization: 'Bearer ' + TOKEN } });
+  assert.equal(locked.status, 429, 'locked out after 20 failed auth attempts');
+  assert.ok(Number(locked.headers['retry-after']) >= 1);
+  s.clock.now += 60000;
+  assert.equal((await s.admin('/v1/admin/live')).status, 200);
+});
+
+test('Phase 2: staticFiles honors .assetsignore and supports ETag + If-None-Match 304', async t => {
+  const s = await start(t);
+  const dashDir = path.join(s.dir, 'dashboard');
+  fs.writeFileSync(path.join(dashDir, '.assetsignore'), '# dev helpers\nmake-demo.mjs\nmake-names.mjs\nREADME.md\n');
+  fs.writeFileSync(path.join(dashDir, 'make-demo.mjs'), 'SENTINEL-DEV-TOOL');
+  fs.writeFileSync(path.join(dashDir, 'README.md'), 'SENTINEL-README');
+
+  for (const blocked of ['/make-demo.mjs', '/README.md', '/.assetsignore']) {
+    const res = await s.send('GET', blocked);
+    assert.equal(res.status, 404, blocked + ' must be hidden by .assetsignore');
+    assert.doesNotMatch(res.text, /SENTINEL/);
+  }
+  const first = await s.send('GET', '/app.js');
+  assert.equal(first.status, 200);
+  const etag = first.headers.etag;
+  assert.match(etag, /^"[0-9a-f]{16}"$/);
+
+  const notMod = await s.send('GET', '/app.js', { headers: { 'if-none-match': etag } });
+  assert.equal(notMod.status, 304);
+  assert.equal(notMod.headers.etag, etag);
+  assert.equal(notMod.text, '');
+
+  const weakMod = await s.send('GET', '/app.js', { headers: { 'if-none-match': `W/${etag}` } });
+  assert.equal(weakMod.status, 304);
+
+  const stale = await s.send('GET', '/app.js', { headers: { 'if-none-match': '"0000000000000000"' } });
+  assert.equal(stale.status, 200);
 });
 
 
