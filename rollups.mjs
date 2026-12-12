@@ -168,11 +168,22 @@ const visitErrors = {
   ...Object.fromEntries(ERRORS.map(kind => ['error_' + kind, `TOTAL(v.err = '${kind}')`])),
   err_webgl: "TOTAL(v.err_sub = 'webgl')", err_script: "TOTAL(v.err_sub IN ('script', 'reject'))", err_boot: "TOTAL(v.err_sub = 'boot')"
 };
+// Ignore absurd >30,000 ms idle-tab / OS-sleep CWV outliers so a handful of background tabs
+// never distort portal or per-build LCP/INP/FCP averages and sample counts.
+export const CWV_OUTLIER_MS = 30000;
 const cwvSums = {
-  cwv_n: 'TOTAL(s.lcp_ms IS NOT NULL)', lcp_sum: 'TOTAL(s.lcp_ms)', lcp_good: 'TOTAL(s.lcp_ms <= 2500)', lcp_poor: 'TOTAL(s.lcp_ms > 4000)',
-  inp_n: 'TOTAL(s.inp_ms IS NOT NULL)', inp_sum: 'TOTAL(s.inp_ms)', inp_good: 'TOTAL(s.inp_ms <= 200)', inp_poor: 'TOTAL(s.inp_ms > 500)',
+  cwv_n: `TOTAL(s.lcp_ms IS NOT NULL AND s.lcp_ms <= ${CWV_OUTLIER_MS})`,
+  lcp_sum: `TOTAL(CASE WHEN s.lcp_ms <= ${CWV_OUTLIER_MS} THEN s.lcp_ms END)`,
+  lcp_good: 'TOTAL(s.lcp_ms <= 2500)',
+  lcp_poor: `TOTAL(s.lcp_ms > 4000 AND s.lcp_ms <= ${CWV_OUTLIER_MS})`,
+  inp_n: `TOTAL(s.inp_ms IS NOT NULL AND s.inp_ms <= ${CWV_OUTLIER_MS})`,
+  inp_sum: `TOTAL(CASE WHEN s.inp_ms <= ${CWV_OUTLIER_MS} THEN s.inp_ms END)`,
+  inp_good: 'TOTAL(s.inp_ms <= 200)',
+  inp_poor: `TOTAL(s.inp_ms > 500 AND s.inp_ms <= ${CWV_OUTLIER_MS})`,
   cls_n: 'TOTAL(s.cls_x1000 IS NOT NULL)', cls_sum: 'TOTAL(s.cls_x1000)', cls_good: 'TOTAL(s.cls_x1000 <= 100)', cls_poor: 'TOTAL(s.cls_x1000 > 250)',
-  fcp_n: 'TOTAL(s.fcp_ms IS NOT NULL)', fcp_sum: 'TOTAL(s.fcp_ms)', light_sessions: 'TOTAL(s.gfx_light = 1)'
+  fcp_n: `TOTAL(s.fcp_ms IS NOT NULL AND s.fcp_ms <= ${CWV_OUTLIER_MS})`,
+  fcp_sum: `TOTAL(CASE WHEN s.fcp_ms <= ${CWV_OUTLIER_MS} THEN s.fcp_ms END)`,
+  light_sessions: 'TOTAL(s.gfx_light = 1)'
 };
 const hearts = { hearts_on: "TOTAL(k.kind = 'fv' AND k.x = '1')", hearts_off: "TOTAL(k.kind = 'fv' AND k.x = '0')" };
 const unended = { unended: 'TOTAL(r.code IS NULL)' }, duo = { duo: 'TOTAL(r.duo)' };

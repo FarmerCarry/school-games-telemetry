@@ -1509,3 +1509,278 @@ test('P1-C: activeAlerts severity ranking, deduplication, quota suppression in d
   assert.equal(TEXT.en.alertsOrgDrop('30 s', '120 s', '75%'), '30 s / 120 s (-75%)');
 });
 
+test('Wave 1 hardening: deployBuilds skips zero-open/low-frame shadow builds, surfaces shadowBuilds separately, and resists CWV mean outliers', () => {
+  const { SGDashText: TEXT, SG_GAME_INFO: INFO } = loadScripts('insights.js', 'i18n.js', 'names.js');
+  const ARABIC = /[\u0600-\u06FF]/;
+  const ARABIC_INDIC_DIGITS = /[\u0660-\u0669]/;
+
+  // 1. Reproduce Dec 6 production shadow-build hijack: 48c875d3 (14 sessions, 0 opens, 2 LCP samples)
+  // and 0b18e789 (17 sessions, 9 opens, 250 frames) sit between 4398b1da and 89114352.
+  const prodKpis = {
+    totals: { sessions: 1559, gameOpens: 3729, errors: 1 },
+    builds: [
+      {
+        build: '4398b1da00000001', wire: 3, firstDay: '2026-12-06', lastDay: '2026-12-10',
+        sessions: 809, opens: 2230, frames: 500000, loads: 2100, smoothShare: 0.9914, stallShare: 0.0005,
+        avgLoadMs: 228, errors: 0, failRate: 0,
+        lcpSamples: 600, avgLcpMs: 1855, lcpGoodShare: 0.912, inpSamples: 550, inpGoodShare: 0.845
+      },
+      {
+        build: '48c875d300000002', wire: 3, firstDay: '2026-12-06', lastDay: '2026-12-06',
+        sessions: 14, opens: 0, frames: 0, loads: 0, smoothShare: null, stallShare: null,
+        avgLoadMs: null, errors: 0, failRate: null,
+        lcpSamples: 2, avgLcpMs: 175, lcpGoodShare: 1.0, inpSamples: 0, inpGoodShare: null
+      },
+      {
+        build: '0b18e78900000003', wire: 3, firstDay: '2026-12-05', lastDay: '2026-12-05',
+        sessions: 17, opens: 9, frames: 250, loads: 8, smoothShare: 0.90, stallShare: 0.002,
+        avgLoadMs: 600, errors: 0, failRate: 0,
+        lcpSamples: 4, avgLcpMs: 900, lcpGoodShare: 0.75, inpSamples: 3, inpGoodShare: 0.67
+      },
+      {
+        build: '8911435200000004', wire: 3, firstDay: '2026-12-03', lastDay: '2026-12-06',
+        sessions: 719, opens: 1490, frames: 400000, loads: 1400, smoothShare: 0.9894, stallShare: 0.0006,
+        avgLoadMs: 242, errors: 1, failRate: 0.0007,
+        lcpSamples: 500, avgLcpMs: 1561, lcpGoodShare: 0.912, inpSamples: 480, inpGoodShare: 0.783
+      }
+    ],
+    games: [], levels: [], devices: { cores: [], memory: [], screen: [] }
+  };
+
+  const rows = I.deployBuilds(prodKpis);
+  assert.equal(rows.length, 4);
+  const cur = rows[0], shadow = rows[1], brief = rows[2], prev = rows[3];
+  assert.equal(cur.prevBuild, '8911435200000004', 'skips both zero-open shadow build and low-open/low-frame brief deploy');
+  assert.equal(cur.shadow, false);
+  assert.equal(cur.smoothDelta, 0.002);
+  assert.equal(cur.loadDeltaMs, -14);
+  assert.equal(cur.inpDelta, 0.062);
+  assert.equal(cur.lcpGoodDelta, 0);
+  assert.equal(cur.status, 'improved', 'recognizes real INP +6.2pp improvement instead of fabricating +1680ms LCP regression');
+
+  assert.equal(shadow.shadow, true);
+  assert.equal(shadow.status, 'shadow');
+  assert.equal(shadow.prevBuild, null, 'zero-open shadow build never computes misleading deltas');
+  assert.equal(shadow.lcpDeltaMs, null);
+  assert.equal(shadow.smoothDelta, null);
+
+  assert.equal(brief.shadow, false);
+  assert.equal(brief.prevBuild, '8911435200000004');
+  assert.equal(prev.status, 'baseline');
+
+  // fleetHealth separates shadowBuilds from builds and never picks a shadow build as latestDeploy.
+  const fh = I.fleetHealth(prodKpis, INFO);
+  assert.deepEqual(fh.builds.map(b => b.shortBuild), ['4398b1d', '0b18e78', '8911435']);
+  assert.deepEqual(fh.shadowBuilds.map(b => b.shortBuild), ['48c875d']);
+  assert.equal(fh.latestDeploy.build, '4398b1da00000001');
+
+  // Even when a zero-open shadow build is the newest entry in kpis.builds, latestDeploy stays on the real deploy.
+  const newestShadow = I.fleetHealth({
+    ...prodKpis,
+    builds: [{ ...prodKpis.builds[1], build: 'ffffffff00000000' }, ...prodKpis.builds]
+  }, INFO);
+  assert.equal(newestShadow.latestDeploy.build, '4398b1da00000001');
+  assert.equal(newestShadow.shadowBuilds.length, 2);
+
+  // 2. Graceful fallback when no older build meets opens>=20 & frames>=500:
+  // falls back to an older build with sessions>=10 & opens>0, but NEVER falls back to a zero-open shadow build.
+  const fallbackRows = I.deployBuilds({
+    builds: [
+      { build: 'aaaa000000000003', wire: 3, sessions: 30, opens: 60, frames: 2000, loads: 50, smoothShare: 0.95, avgLoadMs: 300 },
+      { build: 'aaaa000000000002', wire: 3, sessions: 14, opens: 0, frames: 0, loads: 0, smoothShare: null, avgLoadMs: null },
+      { build: 'aaaa000000000001', wire: 3, sessions: 12, opens: 10, frames: 300, loads: 10, smoothShare: 0.92, avgLoadMs: 350 }
+    ]
+  });
+  assert.equal(fallbackRows[0].prevBuild, 'aaaa000000000001', 'gracefully falls back to low-volume game build instead of zero-open shadow');
+
+  const onlyShadowBefore = I.deployBuilds({
+    builds: [
+      { build: 'bbbb000000000002', wire: 3, sessions: 40, opens: 80, frames: 2000, loads: 60, smoothShare: 0.96, avgLoadMs: 250, lcpSamples: 30, avgLcpMs: 1200, lcpGoodShare: 0.93 },
+      { build: 'bbbb000000000001', wire: 3, sessions: 15, opens: 0, frames: 0, loads: 0, smoothShare: null, avgLoadMs: null, lcpSamples: 2, avgLcpMs: 200, lcpGoodShare: 1.0 }
+    ]
+  });
+  assert.equal(onlyShadowBefore[0].prevBuild, null, 'never falls back to zero-open shadow build');
+  assert.equal(onlyShadowBefore[0].status, 'baseline');
+
+  // 3. Idle-tab LCP mean outlier guard: 5 idle-tab 53-60s samples pull avgLcpMs up +800ms
+  // while lcpGoodShare stays at 91.2% -> steady (NOT regressed) and zero deployRegressed alerts!
+  const outlierCwvKpis = {
+    totals: { sessions: 200, gameOpens: 400, errors: 0 },
+    builds: [
+      {
+        build: 'cccc000000000002', wire: 3, sessions: 100, opens: 200, frames: 20000, loads: 150,
+        smoothShare: 0.98, avgLoadMs: 240, errors: 0, failRate: 0,
+        lcpSamples: 80, avgLcpMs: 2361, lcpGoodShare: 0.912, inpSamples: 70, inpGoodShare: 0.85
+      },
+      {
+        build: 'cccc000000000001', wire: 3, sessions: 100, opens: 200, frames: 20000, loads: 150,
+        smoothShare: 0.98, avgLoadMs: 240, errors: 0, failRate: 0,
+        lcpSamples: 80, avgLcpMs: 1561, lcpGoodShare: 0.912, inpSamples: 70, inpGoodShare: 0.85
+      }
+    ],
+    games: [], levels: [], devices: { cores: [], memory: [], screen: [] }
+  };
+  const outlierBuilds = I.deployBuilds(outlierCwvKpis);
+  assert.equal(outlierBuilds[0].lcpDeltaMs, 800);
+  assert.equal(outlierBuilds[0].lcpGoodDelta, 0);
+  assert.equal(outlierBuilds[0].status, 'steady', 'unchanged 91.2% lcpGoodShare prevents false regression from idle-tab mean spike');
+  assert.equal(I.activeAlerts(outlierCwvKpis, { info: INFO }).items.some(a => a.kind === 'deployRegressed'), false);
+
+  // Genuine LCP good-share drop (-9.2pp) STILL triggers regressed and Critical deployRegressed alert.
+  const realLcpDropKpis = {
+    ...outlierCwvKpis,
+    builds: [
+      { ...outlierCwvKpis.builds[0], lcpGoodShare: 0.82 },
+      outlierCwvKpis.builds[1]
+    ]
+  };
+  assert.equal(I.deployBuilds(realLcpDropKpis)[0].status, 'regressed');
+  const regAlert = I.activeAlerts(realLcpDropKpis, { info: INFO }).items.find(a => a.kind === 'deployRegressed');
+  assert.ok(regAlert && regAlert.severity === 'crit' && regAlert.data.lcpGoodDelta === -0.092);
+
+  // 4. EN/AR i18n RTL hygiene for shadow status and shadowBuildsNote.
+  assert.ok(TEXT.en.deployStatus.shadow && ARABIC.test(TEXT.ar.deployStatus.shadow));
+  assert.ok(!/[<>≤≥]/.test(TEXT.ar.deployStatus.shadow) && !ARABIC_INDIC_DIGITS.test(TEXT.ar.deployStatus.shadow));
+  assert.ok(ARABIC.test(TEXT.ar.shadowBuildsNote('48c875d (14)')));
+  assert.ok(!/[<>≤≥]/.test(TEXT.ar.shadowBuildsNote('48c875d (14)')) && !ARABIC_INDIC_DIGITS.test(TEXT.ar.shadowBuildsNote('48c875d (14)')));
+});
+
+test('Wave 1 hardening: perfRegressions guards single-PC frame-heavy outliers while keeping genuine fleet-wide regressions alerting', () => {
+  const { SG_GAME_INFO: INFO } = loadScripts('names.js');
+
+  // 1. Low-visit frame-heavy outlier (production tank-splat: 12 visits, 19,543 frames, 1 PC 04CB = 8,349 frames @ 86.56%).
+  const tankSplatLowVisits = {
+    totals: { sessions: 120, gameOpens: 200, errors: 0 },
+    games: [
+      game('tank-splat', {
+        opens: 52, sessions: 40, smooth: 0.985, frames: [19250, 293, 0, 0], loads: 40, loadMs: 70,
+        trend: {
+          recent: { opens: 10, avgSec: 60, bounce25Rate: 0.2, allOpens: 12, frames: 19543, smoothShare: 0.9422, loads: 10, avgLoadMs: 70, errors: 0, failRate: 0 },
+          prior: { opens: 35, avgSec: 60, bounce25Rate: 0.2, allOpens: 40, frames: 45000, smoothShare: 0.9937, loads: 35, avgLoadMs: 68, errors: 0, failRate: 0 }
+        }
+      })
+    ],
+    devices: { cores: [], memory: [], screen: [] }
+  };
+  assert.equal(I.perfRegressions(tankSplatLowVisits).rows.length, 0, 'low-visit (<25) smoothness dip does not fire perfReg');
+  assert.equal(I.pcHealth(tankSplatLowVisits).rows[0].flags.includes('perfReg'), false);
+  assert.equal(I.activeAlerts(tankSplatLowVisits, { info: INFO }).critCount, 0);
+
+  // 2. High-visit (>=25) game where PC breakdown shows <3 distinct PCs -> suppressed.
+  const twoPcOnly = {
+    ...tankSplatLowVisits,
+    games: [
+      game('tank-splat', {
+        opens: 80, sessions: 60, smooth: 0.95,
+        trend: {
+          recent: { opens: 28, avgSec: 60, bounce25Rate: 0.2, allOpens: 30, pcs: 2, frames: 19543, smoothShare: 0.92, loads: 25, avgLoadMs: 70, errors: 0, failRate: 0 },
+          prior: { opens: 40, avgSec: 60, bounce25Rate: 0.2, allOpens: 45, pcs: 15, frames: 45000, smoothShare: 0.99, loads: 40, avgLoadMs: 68, errors: 0, failRate: 0 }
+        }
+      })
+    ]
+  };
+  assert.equal(I.perfRegressions(twoPcOnly).rows.length, 0, '<3 distinct PCs does not fire fleet-wide perfReg');
+
+  // 3. High-visit (>=25) game across 5 PCs where ONE choppy PC (04CB: 8,349/19,543 frames @ 86.56%)
+  // accounts for the entire drop while the 4 healthy 16c PCs run at 99.8% -> leave-one-PC-out suppresses false alert!
+  const singlePcDominated = {
+    ...tankSplatLowVisits,
+    games: [
+      game('tank-splat', {
+        opens: 80, sessions: 60, smooth: 0.96,
+        trend: {
+          recent: {
+            opens: 28, avgSec: 60, bounce25Rate: 0.2, allOpens: 30, pcs: 5, frames: 19543, smoothShare: 0.9415,
+            loads: 25, avgLoadMs: 70, errors: 0, failRate: 0,
+            pcRows: [
+              { p: '04cb4e6d32b6', frames: 8349, smoothShare: 0.8656 },
+              { p: '111111111111', frames: 3000, smoothShare: 0.998 },
+              { p: '222222222222', frames: 3000, smoothShare: 0.999 },
+              { p: '333333333333', frames: 2694, smoothShare: 0.997 },
+              { p: '444444444444', frames: 2500, smoothShare: 1.0 }
+            ]
+          },
+          prior: { opens: 40, avgSec: 60, bounce25Rate: 0.2, allOpens: 45, pcs: 18, frames: 45000, smoothShare: 0.9937, loads: 40, avgLoadMs: 68, errors: 0, failRate: 0 }
+        }
+      })
+    ]
+  };
+  assert.equal(I.perfRegressions(singlePcDominated).rows.length, 0, 'single choppy PC 04CB cannot fire Critical perfReg when other 4 PCs run 99.8% smooth');
+  assert.equal(I.activeAlerts(singlePcDominated, { info: INFO }).items.some(a => a.category === 'perfReg'), false);
+
+  // 4. Same single-PC outlier expressed via topPc / maxPcFrameShare / device-tier breakdown is also suppressed.
+  const viaTopPc = {
+    games: [game('tank-splat', {
+      opens: 80, sessions: 60, smooth: 0.96,
+      trend: {
+        recent: { allOpens: 30, frames: 19543, smoothShare: 0.9415, loads: 25, avgLoadMs: 70, errors: 0, failRate: 0, topPc: { frames: 8349, smoothShare: 0.8656 } },
+        prior: { allOpens: 45, frames: 45000, smoothShare: 0.9937, loads: 40, avgLoadMs: 68, errors: 0, failRate: 0 }
+      }
+    })]
+  };
+  assert.equal(I.perfRegressions(viaTopPc).rows.length, 0, 'topPc leave-one-out suppresses outlier');
+
+  const viaShare = {
+    games: [game('tank-splat', {
+      opens: 80, sessions: 60, smooth: 0.96,
+      trend: {
+        recent: { allOpens: 30, frames: 19543, smoothShare: 0.9415, loads: 25, avgLoadMs: 70, errors: 0, failRate: 0, maxPcFrameShare: 0.427 },
+        prior: { allOpens: 45, frames: 45000, smoothShare: 0.9937, loads: 40, avgLoadMs: 68, errors: 0, failRate: 0 }
+      }
+    })]
+  };
+  assert.equal(I.perfRegressions(viaShare).rows.length, 0, 'maxPcFrameShare >= 0.35 without smoothWithoutTopPc suppresses outlier');
+
+  const viaDevices = {
+    games: [game('tank-splat', {
+      opens: 80, sessions: 60, smooth: 0.96,
+      trend: {
+        recent: { allOpens: 30, frames: 19543, smoothShare: 0.9415, loads: 25, avgLoadMs: 70, errors: 0, failRate: 0 },
+        prior: { allOpens: 45, frames: 45000, smoothShare: 0.9937, loads: 40, avgLoadMs: 68, errors: 0, failRate: 0 }
+      }
+    })]
+  };
+  const gameDevices = {
+    'tank-splat': {
+      cores: [
+        { value: 8, sessions: 1, opens: 1, frames: 8349, smoothShare: 0.8656 },
+        { value: 16, sessions: 25, opens: 29, frames: 11194, smoothShare: 0.998 }
+      ]
+    }
+  };
+  assert.equal(I.perfRegressions(viaDevices, { gameDevices }).rows.length, 0, '1-session outlier core tier does not fire perfReg');
+
+  // 5. Genuine fleet-wide regression across >=25 visits and >=3 PCs STILL alerts loudly as Critical!
+  const genuineFleetReg = {
+    totals: { sessions: 200, gameOpens: 300, errors: 0 },
+    games: [
+      game('free-kick', {
+        opens: 90, sessions: 70, smooth: 0.82,
+        trend: {
+          recent: {
+            opens: 32, avgSec: 70, bounce25Rate: 0.2, allOpens: 35, pcs: 5, frames: 25000, smoothShare: 0.82,
+            loads: 30, avgLoadMs: 300, errors: 0, failRate: 0,
+            pcRows: [
+              { p: 'a1', frames: 5000, smoothShare: 0.80 },
+              { p: 'a2', frames: 5000, smoothShare: 0.82 },
+              { p: 'a3', frames: 5000, smoothShare: 0.83 },
+              { p: 'a4', frames: 5000, smoothShare: 0.81 },
+              { p: 'a5', frames: 5000, smoothShare: 0.84 }
+            ]
+          },
+          prior: { opens: 50, avgSec: 75, bounce25Rate: 0.2, allOpens: 55, pcs: 20, frames: 40000, smoothShare: 0.98, loads: 50, avgLoadMs: 280, errors: 0, failRate: 0 }
+        }
+      })
+    ],
+    devices: { cores: [], memory: [], screen: [] }
+  };
+  const pr = I.perfRegressions(genuineFleetReg);
+  assert.equal(pr.rows.length, 1);
+  assert.equal(pr.rows[0].slug, 'free-kick');
+  assert.equal(pr.rows[0].smoothDropped, true);
+  assert.equal(I.pcHealth(genuineFleetReg).rows[0].flagLevels.perfReg, 'crit');
+  const fleetAlerts = I.activeAlerts(genuineFleetReg, { info: INFO });
+  assert.ok(fleetAlerts.items.some(a => a.id === 'perfReg:free-kick' && a.severity === 'crit'), 'genuine fleet-wide regression fires Critical perfReg alert');
+});
+
+

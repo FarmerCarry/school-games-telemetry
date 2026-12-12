@@ -1143,7 +1143,11 @@
       if (d.smoothDelta != null && Math.round(d.smoothDelta * 100) <= -5) parts.push(T.smooth + ' ' + T.deployDeltaSmooth(Math.round(d.smoothDelta * 100)));
       if (d.loadDeltaMs != null && d.loadDeltaMs >= 400) parts.push(T.loadTime + ' ' + T.deployDeltaSec(d.loadDeltaMs / 1000));
       if (d.failDelta != null && d.failDelta >= I.PERF_T.DEPLOY_FAIL_JUMP) parts.push(T.errorRate + ' ' + T.deployDeltaSmooth(Math.round(d.failDelta * 100)));
-      if (d.lcpDeltaMs != null && d.lcpDeltaMs >= 500) parts.push(T.cwvShort.lcp + ' ' + T.deployDeltaSec(d.lcpDeltaMs / 1000));
+      if (d.lcpGoodDelta != null) {
+        if (d.lcpGoodDelta <= -I.PERF_T.DEPLOY_LCP_DROP) parts.push(T.cwvShort.lcp + ' ' + T.deployDeltaSmooth(Math.round(d.lcpGoodDelta * 100)));
+      } else if (d.lcpDeltaMs != null && d.lcpDeltaMs >= 500) {
+        parts.push(T.cwvShort.lcp + ' ' + T.deployDeltaSec(d.lcpDeltaMs / 1000));
+      }
       if (d.inpDelta != null && d.inpDelta <= -I.PERF_T.DEPLOY_INP_DROP) parts.push(T.cwvShort.inp + ' ' + T.deployDeltaSmooth(Math.round(d.inpDelta * 100)));
       return T.alertsDeployReg(d.shortBuild, parts.join(' · '));
     }
