@@ -121,9 +121,10 @@ const GAME_DEVICES_SQL = asArrays(
 const BUILD_FIRST_S = 'COALESCE((SELECT MIN(b2.first_s) FROM r_build_day b2 WHERE b2.k = g.k AND b2.first_s > 0), ' +
   '(SELECT MIN(s2.start_s) FROM st_sessions s2 WHERE s2.k = g.k))';
 const BUILD_CANDIDATES = src => asArrays(
-  `SELECT g.k AS k, g.wire AS wire, ${BUILD_FIRST_S} AS first_start_s, g.max_start_s AS max_start_s ` +
-  `FROM (SELECT x.k AS k, MAX(x.wire) AS wire, MAX(x.last_s) AS max_start_s FROM ${src.from} WHERE ${src.days} GROUP BY x.k) g`,
-  ['k', 'wire', 'first_start_s', 'max_start_s']);
+  `SELECT g.k AS k, g.wire AS wire, ${BUILD_FIRST_S} AS first_start_s, g.max_start_s AS max_start_s, g.sessions AS sessions, g.opens AS opens, g.frames AS frames ` +
+  `FROM (SELECT x.k AS k, MAX(x.wire) AS wire, MAX(x.last_s) AS max_start_s, CAST(TOTAL(x.sessions) AS INTEGER) AS sessions, ` +
+  `CAST(TOTAL(x.opens) AS INTEGER) AS opens, CAST(TOTAL(x.f0 + x.f1 + x.f2 + x.f3) AS INTEGER) AS frames FROM ${src.from} WHERE ${src.days} GROUP BY x.k) g`,
+  ['k', 'wire', 'first_start_s', 'max_start_s', 'sessions', 'opens', 'frames']);
 const BUILD_DAY_SUMS = ['sessions', 'engaged_ms', 'opens', 'loads', 'load_ms', ...LD, ...F, ...IL,
   'errors', 'error_t', 'error_x', 'error_l', ...ERR_SUB_COLS, ...CWV_COLS];
 const BUILD_SUMMARY_COLS = ['k', 'wire', 'first_day', 'last_day', ...BUILD_DAY_SUMS];
@@ -537,14 +538,17 @@ export function adminViews(ctx) {
     if (!compareK) {
       const candTasks = [], cands = new Map();
       const mergeCand = rows => {
-        for (const [ck, wire, firstStartS, maxStartS] of rows) {
+        for (const [ck, wire, firstStartS, maxStartS, sessions = 0, opens = 0, frames = 0] of rows) {
           if (!ck) continue;
           const cur = cands.get(ck);
-          if (!cur) cands.set(ck, { k: ck, wire: wire || 0, firstStartS: firstStartS || Infinity, maxStartS: maxStartS || 0 });
+          if (!cur) cands.set(ck, { k: ck, wire: wire || 0, firstStartS: firstStartS || Infinity, maxStartS: maxStartS || 0, sessions, opens, frames });
           else {
             if (wire > cur.wire) cur.wire = wire;
             if (firstStartS && firstStartS < cur.firstStartS) cur.firstStartS = firstStartS;
             if (maxStartS > cur.maxStartS) cur.maxStartS = maxStartS;
+            cur.sessions += sessions;
+            cur.opens += opens;
+            cur.frames += frames;
           }
         }
       };
@@ -557,7 +561,9 @@ export function adminViews(ctx) {
       const idx = ordered.findIndex(b => b.k === k);
       if (idx >= 0) {
         const targetWire = ordered[idx].wire;
-        const prev = ordered.slice(idx + 1).find(b => !targetWire || !b.wire || b.wire === targetWire);
+        const compat = ordered.slice(idx + 1).filter(b => !targetWire || !b.wire || b.wire === targetWire);
+        const prev = compat.find(b => b.sessions >= 10 && b.opens >= 20 && b.frames >= 500) ||
+          compat.find(b => b.opens > 0) || compat[0] || null;
         if (prev) compareK = prev.k;
       }
     }
