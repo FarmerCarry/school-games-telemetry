@@ -83,6 +83,9 @@
   // Performance regression (7d vs prior 21d) & tiered severity thresholds (kept separate from T).
   const PERF_T = Object.freeze({
     MIN_FRAMES: 500,           // min frames in both windows for smoothness regression
+    SMOOTH_MIN_OPENS: 25,      // min visits/opens in both windows for smoothness regression (prevents single-visit outlier alerts)
+    SMOOTH_MIN_PCS: 3,         // min distinct PCs (when per-game PC/device breakdown is available) for smoothness regression
+    OUTLIER_PC_SHARE: 0.35,    // max single-PC frame share without leave-one-PC-out confirmation
     MIN_CHOPPY_FRAMES: 300,    // min frames before flagging a game choppy in pcHealth
     SMOOTH_DROP: 0.05,         // >= 5 pp drop in smooth motion
     MIN_LOADS: 10,             // min loads in both windows for load-time regression
@@ -102,9 +105,10 @@
     DEPLOY_MIN_LOADS: 10,      // min loads per build for load-time delta judgment
     DEPLOY_MIN_LCP: 10,        // min LCP samples per build for LCP delta judgment
     DEPLOY_MIN_INP: 10,        // min INP samples per build for INP delta judgment
-    DEPLOY_MIN_OPENS: 20,      // min opens per build for fail-rate delta judgment
+    DEPLOY_MIN_OPENS: 20,      // min opens per build for fail-rate delta & baseline eligibility
     DEPLOY_FAIL_JUMP: 0.02,    // >= +2 pp fail-rate jump ...
     DEPLOY_FAIL_MIN: 0.03,     // ... with >= 3% current fail rate triggers regressed
+    DEPLOY_LCP_DROP: 0.05,     // >= 5 pp drop in LCP good share triggers regressed (immune to idle-tab mean spikes)
     DEPLOY_INP_DROP: 0.05      // >= 5 pp drop in INP good share triggers regressed
   });
   const KIND_ORDER = ['regression', 'health', 'stuck', 'hard', 'favourite', 'returning', 'trend', 'easy', 'hearts'];
@@ -414,9 +418,75 @@
     return { rows, recentDays, priorDays };
   }
 
-  // 7d-vs-prior performance regression detector: smoothness drop >=5pp, load jump >=+40% & >=+400ms,
-  // or error-rate spike >=+2pp (with minimum sample floors), plus fleet-wide 7d-vs-prior perf deltas.
-  function perfRegressions(kpis) {
+  // Guard against low-visit / single-PC frame dominance on smoothness regressions:
+  // when per-game PC or device-tier breakdown is present, requires >= SMOOTH_MIN_PCS distinct
+  // PCs and confirms the >=5pp drop persists after excluding the single worst/outlier PC or tier.
+  function smoothOutlierBlocked(g, rec, rFrames, rSmooth, pSmooth, opts) {
+    const dropThresh = Math.round(PERF_T.SMOOTH_DROP * 100);
+    const o = opts && typeof opts === 'object' ? opts : null;
+    const rawPcs = Array.isArray(rec.pcRows) ? rec.pcRows
+      : Array.isArray(g.pcRows) ? g.pcRows
+        : (o && o.gamePcs && Array.isArray(o.gamePcs[g.slug]) ? o.gamePcs[g.slug] : null);
+    const activePcs = rawPcs
+      ? rawPcs.filter(p => p && (num(p.frames) || 0) > 0 && num(p.smoothShare) !== null)
+      : null;
+    const pcCount = num(rec.pcs) ?? (activePcs ? activePcs.length : null);
+    if (pcCount !== null && pcCount < PERF_T.SMOOTH_MIN_PCS) return true;
+    if (activePcs && activePcs.length) {
+      let totalF = 0, totalF0 = 0, worstBad = -1, worstF = 0, worstF0 = 0;
+      for (const p of activePcs) {
+        const pf = num(p.frames) || 0, ps = num(p.smoothShare);
+        const pf0 = pf * ps, bad = pf - pf0;
+        totalF += pf; totalF0 += pf0;
+        if (bad > worstBad || (bad === worstBad && pf > worstF)) {
+          worstBad = bad; worstF = pf; worstF0 = pf0;
+        }
+      }
+      const remF = totalF - worstF;
+      if (remF < PERF_T.MIN_FRAMES) return true;
+      const remSmooth = (totalF0 - worstF0) / remF;
+      if (Math.round((pSmooth - remSmooth) * 100) < dropThresh) return true;
+    }
+    const topPc = rec.topPc && typeof rec.topPc === 'object' ? rec.topPc : null;
+    if (topPc) {
+      const tf = num(topPc.frames) || 0, ts = num(topPc.smoothShare);
+      if (tf > 0 && ts !== null && rFrames > tf) {
+        const remF = rFrames - tf;
+        if (remF < PERF_T.MIN_FRAMES) return true;
+        const remSmooth = Math.max(0, Math.min(1, (rFrames * rSmooth - tf * ts) / remF));
+        if (Math.round((pSmooth - remSmooth) * 100) < dropThresh) return true;
+      }
+    } else {
+      const topShare = num(rec.maxPcFrameShare);
+      if (topShare !== null && topShare >= PERF_T.OUTLIER_PC_SHARE) {
+        const withoutTop = num(rec.smoothWithoutTopPc);
+        if (withoutTop === null || Math.round((pSmooth - withoutTop) * 100) < dropThresh) return true;
+      }
+    }
+    const devSrc = (rec.devices && typeof rec.devices === 'object' ? rec.devices : null) ||
+      (g.devices && typeof g.devices === 'object' ? g.devices : null) ||
+      (o && o.gameDevices && o.gameDevices[g.slug] && typeof o.gameDevices[g.slug] === 'object' ? o.gameDevices[g.slug] : null);
+    const coreTiers = devSrc && Array.isArray(devSrc.cores)
+      ? devSrc.cores.filter(d => d && (num(d.frames) || 0) > 0 && num(d.smoothShare) !== null)
+      : [];
+    if (coreTiers.length >= 2) {
+      let healthyF = 0, healthyF0 = 0, outlierF = 0;
+      for (const d of coreTiers) {
+        const df = num(d.frames) || 0, ds = num(d.smoothShare), dSess = num(d.sessions) || 0;
+        if (dSess < PERF_T.SMOOTH_MIN_PCS) outlierF += df;
+        else { healthyF += df; healthyF0 += df * ds; }
+      }
+      if (outlierF > 0 && healthyF >= PERF_T.MIN_FRAMES) {
+        const healthySmooth = healthyF0 / healthyF;
+        if (Math.round((pSmooth - healthySmooth) * 100) < dropThresh) return true;
+      }
+    }
+    return false;
+  }
+
+  // 7d-vs-prior performance regression detector: smoothness drop >=5pp (with multi-visit & multi-PC
+  // outlier guards), load jump >=+40% & >=+400ms, or error-rate spike >=+2pp, plus fleet-wide deltas.
+  function perfRegressions(kpis, opts) {
     const tw = kpis && kpis.trendWindow && typeof kpis.trendWindow === 'object' ? kpis.trendWindow : null;
     const recentDays = (tw && num(tw.recentDays)) || 7;
     const priorDays = (tw && num(tw.priorDays)) || 21;
@@ -434,6 +504,8 @@
       const rLoads = num(rec.loads) || 0, pLoads = num(pri.loads) || 0;
       const rLoad = num(rec.avgLoadMs), pLoad = num(pri.avgLoadMs);
       const rOpens = num(rec.allOpens) || 0, pOpens = num(pri.allOpens) || 0;
+      const rVisits = num(rec.allOpens) ?? num(rec.opens) ?? 0;
+      const pVisits = num(pri.allOpens) ?? num(pri.opens) ?? 0;
       const rErrs = num(rec.errors) || 0, pErrs = num(pri.errors) || 0;
       const rFail = num(rec.failRate), pFail = num(pri.failRate);
       if (rFrames || pFrames || rLoads || pLoads || rOpens || pOpens) hasTrend = true;
@@ -444,9 +516,13 @@
       fleet.rec.errors += rErrs; fleet.rec.opens += rOpens;
       fleet.pri.errors += pErrs; fleet.pri.opens += pOpens;
 
-      const smoothDrop = rFrames >= PERF_T.MIN_FRAMES && pFrames >= PERF_T.MIN_FRAMES && rSmooth !== null && pSmooth !== null
-        ? pSmooth - rSmooth : null;
-      const smoothDropped = smoothDrop !== null && Math.round(smoothDrop * 100) >= Math.round(PERF_T.SMOOTH_DROP * 100);
+      const smoothSampleOk = rFrames >= PERF_T.MIN_FRAMES && pFrames >= PERF_T.MIN_FRAMES &&
+        rVisits >= PERF_T.SMOOTH_MIN_OPENS && pVisits >= PERF_T.SMOOTH_MIN_OPENS &&
+        rSmooth !== null && pSmooth !== null;
+      const smoothDrop = smoothSampleOk ? pSmooth - rSmooth : null;
+      const smoothDropped = smoothDrop !== null &&
+        Math.round(smoothDrop * 100) >= Math.round(PERF_T.SMOOTH_DROP * 100) &&
+        !smoothOutlierBlocked(g, rec, rFrames, rSmooth, pSmooth, opts);
       const loadJumpMs = rLoads >= PERF_T.MIN_LOADS && pLoads >= PERF_T.MIN_LOADS && pLoad && pLoad > 0 && rLoad !== null
         ? rLoad - pLoad : null;
       const loadJumpPct = loadJumpMs !== null ? loadJumpMs / pLoad : null;
@@ -654,23 +730,37 @@
   }
 
   // Per-deploy build quality summary with delta vs prior build (newest-first), sample floors,
-  // wire-version isolation (v3 never compared to legacy v2), and fail-rate / INP regression detection.
+  // meaningful-traffic baseline selection (preventing zero-open shadow-build hijacks),
+  // wire-version isolation (v3 never compared to legacy v2), and fail-rate / CWV good-share gates.
   function deployBuilds(kpis) {
     const raw = list(kpis && kpis.builds).filter(b => b && typeof b === 'object' && typeof b.build === 'string' && b.build);
     const hasEnough = (curCount, prevCount, min) => (curCount === null || curCount >= min) && (prevCount === null || prevCount >= min);
+    const isBaselineCandidate = cand => {
+      const cSess = num(cand.sessions) || 0;
+      const cOpens = num(cand.opens) || 0;
+      const cFrames = num(cand.frames);
+      return cSess >= PERF_T.DEPLOY_MIN_SESSIONS &&
+        cOpens >= PERF_T.DEPLOY_MIN_OPENS &&
+        (cFrames === null || cFrames >= PERF_T.DEPLOY_MIN_FRAMES);
+    };
+    const isFallbackCandidate = cand => (num(cand.sessions) || 0) >= PERF_T.DEPLOY_MIN_SESSIONS && (num(cand.opens) || 0) > 0;
     return raw.map((b, i) => {
       const wire = num(b.wire);
-      let prev = null;
-      for (let j = i + 1; j < raw.length; j++) {
-        const cand = raw[j];
-        if ((num(cand.sessions) || 0) < PERF_T.DEPLOY_MIN_SESSIONS) continue;
-        const candWire = num(cand.wire);
-        if (wire !== null && candWire !== null && candWire !== wire) continue;
-        prev = cand;
-        break;
-      }
       const sessions = num(b.sessions) || 0, opens = num(b.opens) || 0;
       const frames = num(b.frames), loads = num(b.loads);
+      const shadow = opens === 0;
+      let prev = null;
+      if (!shadow) {
+        let fallback = null;
+        for (let j = i + 1; j < raw.length; j++) {
+          const cand = raw[j];
+          const candWire = num(cand.wire);
+          if (wire !== null && candWire !== null && candWire !== wire) continue;
+          if (isBaselineCandidate(cand)) { prev = cand; break; }
+          if (!fallback && isFallbackCandidate(cand)) fallback = cand;
+        }
+        if (!prev) prev = fallback;
+      }
       const lcpSamples = num(b.lcpSamples), inpSamples = num(b.inpSamples), fcpSamples = num(b.fcpSamples);
       const smoothShare = num(b.smoothShare), stallShare = num(b.stallShare);
       const avgLoadMs = num(b.avgLoadMs);
@@ -690,19 +780,22 @@
       const prevSmooth = prev ? num(prev.smoothShare) : null;
       const prevLoad = prev ? num(prev.avgLoadMs) : null;
       const prevLcp = prev ? num(prev.avgLcpMs) : null;
+      const prevLcpGood = prev ? num(prev.lcpGoodShare) : null;
       const prevFail = prev ? (num(prev.failRate) ?? (prevOpens ? (num(prev.errors) || 0) / prevOpens : null)) : null;
       const prevInp = prev ? num(prev.inpGoodShare) : null;
       const smoothDelta = prev && smoothShare !== null && prevSmooth !== null
         ? Math.round((smoothShare - prevSmooth) * 10000) / 10000 : null;
       const loadDeltaMs = prev && avgLoadMs !== null && prevLoad !== null ? Math.round(avgLoadMs - prevLoad) : null;
       const lcpDeltaMs = prev && avgLcpMs !== null && prevLcp !== null ? Math.round(avgLcpMs - prevLcp) : null;
+      const lcpGoodDelta = prev && lcpGoodShare !== null && prevLcpGood !== null
+        ? Math.round((lcpGoodShare - prevLcpGood) * 10000) / 10000 : null;
       const failDelta = prev && failRate !== null && prevFail !== null
         ? Math.round((failRate - prevFail) * 10000) / 10000 : null;
       const inpDelta = prev && inpGoodShare !== null && prevInp !== null
         ? Math.round((inpGoodShare - prevInp) * 10000) / 10000 : null;
-      const lowSample = sessions < PERF_T.DEPLOY_MIN_SESSIONS;
-      let status = 'baseline';
-      if (prev) {
+      const lowSample = shadow || sessions < PERF_T.DEPLOY_MIN_SESSIONS;
+      let status = shadow ? 'shadow' : 'baseline';
+      if (!shadow && prev) {
         if (lowSample) {
           status = 'low';
         } else {
@@ -711,14 +804,23 @@
           const lcpOk = hasEnough(lcpSamples, prevLcpSamples, PERF_T.DEPLOY_MIN_LCP);
           const inpOk = hasEnough(inpSamples, prevInpSamples, PERF_T.DEPLOY_MIN_INP);
           const failOk = opens >= PERF_T.DEPLOY_MIN_OPENS && prevOpens >= PERF_T.DEPLOY_MIN_OPENS;
+          // Use LCP good-share delta when both builds report it so idle-tab 53-60s mean spikes
+          // cannot fire false deploy regressions while good% stays healthy; fall back to raw mean
+          // delta only for older servers/fixtures without lcpGoodShare.
+          const lcpRegressed = lcpOk && (lcpGoodDelta !== null
+            ? lcpGoodDelta <= -PERF_T.DEPLOY_LCP_DROP
+            : (lcpDeltaMs !== null && lcpDeltaMs >= 500));
+          const lcpImproved = lcpOk && (lcpGoodDelta !== null
+            ? (lcpGoodDelta >= PERF_T.DEPLOY_LCP_DROP || (lcpDeltaMs !== null && lcpDeltaMs <= -300 && lcpGoodDelta >= 0))
+            : (lcpDeltaMs !== null && lcpDeltaMs <= -300));
           const regressed = (smoothOk && smoothDelta !== null && Math.round(smoothDelta * 100) <= -5) ||
             (loadOk && loadDeltaMs !== null && loadDeltaMs >= 400) ||
-            (lcpOk && lcpDeltaMs !== null && lcpDeltaMs >= 500) ||
+            lcpRegressed ||
             (failOk && failDelta !== null && failDelta >= PERF_T.DEPLOY_FAIL_JUMP && failRate >= PERF_T.DEPLOY_FAIL_MIN) ||
             (inpOk && inpDelta !== null && inpDelta <= -PERF_T.DEPLOY_INP_DROP);
           const improved = (smoothOk && smoothDelta !== null && Math.round(smoothDelta * 100) >= 3) ||
             (loadOk && loadDeltaMs !== null && loadDeltaMs <= -250) ||
-            (lcpOk && lcpDeltaMs !== null && lcpDeltaMs <= -300) ||
+            lcpImproved ||
             (failOk && failDelta !== null && failDelta <= -PERF_T.DEPLOY_FAIL_JUMP && prevFail >= PERF_T.DEPLOY_FAIL_MIN) ||
             (inpOk && inpDelta !== null && inpDelta >= PERF_T.DEPLOY_INP_DROP);
           status = regressed ? 'regressed' : improved ? 'improved' : 'steady';
@@ -728,6 +830,7 @@
         build: b.build,
         shortBuild: b.build.slice(0, 7),
         wire,
+        shadow,
         prevBuild: prev ? prev.build : null,
         release: cleanRelease(b.release),
         firstDay: typeof b.firstDay === 'string' ? b.firstDay : '',
@@ -737,7 +840,7 @@
         avgLoadMs, p95LoadMs: p95.ms, p95LoadOpen: p95.open,
         errors, errorSubs, failRate,
         avgLcpMs, lcpGoodShare, inpGoodShare, avgFcpMs,
-        smoothDelta, loadDeltaMs, lcpDeltaMs, failDelta, inpDelta, status
+        smoothDelta, loadDeltaMs, lcpDeltaMs, lcpGoodDelta, failDelta, inpDelta, status
       };
     });
   }
@@ -890,9 +993,9 @@
   const slowInput = il => { const total = sum(il); return total ? ((num(il[4]) || 0) + (num(il[5]) || 0)) / total : null; };
 
   // PC health per game and per PC type, with tiered severity, error causes, and sample counts.
-  function pcHealth(kpis) {
+  function pcHealth(kpis, opts) {
     let frames = [0, 0, 0, 0], il = [0, 0, 0, 0, 0, 0], loadSum = 0, loads = 0;
-    const perfRegBySlug = new Map(perfRegressions(kpis).rows.map(r => [r.slug, r]));
+    const perfRegBySlug = new Map(perfRegressions(kpis, opts).rows.map(r => [r.slug, r]));
     const rows = list(kpis && kpis.games).filter(shown).map(g => {
       const counts = list(g.frames && g.frames.counts);
       const fc = [0, 1, 2, 3].map(i => num(counts[i]) || 0);
@@ -966,8 +1069,8 @@
   }
 
   // Rich fleet health summary: aggregate metrics + error breakdown + 7d-vs-21d deltas + 3D vs 2D split + deploy markers + portal CWV.
-  function fleetHealth(kpis, info) {
-    const pr = perfRegressions(kpis);
+  function fleetHealth(kpis, info, opts) {
+    const pr = perfRegressions(kpis, opts);
     const blank = () => ({ games: 0, opens: 0, fc: [0, 0, 0, 0], il: [0, 0, 0, 0, 0, 0], lb: [0, 0, 0, 0, 0],
       loadSum: 0, loads: 0, errors: { t: 0, x: 0, l: 0 }, errorSubs: { webgl: 0, script: 0, boot: 0 } });
     const all = blank(), webgl = blank(), canvas2d = blank();
@@ -1000,8 +1103,10 @@
         fails, failRate: b.opens ? fails / b.opens : null, errors: b.errors, errorSubs: b.errorSubs
       };
     };
-    const builds = deployBuilds(kpis);
-    const releaseByBuild = new Map(builds.map(b => [b.build, b.release]));
+    const allBuilds = deployBuilds(kpis);
+    const builds = allBuilds.filter(b => !b.shadow);
+    const shadowBuilds = allBuilds.filter(b => b.shadow);
+    const releaseByBuild = new Map(allBuilds.map(b => [b.build, b.release]));
     const deploys = [];
     let prevBuild = '';
     list(kpis && kpis.perfDaily).forEach((d, index) => {
@@ -1027,6 +1132,7 @@
       regressions: pr.rows,
       deploys,
       builds,
+      shadowBuilds,
       latestDeploy
     };
   }
@@ -1066,8 +1172,8 @@
     }
 
     if (kpis && typeof kpis === 'object') {
-      const fh = o.fleetHealth || fleetHealth(kpis, o.info);
-      const health = o.pcHealth || pcHealth(kpis);
+      const fh = o.fleetHealth || fleetHealth(kpis, o.info, o);
+      const health = o.pcHealth || pcHealth(kpis, o);
       const alertedGames = new Set();
 
       // 2. Latest deploy regressed (links to #/pcs with build hash for auto-expand).
@@ -1079,7 +1185,7 @@
           data: {
             build: ld.build, shortBuild: ld.shortBuild, release: ld.release,
             smoothDelta: ld.smoothDelta, loadDeltaMs: ld.loadDeltaMs,
-            failDelta: ld.failDelta, lcpDeltaMs: ld.lcpDeltaMs, inpDelta: ld.inpDelta
+            failDelta: ld.failDelta, lcpDeltaMs: ld.lcpDeltaMs, lcpGoodDelta: ld.lcpGoodDelta, inpDelta: ld.inpDelta
           }
         });
       }

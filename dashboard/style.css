@@ -425,6 +425,7 @@ td.num .err-chips { display: flex; justify-content: flex-end; margin-top: 3px; m
 .deploy-status.is-regressed .deploy-status-icon { stroke: var(--critical); }
 .deploy-status.is-steady { background: var(--surface-2); border-color: var(--border-strong); color: var(--ink); }
 .deploy-status.is-low { background: color-mix(in srgb, var(--warning) 10%, var(--surface)); border-style: dashed; border-color: color-mix(in srgb, var(--warning) 48%, transparent); color: var(--ink-2); font-weight: 500; }
+.deploy-status.is-shadow { background: transparent; border-style: dotted; border-color: var(--border-strong); color: var(--ink-2); font-weight: 500; }
 .deploy-status.is-baseline { background: transparent; border-style: dashed; border-color: var(--border-strong); color: var(--ink-2); font-weight: 500; }
 table.deploys td.is-flagged { font-weight: 650; }
 table.deploys tbody tr.is-clickable { cursor: pointer; }

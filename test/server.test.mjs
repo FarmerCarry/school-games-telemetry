@@ -3156,5 +3156,121 @@ test('P1-C5: GET /v1/admin/game?slug=...&by=device validates `by`, splits cores/
   assert.deepEqual(purged.devices, { cores: [], memory: [], screen: [], lightMode: [] });
 });
 
+test('Wave 1 hardening: kpis.builds exposes up to 16 recent builds (up from 8) and /v1/admin/build auto-compare skips zero-open shadow builds', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T08:00:00Z');
+
+  // Seed 18 distinct v3 builds chronologically; kpis.builds must keep the newest 16 (not truncate at 8).
+  const hashes = Array.from({ length: 18 }, (_, i) => String(i + 1).padStart(16, '0'));
+  for (let i = 0; i < hashes.length; i++) {
+    const sid = 'e1000000' + String(i + 1).padStart(4, '0');
+    await store.ingest(validateBatch(envelope3(sid, [
+      ['ss', 0],
+      ['go', 1, 1, 'road-hopper', 'catalog', 0, 0],
+      ['gx', 20, 1, 'road-hopper', 15000, z6, [300, 0, 0, 0]]
+    ], { k: hashes[i], p: P, z: 'UTC', w: 25 })), t0 + i * 60000);
+  }
+  const kpis16 = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, t0 + 3600000);
+  assert.equal(kpis16.builds.length, 16, 'kpis.builds retains up to 16 recent builds');
+  assert.deepEqual(kpis16.builds.map(b => b.build), hashes.slice(2).reverse());
+  db.close();
+
+  // /v1/admin/build auto-compare skips a zero-open portal-only shadow build between two real deploys.
+  const db2 = openDatabase(':memory:');
+  const store2 = openStore(db2);
+  const d1 = Date.parse('2026-10-19T08:00:00Z'), d2 = Date.parse('2026-10-19T10:00:00Z'), d3 = Date.parse('2026-10-19T12:00:00Z');
+  const kPrev = '1111111111111111', kShadow = '2222222222222222', kCurr = '3333333333333333';
+  for (let i = 0; i < 12; i++) {
+    await store2.ingest(validateBatch(envelope3('e2a00000' + String(i).padStart(4, '0'), [
+      ['ss', 0],
+      ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['gx', 15, 1, 'road-hopper', 12000, z6, [100, 0, 0, 0]],
+      ['go', 20, 2, 'dino-3d', 'catalog', 0, 0], ['gx', 35, 2, 'dino-3d', 12000, z6, [100, 0, 0, 0]]
+    ], { k: kPrev, p: P, z: 'UTC', w: 40 })), d1 + i * 10000);
+  }
+  for (let i = 0; i < 14; i++) {
+    // Zero-open shadow build (14 sessions, 0 opens, 0 frames).
+    await store2.ingest(validateBatch(envelope3('e2b00000' + String(i).padStart(4, '0'), [
+      ['ss', 0], ['pw', 2, 200, -1, 10, 150, 0]
+    ], { k: kShadow, p: P, z: 'UTC', w: 5 })), d2 + i * 10000);
+  }
+  for (let i = 0; i < 12; i++) {
+    await store2.ingest(validateBatch(envelope3('e2c00000' + String(i).padStart(4, '0'), [
+      ['ss', 0],
+      ['go', 1, 1, 'road-hopper', 'catalog', 0, 0], ['gx', 15, 1, 'road-hopper', 12000, z6, [100, 0, 0, 0]],
+      ['go', 20, 2, 'dino-3d', 'catalog', 0, 0], ['gx', 35, 2, 'dino-3d', 12000, z6, [100, 0, 0, 0]]
+    ], { k: kCurr, p: P, z: 'UTC', w: 40 })), d3 + i * 10000);
+  }
+  const next = Date.parse('2026-10-20T05:00:00Z');
+  const drillOpen = await store2.build({ k: kCurr, from: '2026-10-19', to: '2026-10-19' }, next);
+  assert.equal(drillOpen.compare, kPrev, 'open day: /v1/admin/build auto-compare skips zero-open shadow build');
+  assert.equal((await store2.rollupStep(next)).rolled, '2026-10-19');
+  const drillRolled = await store2.build({ k: kCurr, from: '2026-10-19', to: '2026-10-19' }, next + 60000);
+  assert.equal(drillRolled.compare, kPrev, 'rolled day: /v1/admin/build auto-compare skips zero-open shadow build');
+  db2.close();
+});
+
+test('Wave 1 hardening: >30,000 ms idle-tab CWV outliers are ignored on ingest and excluded from Schema 8 rollups and KPIs', async () => {
+  const db = openDatabase(':memory:');
+  const store = openStore(db);
+  const t0 = Date.parse('2026-10-19T08:00:00Z');
+  const k = '4398b1da00000001';
+
+  // Session 1: normal fast portal load.
+  await store.ingest(validateBatch(envelope3('f10000000001', [
+    ['ss', 0], ['pw', 2, 600, 90, 20, 400, 0]
+  ], { k, p: P, z: 'UTC', w: 5 })), t0);
+
+  // Session 2: normal fast portal load, followed later by a 53.75s idle-tab LCP & 35s sleep INP update.
+  await store.ingest(validateBatch(envelope3('f10000000002', [
+    ['ss', 0], ['pw', 2, 800, 110, 30, 500, 0]
+  ], { k, p: P, z: 'UTC', w: 5 })), t0 + 10000);
+  await store.ingest(validateBatch(envelope3('f10000000002', [
+    ['pw', 60, 53752, 35000, 40, 500, 0]
+  ], { k, p: P, z: 'UTC', w: 65 })), t0 + 70000);
+
+  // Session 3: idle-tab-only session with 60s LCP, 45s INP, 53s FCP, valid CLS=25, light=1.
+  await store.ingest(validateBatch(envelope3('f10000000003', [
+    ['ss', 0], ['pw', 60, 60000, 45000, 25, 53000, 1]
+  ], { k, p: P, z: 'UTC', w: 65 })), t0 + 120000);
+
+  // Session 4: simulate a pre-existing historical st_sessions row already holding 58s LCP / 42s INP / 55s FCP in D1.
+  await store.ingest(validateBatch(envelope3('f10000000004', [
+    ['ss', 0]
+  ], { k, p: P, z: 'UTC', w: 5 })), t0 + 180000);
+  await db.prepare("UPDATE st_sessions SET lcp_ms = 58000, inp_ms = 42000, fcp_ms = 55000 WHERE s = 'f10000000004'").run();
+
+  // Verify stored st_sessions rows: Session 2 kept 800/110 (not overwritten by 53752/35000), Session 3 dropped >30s timings while keeping CLS & light.
+  const s2 = await db.prepare("SELECT lcp_ms, inp_ms, cls_x1000, fcp_ms FROM st_sessions WHERE s = 'f10000000002'").first();
+  assert.deepEqual(s2, { lcp_ms: 800, inp_ms: 110, cls_x1000: 40, fcp_ms: 500 });
+  const s3 = await db.prepare("SELECT lcp_ms, inp_ms, cls_x1000, fcp_ms, gfx_light FROM st_sessions WHERE s = 'f10000000003'").first();
+  assert.deepEqual(s3, { lcp_ms: null, inp_ms: null, cls_x1000: 25, fcp_ms: null, gfx_light: 1 });
+  assert.equal((await db.prepare("SELECT value FROM meta WHERE key = 'schema'").first()).value, 8, 'stays on Schema 8');
+
+  const expectedVitals = {
+    samples: 2, avgLcpMs: 700, lcpGoodShare: 1, lcpPoorShare: 0,
+    inpSamples: 2, avgInpMs: 100, inpGoodShare: 1, inpPoorShare: 0,
+    clsSamples: 3, avgCls: 0.028, clsGoodShare: 1, clsPoorShare: 0,
+    fcpSamples: 2, avgFcpMs: 450, lightModeShare: 0.25, lightSessions: 1
+  };
+  const next = Date.parse('2026-10-20T05:00:00Z');
+  const before = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, next);
+  assert.deepEqual(before.portalVitals, expectedVitals, 'open day excludes >30s idle-tab outliers');
+  assert.equal(before.builds[0].lcpSamples, 2);
+  assert.equal(before.builds[0].avgLcpMs, 700);
+  assert.equal(before.builds[0].lcpGoodShare, 1);
+  assert.equal(before.builds[0].inpSamples, 2);
+  assert.equal(before.builds[0].inpGoodShare, 1);
+
+  assert.equal((await store.rollupStep(next)).rolled, '2026-10-19');
+  const after = await store.kpis({ from: '2026-10-19', to: '2026-10-19' }, next + 60000);
+  assert.deepEqual(after.portalVitals, expectedVitals, 'rolled day matches open day identically with >30s outliers excluded');
+  assert.equal(after.builds[0].avgLcpMs, 700);
+  assert.equal(after.builds[0].lcpGoodShare, 1);
+  assert.equal(after.perfDaily[0].cwv.avgLcpMs, 700);
+  db.close();
+});
+
+
 
 

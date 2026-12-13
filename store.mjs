@@ -28,7 +28,7 @@
 // time (see `scrub` below); nothing reads those columns any more.
 import { CODES, ERRORS, SOURCES, WIRES } from './schema.mjs';
 import { dayBounds, isAutoZone, localDay, localParts, offsetMin, offsetsBetween, weekStartOf } from './clock.mjs';
-import { A_KEYS, ARGS, CWV_COLS, DROPPED_ROLLUPS, ERR_SUB_COLS, F, IL, LD, PLAYS, REPLAY, ROLLUPS, ROLLUP_TABLES, RT, TABLES, WIRE_KIND,
+import { A_KEYS, ARGS, CWV_COLS, CWV_OUTLIER_MS, DROPPED_ROLLUPS, ERR_SUB_COLS, F, IL, LD, PLAYS, REPLAY, ROLLUPS, ROLLUP_TABLES, RT, TABLES, WIRE_KIND,
   clearStatements, jsonArray, p95Load, rollStatements, rollupSelect, spanScope, statK2, unionAll } from './rollups.mjs';
 import { JsonText, SENT, adminViews } from './admin.mjs';
 import { exportPage } from './export.mjs';
@@ -479,11 +479,12 @@ function fold(wire, events, state) {
         case 'pw': {
           pw ||= { lcp_ms: null, inp_ms: null, cls_x1000: null, fcp_ms: null, gfx_light: null };
           const opt = x => x === -1 ? null : x;
+          const optMs = x => (x === -1 || x > CWV_OUTLIER_MS) ? null : x;
           const hi = (cur, next) => next === null ? cur : cur === null ? next : Math.max(cur, next);
-          pw.lcp_ms = hi(pw.lcp_ms, opt(ev[2]));
-          pw.inp_ms = hi(pw.inp_ms, opt(ev[3]));
+          pw.lcp_ms = hi(pw.lcp_ms, optMs(ev[2]));
+          pw.inp_ms = hi(pw.inp_ms, optMs(ev[3]));
           pw.cls_x1000 = hi(pw.cls_x1000, opt(ev[4]));
-          if (pw.fcp_ms === null) pw.fcp_ms = opt(ev[5]);
+          if (pw.fcp_ms === null) pw.fcp_ms = optMs(ev[5]);
           pw.gfx_light = hi(pw.gfx_light, ev[6]);
           break;
         }
@@ -1674,7 +1675,7 @@ export function openStore(db, { retentionDays = RETENTION_DAYS, openCacheMs = 0,
     } : null;
     const builds = [...buildPerfByK.values()]
       .sort((a, b) => b.wire - a.wire || (b.firstStartS === Infinity ? 0 : b.firstStartS) - (a.firstStartS === Infinity ? 0 : a.firstStartS) || b.maxStartS - a.maxStartS || natural(a.k, b.k))
-      .slice(0, 8)
+      .slice(0, 16)
       .map(b => {
         const p95 = p95Load(b.ld);
         return {
